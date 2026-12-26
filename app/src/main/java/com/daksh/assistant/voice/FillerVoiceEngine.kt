@@ -820,13 +820,17 @@ class FillerVoiceEngine(context: Context) {
 
     private fun mapRecognizerError(errorCode: Int): String = when (errorCode) {
         SpeechRecognizer.ERROR_AUDIO -> "ऑडियो रिकॉर्ड करने में दिक्कत हुई।"
+        SpeechRecognizer.ERROR_CLIENT -> "माइक्रोफ़ोन तैयार हो रहा है, कृपया फिर से बोलें।"
         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "माइक्रोफ़ोन अनुमति आवश्यक है।"
         SpeechRecognizer.ERROR_NETWORK,
         SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "नेटवर्क धीमा है बॉस, आवाज़ प्रोसेस नहीं हो पाई।"
         SpeechRecognizer.ERROR_NO_MATCH -> "बॉस, आपकी आवाज़ समझ नहीं आई। कृपया फिर से बोलें।"
-        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "स्पीच इंजन अभी व्यस्त है।"
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "स्पीच इंजन अभी व्यस्त है, कृपया दोबारा बोलें।"
         SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "कुछ सुनाई नहीं दिया सर, दोबारा प्रयास करें।"
-        else -> "आवाज़ पहचानने में त्रुटि आई (code $errorCode)।"
+        ERROR_CODE_SERVER_DISCONNECTED -> "स्पीच सेवा से संपर्क टूट गया, कृपया माइक दोबारा दबाएँ।"
+        ERROR_CODE_LANGUAGE_UNAVAILABLE,
+        ERROR_CODE_LANGUAGE_NOT_SUPPORTED -> "हिंदी स्पीच सेवा अभी उपलब्ध नहीं है।"
+        else -> "आवाज़ पहचानने में दिक्कत आई, कृपया दोबारा बोलें।"
     }
 
     private fun mapTtsErrorCode(errorCode: Int): String = when (errorCode) {
@@ -843,8 +847,11 @@ class FillerVoiceEngine(context: Context) {
     companion object {
         private const val TAG = "DakshTTS"
         private const val GOOGLE_TTS_PACKAGE = "com.google.android.tts"
-        const val FIXED_PITCH = 0.98f
+        const val FIXED_PITCH = 1.0f
         const val FIXED_SPEECH_RATE = 1.0f
+        private const val ERROR_CODE_SERVER_DISCONNECTED = 11
+        private const val ERROR_CODE_LANGUAGE_NOT_SUPPORTED = 12
+        private const val ERROR_CODE_LANGUAGE_UNAVAILABLE = 13
 
         private val _lastTtsError = MutableStateFlow<String?>(null)
         val lastTtsError: StateFlow<String?> = _lastTtsError.asStateFlow()

@@ -532,7 +532,7 @@ class GeminiBrainClient(
 
     companion object {
         const val OFFLINE_FRIENDLY_REPLY_HI =
-            "किसी तकनीकी कारण से अभी ऑनलाइन जानकारी नहीं मिल पा रही है, लेकिन मैं आपके फ़ोन के सारे ऑफ़लाइन काम कर सकता हूँ।"
+            "किसी तकनीकी कारण से अभी ऑनलाइन जवाब नहीं मिल पा रहा है, पर मैं आपके फ़ोन के ऑफ़लाइन काम कर सकता हूँ।"
 
         const val STATUS_THINKING = "thinking"
         const val STATUS_RETRYING = "retrying"

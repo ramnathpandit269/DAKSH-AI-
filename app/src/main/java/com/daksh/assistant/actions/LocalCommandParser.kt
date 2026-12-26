@@ -26,8 +26,10 @@ object LocalCommandParser {
     const val ACTION_WHATSAPP_MESSAGE = "WHATSAPP_MESSAGE"
     const val WHATSAPP_TARGET_SEPARATOR = "||"
 
+    private const val IDENTITY_REPLY_HI =
+        "मेरा नाम दक्ष है, आपका पर्सनल AI असिस्टेंट।"
     private const val CREATOR_REPLY_HI =
-        "मुझे अक्षय कुमार प्रजापति ने बनाया है। जी बोलिए, और क्या मदद करूँ?"
+        "मुझे अक्षय कुमार प्रजापति ने बनाया है।"
 
     fun bestMatchingCandidate(candidates: List<String>): Pair<String, LocalCommand?> {
         val cleanedList = candidates.map { it.trim() }.filter { it.isNotEmpty() }
@@ -58,7 +60,18 @@ object LocalCommandParser {
         val latin = transliterateDevanagariToLatin(lower)
         val norm = normalizeName(normalizedInput)
 
-        // 0. Creator Identity (0-API instant reply)
+        // 0. Identity & Creator (0-API instant replies)
+        if (isIdentityQuestion(lower, latin)) {
+            return LocalCommand(
+                action = DakshAction(
+                    replyHi = IDENTITY_REPLY_HI,
+                    action = GeminiBrainClient.ACTION_REPLY_ONLY,
+                    target = "",
+                    needsConfirm = false,
+                ),
+                shouldMinimize = false,
+            )
+        }
         if (isCreatorQuestion(lower, latin)) {
             return LocalCommand(
                 action = DakshAction(
@@ -239,7 +252,7 @@ object LocalCommandParser {
         parseYouTubeSearch(normalizedInput, lower, latin)?.let { query ->
             return LocalCommand(
                 action = DakshAction(
-                    replyHi = "जी बॉस, YouTube पर $query ढूंढ रहा हूँ।",
+                    replyHi = "YouTube पर $query सर्च कर रहा हूँ।",
                     action = ACTION_YOUTUBE_SEARCH,
                     target = query,
                     needsConfirm = false,
@@ -321,7 +334,7 @@ object LocalCommandParser {
         val displayName = CANONICAL_DISPLAY_NAMES[matchedCanonical] ?: matchedCanonical
         return LocalCommand(
             action = DakshAction(
-                replyHi = "जी बॉस, $displayName खोल रहा हूँ।",
+                replyHi = "$displayName खोल रहा हूँ।",
                 action = ACTION_OPEN_APP,
                 target = matchedCanonical,
                 needsConfirm = false,
@@ -352,6 +365,34 @@ object LocalCommandParser {
             curr = tmp
         }
         return prev[b.length]
+    }
+
+    private fun isIdentityQuestion(lower: String, latin: String): Boolean {
+        val hiMatch = hasAny(
+            lower,
+            "तुम कौन हो",
+            "आप कौन हो",
+            "आप कौन हैं",
+            "तू कौन है",
+            "तुम क्या हो",
+            "तुम्हारा नाम क्या",
+            "आपका नाम क्या",
+            "तेरा नाम क्या",
+            "अपना परिचय",
+        )
+        val enMatch = hasAny(
+            latin,
+            "who are you",
+            "what is your name",
+            "whats your name",
+            "tell me about yourself",
+            "tum kaun ho",
+            "aap kaun ho",
+            "aap kaun hain",
+            "tumhara naam kya",
+            "aapka naam kya",
+        )
+        return hiMatch || enMatch
     }
 
     private fun isCreatorQuestion(lower: String, latin: String): Boolean {
@@ -552,17 +593,23 @@ object LocalCommandParser {
 
     fun cleanYouTubeQuery(raw: String): String {
         val noisyHindi = listOf(
-            "हे दक्ष", "दक्ष", "मेरे लिए", "सर्च करो", "यूट्यूब", "खोलो", "ओपन",
-            "और", "सर्च", "चलाओ", "बजाओ", "दिखाओ", "लगाओ", "ढूंढो",
-            "पर", "पे", "में", "का", "के", "की",
-        )
+            "यूट्यूब पर", "यूट्यूब पे", "मेरे लिए", "मेरे को", "सर्च करो",
+            "हे दक्ष", "यूट्यूब", "दक्ष", "खोलो", "ओपन", "चलाओ", "बजाओ",
+            "दिखाओ", "लगाओ", "ढूंढो", "गाना", "गाने", "गाण", "सॉन्ग",
+            "वीडियो", "विडियो", "सर्च", "और", "पर", "पे", "में", "का", "के", "की",
+        ).sortedByDescending { it.length }
+
         var cleaned = normalizeHindiSttTypos(raw)
         for (phrase in noisyHindi) {
-            cleaned = cleaned.replace(phrase, " ", ignoreCase = true)
+            val pattern = Regex(
+                """(?<![\p{L}\p{M}])${Regex.escape(phrase)}(?![\p{L}\p{M}])""",
+                setOf(RegexOption.IGNORE_CASE),
+            )
+            cleaned = pattern.replace(cleaned, " ")
         }
         cleaned = cleaned
             .replace(
-                Regex("\\b(hey daksh|daksh|for me|youtube|open|search|and|aur|play|show|find|on|in|par|pe|mein|ka|ke|ki|chalao|bajao|kholo|karo|please)\\b", RegexOption.IGNORE_CASE),
+                Regex("\\b(hey daksh|daksh|for me|mere ko|mere liye|youtube|open|search|and|aur|play|show|find|song|songs|video|videos|gana|gane|on|in|par|pe|mein|ka|ke|ki|chalao|bajao|kholo|karo|please)\\b", RegexOption.IGNORE_CASE),
                 " ",
             )
             .replace(Regex("[.,!?;:'\"|।]+"), " ")

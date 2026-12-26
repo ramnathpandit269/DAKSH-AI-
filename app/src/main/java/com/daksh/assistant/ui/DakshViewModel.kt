@@ -344,8 +344,10 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             onError = { errorMsg ->
                 if (!_uiState.value.isLiveMode) return@startListening
                 consecutiveLiveErrors += 1
-                val isFatalPermission = errorMsg.contains("अनुमति")
-                if (isFatalPermission || consecutiveLiveErrors >= MAX_LIVE_RETRIES) {
+                val isFatalError = errorMsg.contains("अनुमति") ||
+                    errorMsg.contains("संपर्क टूट") ||
+                    errorMsg.contains("उपलब्ध नहीं")
+                if (isFatalError || consecutiveLiveErrors >= MAX_LIVE_RETRIES) {
                     stopLiveMode()
                     _uiState.update { it.copy(voiceError = errorMsg) }
                 } else {
@@ -621,7 +623,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     companion object {
-        private const val MAX_LIVE_RETRIES = 5
+        private const val MAX_LIVE_RETRIES = 3
 
         private val EXTERNAL_LAUNCH_ACTIONS = setOf(
             GeminiBrainClient.ACTION_CALL,

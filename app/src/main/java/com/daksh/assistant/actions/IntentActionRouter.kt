@@ -129,7 +129,7 @@ object IntentActionRouter {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return if (launchIntent != null && tryStartActivity(context, launchIntent)) {
-            "जी बॉस, ${resolved.label} खोल दिया।"
+            "${resolved.label} खोल रहा हूँ।"
         } else {
             "बॉस, $cleaned खुल नहीं सका।"
         }
@@ -486,7 +486,7 @@ object IntentActionRouter {
         }
         if (tryStartActivity(context, ytAppIntent)) {
             return defaultReply.ifBlank {
-                if (cleanQuery.isNotEmpty()) "जी बॉस, YouTube पर $cleanQuery ढूंढ रहा हूँ।" else "जी बॉस, YouTube खोल रहा हूँ।"
+                if (cleanQuery.isNotEmpty()) "YouTube पर $cleanQuery सर्च कर रहा हूँ।" else "YouTube खोल रहा हूँ।"
             }
         }
 
@@ -494,7 +494,7 @@ object IntentActionRouter {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return if (tryStartActivity(context, browserFallback)) {
-            defaultReply.ifBlank { "जी बॉस, YouTube खोल रहा हूँ।" }
+            defaultReply.ifBlank { "YouTube खोल रहा हूँ।" }
         } else {
             "सर, YouTube नहीं खुल सका।"
         }
