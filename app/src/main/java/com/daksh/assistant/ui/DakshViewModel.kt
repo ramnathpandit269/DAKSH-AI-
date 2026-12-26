@@ -76,6 +76,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
 
     private var liveLoopRestartJob: Job? = null
     private var consecutiveLiveErrors = 0
+    private var keepTtsOnStopUntilMs = 0L
 
     init {
         viewModelScope.launch {
@@ -415,8 +416,13 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onStopVoice() {
         if (_uiState.value.isLiveMode) return
-        voiceEngine.stopAll()
-        FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+        val preserveTts = voiceEngine.isSpeaking.value || System.currentTimeMillis() < keepTtsOnStopUntilMs
+        if (preserveTts) {
+            voiceEngine.stopListening()
+        } else {
+            voiceEngine.stopAll()
+            FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+        }
     }
 
     fun onClearTtsError() {
@@ -492,6 +498,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             }
             taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, execResult.reply)
             if (speakResponses) {
+                keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
                 voiceEngine.speakFinal(execResult.reply) {
                     if (fromLiveLoop && _uiState.value.isLiveMode) {
                         scheduleNextLiveListen(delayMs = 550L)

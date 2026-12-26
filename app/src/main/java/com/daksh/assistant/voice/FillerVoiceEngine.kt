@@ -67,6 +67,7 @@ class FillerVoiceEngine(context: Context) {
 
     private var tts: TextToSpeech? = null
     private var ttsInitRetryCount = 0
+    private var forceSystemDefaultTts = false
     private var pendingSpeech: PendingSpeech? = null
     private var speechRecognizer: SpeechRecognizer? = null
     private var fillerTimerJob: Job? = null
@@ -111,20 +112,23 @@ class FillerVoiceEngine(context: Context) {
                 tts = null
                 isTtsReady.set(false)
 
+                val useGoogleTts = !forceSystemDefaultTts && isGoogleTtsInstalled()
+                val engineLabel = if (useGoogleTts) GOOGLE_TTS_PACKAGE else "system_default"
                 lateinit var newEngine: TextToSpeech
-                newEngine = TextToSpeech(appContext) { status ->
-                    mainHandler.post {
+                val initListener = TextToSpeech.OnInitListener { status ->
+                    runOnMain {
                         isTtsInitializing.set(false)
                         if (isReleased.get()) {
                             try {
                                 newEngine.shutdown()
                             } catch (_: Exception) {
                             }
-                            return@post
+                            return@runOnMain
                         }
                         if (status == TextToSpeech.SUCCESS) {
                             ttsInitRetryCount = 0
                             tts = newEngine
+                            Log.i(TAG, "TTS initialized using $engineLabel")
                             configureAudioAttributes(newEngine)
                             configureHindiMaleVoice(newEngine)
                             applyTtsTuning(newEngine)
@@ -139,14 +143,19 @@ class FillerVoiceEngine(context: Context) {
                         } else {
                             isTtsReady.set(false)
                             recordTtsError(
-                                "TTS init failed (status=$status, attempt=${ttsInitRetryCount + 1}/$MAX_TTS_INIT_RETRIES)",
+                                "TTS init failed ($engineLabel, status=$status, attempt=${ttsInitRetryCount + 1}/$MAX_TTS_INIT_RETRIES)",
                             )
                             try {
                                 newEngine.shutdown()
                             } catch (_: Exception) {
                             }
                             tts = null
-                            if (ttsInitRetryCount < MAX_TTS_INIT_RETRIES) {
+                            if (useGoogleTts) {
+                                // Fall back immediately to system default TTS engine
+                                forceSystemDefaultTts = true
+                                ttsInitRetryCount = 0
+                                mainHandler.post { initTts(isRetry = true) }
+                            } else if (ttsInitRetryCount < MAX_TTS_INIT_RETRIES) {
                                 val delayMs = (ttsInitRetryCount + 1) * TTS_RETRY_BACKOFF_MS
                                 ttsInitRetryCount += 1
                                 mainHandler.postDelayed({ initTts(isRetry = true) }, delayMs)
@@ -160,18 +169,40 @@ class FillerVoiceEngine(context: Context) {
                         }
                     }
                 }
+                newEngine = if (useGoogleTts) {
+                    try {
+                        TextToSpeech(appContext, initListener, GOOGLE_TTS_PACKAGE)
+                    } catch (e: Exception) {
+                        recordTtsError("Google TTS bind failed, falling back: ${e.message ?: e.javaClass.simpleName}")
+                        forceSystemDefaultTts = true
+                        TextToSpeech(appContext, initListener)
+                    }
+                } else {
+                    TextToSpeech(appContext, initListener)
+                }
                 tts = newEngine
             } catch (e: Exception) {
                 isTtsInitializing.set(false)
                 isTtsReady.set(false)
                 recordTtsError("TTS init exception: ${e.message ?: e.javaClass.simpleName}")
-                if (ttsInitRetryCount < MAX_TTS_INIT_RETRIES) {
+                if (!forceSystemDefaultTts) {
+                    forceSystemDefaultTts = true
+                    ttsInitRetryCount = 0
+                    mainHandler.post { initTts(isRetry = true) }
+                } else if (ttsInitRetryCount < MAX_TTS_INIT_RETRIES) {
                     val delayMs = (ttsInitRetryCount + 1) * TTS_RETRY_BACKOFF_MS
                     ttsInitRetryCount += 1
                     mainHandler.postDelayed({ initTts(isRetry = true) }, delayMs)
                 }
             }
         }
+    }
+
+    private fun isGoogleTtsInstalled(): Boolean = try {
+        appContext.packageManager.getPackageInfo(GOOGLE_TTS_PACKAGE, 0)
+        true
+    } catch (_: Exception) {
+        false
     }
 
     private fun configureAudioAttributes(engine: TextToSpeech) {
@@ -253,9 +284,9 @@ class FillerVoiceEngine(context: Context) {
             score -= 100
         }
 
-        // Prefer offline/local low-latency voices when tied, while keeping network male voices viable
+        // Strongly prefer offline/local voices for fast, reliable zero-internet confirmation speech
         if (!voice.isNetworkConnectionRequired) {
-            score += 15
+            score += 80
         }
         if (voice.quality >= Voice.QUALITY_HIGH) {
             score += 10
@@ -465,12 +496,18 @@ class FillerVoiceEngine(context: Context) {
                                 destroyRecognizerOnMain()
                                 return
                             }
-                            // Do not fail immediately on brief silence — silently retry once
-                            val isBriefSilence = error == SpeechRecognizer.ERROR_NO_MATCH ||
-                                error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
-                            if (isBriefSilence && !silenceRetryUsed && !isReleased.get()) {
+                            // Destroy and recreate cleanly once on transient recognition errors so engine never hangs
+                            val isTransientError = error == SpeechRecognizer.ERROR_NO_MATCH ||
+                                error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
+                                error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+                            if (isTransientError && !silenceRetryUsed && !isReleased.get()) {
                                 delivered = true
                                 destroyRecognizerOnMain()
+                                val retryDelay = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
+                                    BUSY_RETRY_DELAY_MS
+                                } else {
+                                    SILENCE_RETRY_DELAY_MS
+                                }
                                 mainHandler.postDelayed(
                                     {
                                         if (sessionId == listenSessionSeq && !isReleased.get()) {
@@ -484,7 +521,7 @@ class FillerVoiceEngine(context: Context) {
                                             )
                                         }
                                     },
-                                    SILENCE_RETRY_DELAY_MS,
+                                    retryDelay,
                                 )
                                 return
                             }
@@ -538,22 +575,8 @@ class FillerVoiceEngine(context: Context) {
                         RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
                     )
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, LOCALE_HINDI_TAG)
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, LOCALE_HINDI_TAG)
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, MAX_STT_RESULTS)
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-                    putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
-                    putExtra(
-                        RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
-                        COMPLETE_SILENCE_MS,
-                    )
-                    putExtra(
-                        RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
-                        POSSIBLY_COMPLETE_SILENCE_MS,
-                    )
-                    putExtra(
-                        RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS,
-                        MINIMUM_SPEECH_MS,
-                    )
                 }
 
                 _isListening.value = true
@@ -819,8 +842,9 @@ class FillerVoiceEngine(context: Context) {
 
     companion object {
         private const val TAG = "DakshTTS"
-        const val FIXED_PITCH = 0.88f
-        const val FIXED_SPEECH_RATE = 0.84f
+        private const val GOOGLE_TTS_PACKAGE = "com.google.android.tts"
+        const val FIXED_PITCH = 0.98f
+        const val FIXED_SPEECH_RATE = 1.0f
 
         private val _lastTtsError = MutableStateFlow<String?>(null)
         val lastTtsError: StateFlow<String?> = _lastTtsError.asStateFlow()
@@ -838,11 +862,10 @@ class FillerVoiceEngine(context: Context) {
         private const val PREFS_NAME = "daksh_voice_prefs"
         private const val KEY_FILLER_VOICE_ENABLED = "filler_voice_enabled"
         private const val LOCALE_HINDI_TAG = "hi-IN"
+        private const val MAX_STT_RESULTS = 5
         private const val FILLER_DELAY_MS = 1200L
-        private const val SILENCE_RETRY_DELAY_MS = 250L
-        private const val COMPLETE_SILENCE_MS = 3000L
-        private const val POSSIBLY_COMPLETE_SILENCE_MS = 2200L
-        private const val MINIMUM_SPEECH_MS = 1500L
+        private const val SILENCE_RETRY_DELAY_MS = 220L
+        private const val BUSY_RETRY_DELAY_MS = 320L
 
         private const val UTTERANCE_FILLER = "daksh_filler"
         private const val UTTERANCE_RETRY_FILLER = "daksh_retry_filler"

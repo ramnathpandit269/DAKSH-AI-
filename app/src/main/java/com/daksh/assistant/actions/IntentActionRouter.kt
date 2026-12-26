@@ -129,7 +129,7 @@ object IntentActionRouter {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return if (launchIntent != null && tryStartActivity(context, launchIntent)) {
-            "खोल दिया बॉस: ${resolved.label}"
+            "जी बॉस, ${resolved.label} खोल दिया।"
         } else {
             "बॉस, $cleaned खुल नहीं सका।"
         }
@@ -182,6 +182,29 @@ object IntentActionRouter {
             installedApps.firstOrNull {
                 it.labelNorm.startsWith(prefix3) || it.pkgTailNorm.startsWith(prefix3)
             }?.let { return it }
+        }
+
+        // 4. Offline edit-distance fuzzy match for slight STT typos
+        if (targetNorm.length >= 4) {
+            val maxDist = if (targetNorm.length >= 7) 2 else 1
+            installedApps
+                .mapNotNull { app ->
+                    val labelDist = if (app.labelNorm.length >= 3) {
+                        LocalCommandParser.levenshteinDistance(targetNorm, app.labelNorm)
+                    } else {
+                        Int.MAX_VALUE
+                    }
+                    val pkgDist = if (app.pkgTailNorm.length >= 3) {
+                        LocalCommandParser.levenshteinDistance(targetNorm, app.pkgTailNorm)
+                    } else {
+                        Int.MAX_VALUE
+                    }
+                    val best = minOf(labelDist, pkgDist)
+                    if (best <= maxDist) app to best else null
+                }
+                .minByOrNull { it.second }
+                ?.first
+                ?.let { return it }
         }
 
         return null

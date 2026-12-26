@@ -32,10 +32,18 @@ object LocalCommandParser {
     fun bestMatchingCandidate(candidates: List<String>): Pair<String, LocalCommand?> {
         val cleanedList = candidates.map { it.trim() }.filter { it.isNotEmpty() }
         if (cleanedList.isEmpty()) return "" to null
+        // Pass 1: exact / typo-normalized full command parse across all STT candidates
         for (candidate in cleanedList) {
             val parsed = parse(candidate)
             if (parsed != null) {
                 return candidate to parsed
+            }
+        }
+        // Pass 2: fuzzy known-app match across all STT candidates (handles bare/noisy app names)
+        for (candidate in cleanedList) {
+            val fuzzy = parseKnownAppAliasOrFuzzy(candidate)
+            if (fuzzy != null) {
+                return candidate to fuzzy
             }
         }
         return cleanedList[0] to null
@@ -279,7 +287,71 @@ object LocalCommandParser {
             )
         }
 
+        // 12. Bare / fuzzy known-app utterance (strictly offline, 1-2 words only)
+        parseKnownAppAliasOrFuzzy(normalizedInput)?.let { return it }
+
         return null
+    }
+
+    private fun parseKnownAppAliasOrFuzzy(rawInput: String): LocalCommand? {
+        val normalized = normalizeHindiSttTypos(rawInput.trim())
+        val cleaned = stripStopWords(normalized).trim()
+        if (cleaned.isEmpty()) return null
+        val words = cleaned.split(Regex("\\s+")).filter { it.isNotBlank() }
+        // Guard: only treat compact 1-2 word utterances as direct app-launch intents
+        if (words.size > 2) return null
+
+        val normKey = normalizeName(cleaned)
+        if (normKey.length < 3) return null
+
+        val matchedCanonical = CANONICAL_APP_TARGETS.firstOrNull { it == normKey }
+            ?: run {
+                val maxDist = if (normKey.length >= 6) 2 else 1
+                CANONICAL_APP_TARGETS
+                    .filter { it.length >= 4 }
+                    .map { it to levenshteinDistance(normKey, it) }
+                    .filter { (target, dist) ->
+                        dist <= maxDist && dist < target.length / 2
+                    }
+                    .minByOrNull { it.second }
+                    ?.first
+            }
+            ?: return null
+
+        val displayName = CANONICAL_DISPLAY_NAMES[matchedCanonical] ?: matchedCanonical
+        return LocalCommand(
+            action = DakshAction(
+                replyHi = "जी बॉस, $displayName खोल रहा हूँ।",
+                action = ACTION_OPEN_APP,
+                target = matchedCanonical,
+                needsConfirm = false,
+            ),
+            shouldMinimize = true,
+        )
+    }
+
+    fun levenshteinDistance(a: String, b: String): Int {
+        if (a == b) return 0
+        if (a.isEmpty()) return b.length
+        if (b.isEmpty()) return a.length
+
+        var prev = IntArray(b.length + 1) { it }
+        var curr = IntArray(b.length + 1)
+        for (i in a.indices) {
+            curr[0] = i + 1
+            for (j in b.indices) {
+                val cost = if (a[i] == b[j]) 0 else 1
+                curr[j + 1] = minOf(
+                    curr[j] + 1,
+                    prev[j + 1] + 1,
+                    prev[j] + cost,
+                )
+            }
+            val tmp = prev
+            prev = curr
+            curr = tmp
+        }
+        return prev[b.length]
     }
 
     private fun isCreatorQuestion(lower: String, latin: String): Boolean {
@@ -635,6 +707,11 @@ object LocalCommandParser {
         "वाट्सएप" to "whatsapp",
         "वाट्स एप" to "whatsapp",
         "वटसऐप" to "whatsapp",
+        "वटसेप" to "whatsapp",
+        "वॉटसेप" to "whatsapp",
+        "क्वाटसेप" to "whatsapp",
+        "क्वाट्सप" to "whatsapp",
+        "व्हाटसप" to "whatsapp",
         "वटसप" to "whatsapp",
         "वाटसप" to "whatsapp",
         "क्वाट्स" to "whatsapp",
@@ -642,15 +719,22 @@ object LocalCommandParser {
         "इंस्टाग्राम" to "instagram",
         "इन्स्टाग्राम" to "instagram",
         "इन्सटाग्राम" to "instagram",
+        "इंसटाग्राम" to "instagram",
         "इंस्टा ग्राम" to "instagram",
         "इंस्टाग्रम" to "instagram",
+        "इंस्टागरम" to "instagram",
+        "इन्स्टाग्रम" to "instagram",
         "इंस्टा" to "instagram",
         "इन्स्टा" to "instagram",
+        "इंसटा" to "instagram",
         "यूट्यूब" to "youtube",
         "युट्यूब" to "youtube",
+        "यूटीयूब" to "youtube",
         "यू ट्यूब" to "youtube",
         "यू ट्युब" to "youtube",
         "यूटुब" to "youtube",
+        "युटुब" to "youtube",
+        "युटूब" to "youtube",
         "युट्युब" to "youtube",
         "टेलीग्राम" to "telegram",
         "टेलीग्रम" to "telegram",
@@ -728,6 +812,11 @@ object LocalCommandParser {
         "वाट्सएप" to "whatsapp",
         "वाट्स एप" to "whatsapp",
         "वटसऐप" to "whatsapp",
+        "वटसेप" to "whatsapp",
+        "वॉटसेप" to "whatsapp",
+        "क्वाटसेप" to "whatsapp",
+        "क्वाट्सप" to "whatsapp",
+        "व्हाटसप" to "whatsapp",
         "वटसप" to "whatsapp",
         "वाटसप" to "whatsapp",
         "क्वाट्स" to "whatsapp",
@@ -735,24 +824,42 @@ object LocalCommandParser {
         "whats app" to "whatsapp",
         "watsapp" to "whatsapp",
         "whatsap" to "whatsapp",
+        "watsap" to "whatsapp",
+        "whatsup" to "whatsapp",
+        "whastapp" to "whatsapp",
+        "whtsapp" to "whatsapp",
         // Instagram Hindi/Hinglish STT typos
         "इंस्टाग्राम" to "instagram",
         "इन्स्टाग्राम" to "instagram",
         "इन्सटाग्राम" to "instagram",
+        "इंसटाग्राम" to "instagram",
         "इंस्टा ग्राम" to "instagram",
         "इंस्टाग्रम" to "instagram",
+        "इंस्टागरम" to "instagram",
+        "इन्स्टाग्रम" to "instagram",
         "इन्स्टा" to "instagram",
+        "इंसटा" to "instagram",
         "इंस्टा" to "instagram",
         "insta gram" to "instagram",
+        "instagrm" to "instagram",
+        "instgram" to "instagram",
+        "istagram" to "instagram",
+        "insta" to "instagram",
         // YouTube Hindi/Hinglish STT typos
         "यूट्यूब" to "youtube",
         "युट्यूब" to "youtube",
+        "यूटीयूब" to "youtube",
         "यू ट्यूब" to "youtube",
         "यू ट्युब" to "youtube",
         "यूटुब" to "youtube",
+        "युटुब" to "youtube",
+        "युटूब" to "youtube",
         "युट्युब" to "youtube",
         "you tube" to "youtube",
+        "youtbe" to "youtube",
+        "youtub" to "youtube",
         "utube" to "youtube",
+        "utub" to "youtube",
         // Other frequent app STT typos
         "टेलीग्राम" to "telegram",
         "टेलीग्रम" to "telegram",
@@ -782,6 +889,51 @@ object LocalCommandParser {
             )
             regex to canonical
         }
+
+    private val CANONICAL_APP_TARGETS = listOf(
+        "whatsapp", "instagram", "youtube", "telegram", "paytm", "phonepe",
+        "gpay", "googlepay", "facebook", "snapchat", "twitter", "chrome",
+        "maps", "spotify", "netflix", "hotstar", "flipkart", "amazon",
+        "meesho", "zomato", "swiggy", "zepto", "blinkit", "gmail",
+        "drive", "gallery", "camera", "calculator", "calendar", "settings",
+        "ola", "uber", "rapido",
+    )
+
+    private val CANONICAL_DISPLAY_NAMES = mapOf(
+        "whatsapp" to "WhatsApp",
+        "instagram" to "Instagram",
+        "youtube" to "YouTube",
+        "telegram" to "Telegram",
+        "paytm" to "Paytm",
+        "phonepe" to "PhonePe",
+        "gpay" to "GPay",
+        "googlepay" to "Google Pay",
+        "facebook" to "Facebook",
+        "snapchat" to "Snapchat",
+        "twitter" to "Twitter",
+        "chrome" to "Chrome",
+        "maps" to "Maps",
+        "spotify" to "Spotify",
+        "netflix" to "Netflix",
+        "hotstar" to "Hotstar",
+        "flipkart" to "Flipkart",
+        "amazon" to "Amazon",
+        "meesho" to "Meesho",
+        "zomato" to "Zomato",
+        "swiggy" to "Swiggy",
+        "zepto" to "Zepto",
+        "blinkit" to "Blinkit",
+        "gmail" to "Gmail",
+        "drive" to "Drive",
+        "gallery" to "Gallery",
+        "camera" to "Camera",
+        "calculator" to "Calculator",
+        "calendar" to "Calendar",
+        "settings" to "Settings",
+        "ola" to "Ola",
+        "uber" to "Uber",
+        "rapido" to "Rapido",
+    )
 
     private val DEVANAGARI_MAP: Map<Char, String> = mapOf(
         'अ' to "a", 'आ' to "a", 'इ' to "i", 'ई' to "i", 'उ' to "u", 'ऊ' to "u",
