@@ -24,6 +24,11 @@ object LocalCommandParser {
     const val ACTION_SET_TIMER = "SET_TIMER"
     const val ACTION_YOUTUBE_SEARCH = "YOUTUBE_SEARCH"
     const val ACTION_WHATSAPP_MESSAGE = "WHATSAPP_MESSAGE"
+    const val ACTION_WHATSAPP_TYPE_SEND = "WHATSAPP_TYPE_SEND"
+    const val ACTION_DISMISS_FOLLOW_UP = "DISMISS_FOLLOW_UP"
+    const val ACTION_IN_APP_SCROLL = "IN_APP_SCROLL"
+    const val ACTION_IN_APP_SEARCH = "IN_APP_SEARCH"
+    const val ACTION_IN_APP_CLICK_FIRST = "IN_APP_CLICK_FIRST"
     const val WHATSAPP_TARGET_SEPARATOR = "||"
 
     private const val IDENTITY_REPLY_HI =
@@ -167,6 +172,19 @@ object LocalCommandParser {
             )
         }
 
+        // 3.5 Stay-Open Follow-Up Dismissal / Stop Triggers (0-API instant exit)
+        if (isDismissalTrigger(lower, latin)) {
+            return LocalCommand(
+                action = DakshAction(
+                    replyHi = "जी बॉस, ठीक है।",
+                    action = ACTION_DISMISS_FOLLOW_UP,
+                    target = "",
+                    needsConfirm = false,
+                ),
+                shouldMinimize = false,
+            )
+        }
+
         // 4. Global Accessibility Controls
         detectGlobalAction(lower, latin)?.let { globalKey ->
             return LocalCommand(
@@ -230,6 +248,45 @@ object LocalCommandParser {
             )
         }
 
+        // 6.6 In-App WhatsApp Follow-Up Message ("इसको मैसेज करो <msg>" / "मैसेज भेजो <msg>")
+        parseInAppWhatsAppFollowUp(normalizedInput, lower, latin)?.let { message ->
+            return LocalCommand(
+                action = DakshAction(
+                    replyHi = "जी बॉस, मैसेज टाइप करके भेज रहा हूँ।",
+                    action = ACTION_WHATSAPP_TYPE_SEND,
+                    target = message,
+                    needsConfirm = false,
+                ),
+                shouldMinimize = false,
+            )
+        }
+
+        // 6.7 In-App Scroll ("नीचे स्क्रॉल करो" / "ऊपर स्क्रॉल करो")
+        parseInAppScroll(lower, latin)?.let { direction ->
+            return LocalCommand(
+                action = DakshAction(
+                    replyHi = if (direction == "DOWN") "नीचे स्क्रॉल कर रहा हूँ बॉस।" else "ऊपर स्क्रॉल कर रहा हूँ बॉस।",
+                    action = ACTION_IN_APP_SCROLL,
+                    target = direction,
+                    needsConfirm = false,
+                ),
+                shouldMinimize = false,
+            )
+        }
+
+        // 6.8 In-App First Video / Result / Product Click
+        if (isInAppClickFirst(lower, latin)) {
+            return LocalCommand(
+                action = DakshAction(
+                    replyHi = "जी बॉस, पहला आइटम खोल रहा हूँ।",
+                    action = ACTION_IN_APP_CLICK_FIRST,
+                    target = "",
+                    needsConfirm = false,
+                ),
+                shouldMinimize = false,
+            )
+        }
+
         // Skip greedy local routing when user gives a multi-step in-app command
         if (containsInAppActionKeywords(lower, latin)) {
             return null
@@ -274,7 +331,7 @@ object LocalCommandParser {
             )
         }
 
-        // 10. Chrome URL or Web Search
+        // 10. Explicit Chrome URL or Google/Chrome Web Search
         parseChromeQuery(normalizedInput, lower, latin)?.let { query ->
             return LocalCommand(
                 action = DakshAction(
@@ -284,6 +341,19 @@ object LocalCommandParser {
                     needsConfirm = false,
                 ),
                 shouldMinimize = true,
+            )
+        }
+
+        // 10.5 In-App Search ("ये सर्च करो <x>", "सर्च करो <x>") with automatic Chrome fallback if no external app open
+        parseInAppSearch(normalizedInput, lower, latin)?.let { query ->
+            return LocalCommand(
+                action = DakshAction(
+                    replyHi = "$query सर्च कर रहा हूँ बॉस।",
+                    action = ACTION_IN_APP_SEARCH,
+                    target = query,
+                    needsConfirm = false,
+                ),
+                shouldMinimize = false,
             )
         }
 
@@ -452,7 +522,7 @@ object LocalCommandParser {
             (hasAny(lower, "फुल", "मैक्स", "पूरी", "पूरा", "अधिकतम") || hasAny(latin, "max", "full", "hundred", "100"))
 
     private fun matchesVolumeMute(lower: String, latin: String): Boolean =
-        hasAny(lower, "म्यूट", "साइलेंट", "चुप") ||
+        hasAny(lower, "म्यूट", "साइलेंट") ||
             hasAny(latin, "mute", "silent", "silence") ||
             ((hasAny(lower, "आवाज़", "आवाज", "वॉल्यूम") || hasAny(latin, "volume", "awaz")) &&
                 hasAny(lower, "बंद", "जीरो", "zero"))
@@ -659,15 +729,122 @@ object LocalCommandParser {
         if (isYouTubeOrMediaCommand(lower, latin)) {
             return null
         }
-        val hasSearchIntent = hasAny(lower, "सर्च", "गूगल पर", "क्रोम में", "ढूंढो") ||
-            hasAny(latin, "google ", "search ", "chrome mein", "search on")
+        val explicitWebBrowser = hasAny(lower, "गूगल", "क्रोम", "ब्राउज़र", "ब्राउजर") ||
+            hasAny(latin, "google", "chrome", "browser")
+        if (!explicitWebBrowser) return null
+        val hasSearchIntent = hasAny(lower, "सर्च", "गूगल पर", "क्रोम में", "ढूंढो", "खोलो") ||
+            hasAny(latin, "google ", "search ", "chrome", "find ")
         if (!hasSearchIntent) return null
         val query = stripStopWords(
             raw
-                .replace(Regex("(गूगल|क्रोम|में|पर|पे|सर्च|ढूंढो)", RegexOption.IGNORE_CASE), " ")
-                .replace(Regex("\\b(google|chrome|search|for|on|in|me|mein)\\b", RegexOption.IGNORE_CASE), " "),
+                .replace(Regex("(गूगल|क्रोम|ब्राउज़र|ब्राउजर|में|पर|पे|सर्च|ढूंढो)", RegexOption.IGNORE_CASE), " ")
+                .replace(Regex("\\b(google|chrome|browser|search|for|on|in|me|mein)\\b", RegexOption.IGNORE_CASE), " "),
         )
         return query.takeIf { it.isNotBlank() }
+    }
+
+    private fun isDismissalTrigger(lower: String, latin: String): Boolean {
+        if (hasAny(lower, "वाईफाई", "ब्लूटूथ", "हॉटस्पॉट", "डेटा") ||
+            hasAny(latin, "wifi", "bluetooth", "hotspot", "data")
+        ) {
+            return false
+        }
+        val hiTriggers = arrayOf(
+            "रहने दो", "बस हो गया", "बंद करो", "रुक जाओ", "छोड़ दो",
+            "कुछ नहीं", "बाय", "चुप हो जाओ", "स्टॉप", "कैंसल",
+        )
+        val enTriggers = arrayOf(
+            "rehne do", "rahene do", "bas ho gaya", "band karo", "ruk jao",
+            "chhod do", "kuch nahi", "kuchh nahi", "bye", "chup ho jao",
+            "stop", "cancel",
+        )
+        if (hasAny(lower, *hiTriggers)) return true
+        val latinWords = latin.split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (latinWords.size <= 4 && enTriggers.any { latin.contains(it) }) return true
+        return false
+    }
+
+    private fun parseInAppWhatsAppFollowUp(raw: String, lower: String, latin: String): String? {
+        val patterns = listOf(
+            Regex(
+                """(?:इसको|इसे|इनको|उसे|उसको)\s*(?:मैसेज|मेसेज|संदेश|message|msg)?\s*(?:करो|कर दो|भेजो|भेज दो|लिखो|टाइप करो|type|karo|bhejo|send)?\s*(?:कि|ki|that|:|-)?\s*(.+)""",
+                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+            ),
+            Regex(
+                """(?:isko|ise|inko|use|usko)\s*(?:message|msg)?\s*(?:karo|kar do|bhejo|bhej do|type|send|likho)?\s*(?:ki|that|:|-)?\s*(.+)""",
+                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+            ),
+            Regex(
+                """(?:ये|यह)?\s*(?:मैसेज|मेसेज|message|msg)\s*(?:टाइप करो|टाइप कर दो|भेजो|भेज दो|करो|type karo|bhejo|send|karo)\s*(?:कि|ki|:|-)?\s*(.+)""",
+                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+            ),
+        )
+        for (pattern in patterns) {
+            val match = pattern.find(raw.trim()) ?: continue
+            val msg = match.groupValues[1]
+                .replace(Regex("^(?:मैसेज|मेसेज|संदेश|करो|कर दो|भेजो|भेज दो|लिखो|टाइप|कि|:|-|\\s)+", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("^(?:message|msg|karo|kar do|bhejo|bhej do|send|type|likho|ki|that|:|-|\\s)+", RegexOption.IGNORE_CASE), "")
+                .trim()
+            if (msg.isNotBlank()) return msg
+        }
+        return null
+    }
+
+    private fun parseInAppScroll(lower: String, latin: String): String? {
+        val downMatch = hasAny(lower, "नीचे स्क्रॉल", "स्क्रॉल डाउन", "नीचे करो", "नीचे जाओ", "नीचे दिखाओ", "थोड़ा नीचे") ||
+            hasAny(latin, "scroll down", "niche scroll", "neeche scroll", "niche karo", "neeche karo")
+        if (downMatch) return "DOWN"
+        val upMatch = hasAny(lower, "ऊपर स्क्रॉल", "स्क्रॉल अप", "ऊपर करो", "ऊपर जाओ", "ऊपर दिखाओ", "थोड़ा ऊपर") ||
+            hasAny(latin, "scroll up", "upar scroll", "oopar scroll", "upar karo", "oopar karo")
+        if (upMatch) return "UP"
+        return null
+    }
+
+    private fun isInAppClickFirst(lower: String, latin: String): Boolean {
+        val hiMatch = hasAny(
+            lower,
+            "पहला वीडियो चलाओ",
+            "पहला वीडियो खोलो",
+            "पहला वीडियो",
+            "पहला वाला चलाओ",
+            "पहला वाला खोलो",
+            "पहला रिजल्ट खोलो",
+            "पहला रिजल्ट दिखाओ",
+            "पहला प्रोडक्ट देखो",
+            "पहला प्रोडक्ट खोलो",
+            "पहला खोलो",
+            "पहला चलाओ",
+        )
+        val enMatch = hasAny(
+            latin,
+            "play first video",
+            "open first",
+            "first video",
+            "first result",
+            "first product",
+            "pahla video",
+            "pehla video",
+            "pehla wala",
+            "pahla wala",
+        )
+        return hiMatch || enMatch
+    }
+
+    private fun parseInAppSearch(raw: String, lower: String, latin: String): String? {
+        if (isYouTubeOrMediaCommand(lower, latin)) return null
+        if (hasAny(lower, "गूगल", "क्रोम", "मैप", "मैप्स") || hasAny(latin, "google", "chrome", "maps")) {
+            return null
+        }
+        val hasSearchIntent = hasAny(lower, "सर्च", "ढूंढो", "खोजो") ||
+            hasAny(latin, "search", "find ", "dhundo", "khojo")
+        if (!hasSearchIntent) return null
+        val cleaned = raw
+            .replace(Regex("(हे दक्ष|दक्ष|ये|यह|इसमें|यहाँ|यहा|पर|पे|में|सर्च करो|सर्च कर दो|सर्च|ढूंढो|खोजो|करो|दिखाओ)", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("\\b(hey daksh|daksh|ye|yeh|isme|is me|here|search|find|dhundo|khojo|karo|for)\\b", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("[.,!?;:'\"|।]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return cleaned.takeIf { it.isNotBlank() }
     }
 
     private fun parseOpenAppTarget(raw: String, lower: String): String? {

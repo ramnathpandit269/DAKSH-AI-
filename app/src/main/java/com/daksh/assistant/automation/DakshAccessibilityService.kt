@@ -3,14 +3,18 @@ package com.daksh.assistant.automation
 import android.accessibilityservice.AccessibilityService
 import android.content.ComponentName
 import android.content.Context
+import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 
 class DakshAccessibilityService : AccessibilityService() {
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val indexedNodes = mutableMapOf<Int, AccessibilityNodeInfo>()
 
     @Volatile
@@ -107,20 +111,308 @@ class DakshAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun typeText(index: Int, text: String): Boolean {
+    fun typeText(index: Int, text: String, submit: Boolean = false): Boolean {
         val node = indexedNodes[index] ?: return false
+        return setTextOnNode(node, text, submit)
+    }
+
+    private fun setTextOnNode(node: AccessibilityNodeInfo, text: String, submit: Boolean): Boolean {
         return try {
             if (!node.refresh()) return false
             if (!node.isEditable && !isEditTextClass(node)) return false
 
+            node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             val args = Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
             }
-            node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            val typed = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            if (typed && submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                mainHandler.postDelayed(
+                    {
+                        try {
+                            if (node.refresh()) {
+                                node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                            }
+                        } catch (_: Exception) {
+                            // Ignore IME enter failure.
+                        }
+                    },
+                    250L,
+                )
+            }
+            typed
         } catch (_: Exception) {
             false
         }
+    }
+
+    fun getForegroundPackage(): String =
+        rootInActiveWindow?.packageName?.toString()?.trim().orEmpty()
+
+    fun isWhatsAppOpen(): Boolean =
+        getForegroundPackage().lowercase().contains("whatsapp")
+
+    fun typeInWhatsAppChatBox(message: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+        if (!isWhatsAppOpen()) return false
+        val editNodes = collectVisibleEditableNodes(root)
+        if (editNodes.isEmpty()) return false
+
+        // Prefer WhatsApp chat message entry box over search box
+        val preferred = editNodes.firstOrNull { node ->
+            val id = extractShortId(node).lowercase()
+            val label = extractLabel(node).lowercase()
+            id.contains("entry") || label.contains("message") || label.contains("मैसेज")
+        } ?: editNodes.last()
+
+        return setTextOnNode(preferred, message, submit = false)
+    }
+
+    fun searchInCurrentApp(query: String, onComplete: (Boolean) -> Unit) {
+        val root = rootInActiveWindow
+        if (root == null) {
+            onComplete(false)
+            return
+        }
+        val existingEdit = findBestSearchEditNode(root)
+        if (existingEdit != null) {
+            val ok = setTextOnNode(existingEdit, query, submit = true)
+            if (ok) {
+                mainHandler.postDelayed({ tryClickSubmitSearchButton() }, 450L)
+            }
+            onComplete(ok)
+            return
+        }
+
+        val searchTrigger = findSearchTriggerNode(root)
+        if (searchTrigger == null) {
+            onComplete(false)
+            return
+        }
+        val clicked = clickNodeHierarchy(searchTrigger) == RESULT_CLICKED
+        if (!clicked) {
+            onComplete(false)
+            return
+        }
+
+        mainHandler.postDelayed(
+            {
+                val updatedRoot = rootInActiveWindow
+                val openedEdit = if (updatedRoot != null) findBestSearchEditNode(updatedRoot) else null
+                if (openedEdit != null) {
+                    val ok = setTextOnNode(openedEdit, query, submit = true)
+                    if (ok) {
+                        mainHandler.postDelayed({ tryClickSubmitSearchButton() }, 450L)
+                    }
+                    onComplete(ok)
+                } else {
+                    onComplete(false)
+                }
+            },
+            700L,
+        )
+    }
+
+    fun clickFirstContentItem(): String {
+        val root = rootInActiveWindow ?: return RESULT_NOT_FOUND
+        val boundsOut = Rect()
+        val displayHeight = resources.displayMetrics.heightPixels.coerceAtLeast(1)
+        val topChromeCutoff = (displayHeight * 0.19f).toInt()
+
+        val candidates = mutableListOf<AccessibilityNodeInfo>()
+        collectVisibleClickableNodes(root, candidates)
+
+        for (node in candidates) {
+            if (isSensitiveNode(node)) continue
+            val label = extractLabel(node).lowercase()
+            val shortId = extractShortId(node).lowercase()
+            if (CHROME_SKIP_TOKENS.any { label.contains(it) || shortId.contains(it) }) {
+                continue
+            }
+            try {
+                node.getBoundsInScreen(boundsOut)
+            } catch (_: Exception) {
+                continue
+            }
+            // Skip tiny utility icons or top toolbar buttons
+            if (boundsOut.top < topChromeCutoff && boundsOut.height() < (displayHeight * 0.12f)) {
+                continue
+            }
+            if (boundsOut.width() < 120 || boundsOut.height() < 60) {
+                continue
+            }
+            val res = clickNodeHierarchy(node)
+            if (res == RESULT_CLICKED || res == RESULT_BLOCKED_SENSITIVE) {
+                return res
+            }
+        }
+        return RESULT_NOT_FOUND
+    }
+
+    private fun clickNodeHierarchy(node: AccessibilityNodeInfo): String {
+        return try {
+            if (!node.refresh()) return RESULT_NOT_FOUND
+            if (isSensitiveNode(node)) return RESULT_BLOCKED_SENSITIVE
+            var candidate: AccessibilityNodeInfo? = node
+            var depth = 0
+            while (candidate != null && depth <= 3) {
+                if (isSensitiveNode(candidate)) return RESULT_BLOCKED_SENSITIVE
+                if (candidate.isClickable) {
+                    val ok = candidate.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    return if (ok) RESULT_CLICKED else RESULT_FAILED
+                }
+                candidate = candidate.parent
+                depth += 1
+            }
+            val fallback = node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            if (fallback) RESULT_CLICKED else RESULT_FAILED
+        } catch (_: Exception) {
+            RESULT_FAILED
+        }
+    }
+
+    private fun collectVisibleEditableNodes(
+        node: AccessibilityNodeInfo?,
+        out: MutableList<AccessibilityNodeInfo> = mutableListOf(),
+    ): List<AccessibilityNodeInfo> {
+        if (node == null) return out
+        val visible = try {
+            node.isVisibleToUser
+        } catch (_: Exception) {
+            false
+        }
+        if (visible && (node.isEditable || isEditTextClass(node))) {
+            out.add(node)
+        }
+        val count = try {
+            node.childCount
+        } catch (_: Exception) {
+            0
+        }
+        for (i in 0 until count) {
+            collectVisibleEditableNodes(
+                try {
+                    node.getChild(i)
+                } catch (_: Exception) {
+                    null
+                },
+                out,
+            )
+        }
+        return out
+    }
+
+    private fun collectVisibleClickableNodes(
+        node: AccessibilityNodeInfo?,
+        out: MutableList<AccessibilityNodeInfo>,
+    ) {
+        if (node == null || out.size >= 40) return
+        val visible = try {
+            node.isVisibleToUser
+        } catch (_: Exception) {
+            false
+        }
+        if (visible && node.isClickable && !(node.isEditable || isEditTextClass(node))) {
+            out.add(node)
+        }
+        val count = try {
+            node.childCount
+        } catch (_: Exception) {
+            0
+        }
+        for (i in 0 until count) {
+            if (out.size >= 40) return
+            val child = try {
+                node.getChild(i)
+            } catch (_: Exception) {
+                null
+            }
+            collectVisibleClickableNodes(child, out)
+        }
+    }
+
+    private fun findBestSearchEditNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val edits = collectVisibleEditableNodes(root)
+        if (edits.isEmpty()) return null
+        return edits.firstOrNull { node ->
+            val label = extractLabel(node).lowercase()
+            val id = extractShortId(node).lowercase()
+            label.contains("search") || label.contains("खोज") || label.contains("सर्च") ||
+                id.contains("search") || id.contains("query")
+        } ?: edits.firstOrNull()
+    }
+
+    private fun findSearchTriggerNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        val visible = try {
+            node.isVisibleToUser
+        } catch (_: Exception) {
+            false
+        }
+        if (visible) {
+            val label = extractLabel(node).lowercase()
+            val id = extractShortId(node).lowercase()
+            val matchesSearch = label.contains("search") || label.contains("खोज") || label.contains("सर्च") ||
+                id.contains("search")
+            if (matchesSearch && (node.isClickable || node.parent?.isClickable == true)) {
+                return node
+            }
+        }
+        val count = try {
+            node.childCount
+        } catch (_: Exception) {
+            0
+        }
+        for (i in 0 until count) {
+            val child = try {
+                node.getChild(i)
+            } catch (_: Exception) {
+                null
+            }
+            val found = findSearchTriggerNode(child)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun tryClickSubmitSearchButton() {
+        val root = rootInActiveWindow ?: return
+        val submitNode = findSearchSubmitNode(root) ?: return
+        clickNodeHierarchy(submitNode)
+    }
+
+    private fun findSearchSubmitNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        val visible = try {
+            node.isVisibleToUser
+        } catch (_: Exception) {
+            false
+        }
+        if (visible && node.isClickable && !(node.isEditable || isEditTextClass(node))) {
+            val id = extractShortId(node).lowercase()
+            val label = extractLabel(node).lowercase()
+            if (id.contains("search_button") || id.contains("search_go") ||
+                label == "search" || label == "खोजें"
+            ) {
+                return node
+            }
+        }
+        val count = try {
+            node.childCount
+        } catch (_: Exception) {
+            0
+        }
+        for (i in 0 until count) {
+            val child = try {
+                node.getChild(i)
+            } catch (_: Exception) {
+                null
+            }
+            val found = findSearchSubmitNode(child)
+            if (found != null) return found
+        }
+        return null
     }
 
     fun scroll(direction: String): Boolean {
@@ -376,6 +668,12 @@ class DakshAccessibilityService : AccessibilityService() {
             "पेमेंट",
             "ऑर्डर करें",
             "भुगतान",
+        )
+
+        private val CHROME_SKIP_TOKENS = listOf(
+            "navigate up", "back", "search", "menu", "more options", "share",
+            "home", "subscriptions", "shorts", "profile", "account", "notifications",
+            "खोज", "सर्च", "वापस", "मेनू", "शेयर", "होम",
         )
 
         @Volatile

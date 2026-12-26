@@ -32,6 +32,7 @@ class GeminiBrainClient(
 
     suspend fun askDaksh(
         userText: String,
+        screenContextHint: String = "",
         onStatus: (String) -> Unit,
         onResult: (DakshAction) -> Unit,
     ) {
@@ -63,8 +64,13 @@ class GeminiBrainClient(
             return
         }
 
+        val promptWithContext = if (screenContextHint.isNotBlank()) {
+            "Currently open screen UI elements:\n${screenContextHint.take(900)}\n\nUser command: $cleanedInput"
+        } else {
+            cleanedInput
+        }
         val models = buildModelOrder(prefsManager.getSelectedModel())
-        val payload = buildPayloadJson(cleanedInput).toString()
+        val payload = buildPayloadJson(promptWithContext).toString()
         runWithFallback(
             apiKey = apiKey,
             models = models,
@@ -576,6 +582,7 @@ class GeminiBrainClient(
         private const val SYSTEM_INSTRUCTION =
             "You are DAKSH (दक्ष), a sharp, respectful personal AI assistant. " +
                 "Always speak in short, natural, respectful Hindi or Hinglish and address the user as \"बॉस\" or \"सर\". " +
+                "If an app is currently open on screen or the user asks to click/type/search/open items/browse inside an app, return action=\"APP_TASK\" (use target=\"\" if the app is already open, or the app name to open first). " +
                 "Respond ONLY in raw JSON with no markdown code fences or extra text, strictly matching this schema: " +
                 "{\"reply_hi\":\"...\",\"action\":\"REPLY_ONLY|CALL|MAPS|CHROME|CAMERA_VISION|APP_TASK|ASK_CONFIRM\",\"target\":\"...\",\"needs_confirm\":false}"
 

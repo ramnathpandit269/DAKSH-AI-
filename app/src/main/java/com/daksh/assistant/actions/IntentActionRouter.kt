@@ -54,6 +54,23 @@ object IntentActionRouter {
         }
     }
 
+    fun isFollowUpEligibleAction(actionName: String): Boolean {
+        return when (actionName.trim().uppercase()) {
+            LocalCommandParser.ACTION_OPEN_APP,
+            LocalCommandParser.ACTION_YOUTUBE_SEARCH,
+            LocalCommandParser.ACTION_WHATSAPP_MESSAGE,
+            LocalCommandParser.ACTION_WHATSAPP_TYPE_SEND,
+            LocalCommandParser.ACTION_IN_APP_SCROLL,
+            LocalCommandParser.ACTION_IN_APP_SEARCH,
+            LocalCommandParser.ACTION_IN_APP_CLICK_FIRST,
+            GeminiBrainClient.ACTION_MAPS,
+            GeminiBrainClient.ACTION_CHROME,
+            GeminiBrainClient.ACTION_APP_TASK,
+            -> true
+            else -> false
+        }
+    }
+
     fun execute(
         context: Context,
         action: DakshAction,
@@ -63,6 +80,7 @@ object IntentActionRouter {
         action = action,
         userPrompt = userPrompt,
         onAsyncReply = null,
+        onFallbackToTaskLoop = null,
     ).reply
 
     fun executeWithCallback(
@@ -70,6 +88,7 @@ object IntentActionRouter {
         action: DakshAction,
         userPrompt: String = "",
         onAsyncReply: ((String) -> Unit)? = null,
+        onFallbackToTaskLoop: ((String) -> Unit)? = null,
     ): ExecutionResult {
         if (action.needsConfirm) {
             return ExecutionResult(action.replyHi)
@@ -77,10 +96,28 @@ object IntentActionRouter {
 
         val target = action.target.trim()
         val reply = when (action.action.trim().uppercase()) {
+            LocalCommandParser.ACTION_DISMISS_FOLLOW_UP -> action.replyHi
             LocalCommandParser.ACTION_WHATSAPP_MESSAGE -> return handleWhatsAppMessage(
                 context = context,
                 rawTarget = target,
                 onAsyncReply = onAsyncReply,
+            )
+            LocalCommandParser.ACTION_WHATSAPP_TYPE_SEND -> return handleWhatsAppInAppTypeSend(
+                message = target,
+                onAsyncReply = onAsyncReply,
+            )
+            LocalCommandParser.ACTION_IN_APP_SCROLL -> handleInAppScroll(target)
+            LocalCommandParser.ACTION_IN_APP_CLICK_FIRST -> return handleInAppClickFirst(
+                userPrompt = userPrompt,
+                onFallbackToTaskLoop = onFallbackToTaskLoop,
+            )
+            LocalCommandParser.ACTION_IN_APP_SEARCH -> return handleInAppSearch(
+                context = context,
+                query = target,
+                defaultReply = action.replyHi,
+                userPrompt = userPrompt,
+                onAsyncReply = onAsyncReply,
+                onFallbackToTaskLoop = onFallbackToTaskLoop,
             )
             LocalCommandParser.ACTION_OPEN_APP -> handleDynamicAppLaunch(context, target)
             LocalCommandParser.ACTION_TORCH_ON -> setTorchEnabled(context, enabled = true)
@@ -129,7 +166,7 @@ object IntentActionRouter {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return if (launchIntent != null && tryStartActivity(context, launchIntent)) {
-            "${resolved.label} खोल रहा हूँ।"
+            "${resolved.label} खोल दिया बॉस! अब बताइए आगे क्या करूँ?"
         } else {
             "बॉस, $cleaned खुल नहीं सका।"
         }
@@ -431,7 +468,133 @@ object IntentActionRouter {
             delayMs = WHATSAPP_SEND_INITIAL_DELAY_MS,
             onAsyncReply = {},
         )
-        return ExecutionResult("बॉस, $displayName को व्हाट्सएप मैसेज भेज दिया।")
+        return ExecutionResult("बॉस, मैसेज भेज दिया।")
+    }
+
+    private fun handleWhatsAppInAppTypeSend(
+        message: String,
+        onAsyncReply: ((String) -> Unit)?,
+    ): ExecutionResult {
+        val cleanedMessage = message.trim()
+        if (cleanedMessage.isEmpty()) {
+            return ExecutionResult("बॉस, क्या मैसेज भेजना है? कृपया फिर से बोलें।")
+        }
+        val service = DakshAccessibilityService.instance
+            ?: return ExecutionResult("बॉस, लाइव टाइपिंग के लिए Settings में Accessibility Service चालू करें।")
+        if (!service.isWhatsAppOpen()) {
+            return ExecutionResult("बॉस, किसको मैसेज करना है? नाम या नंबर बता दीजिए।")
+        }
+        val typed = service.typeInWhatsAppChatBox(cleanedMessage)
+        if (!typed) {
+            return ExecutionResult("बॉस, पहले चैट बॉक्स खोलिए या कॉन्टैक्ट का नाम बताइए।")
+        }
+        if (onAsyncReply != null) {
+            scheduleWhatsAppAutoSend(
+                displayName = "",
+                attempt = 1,
+                delayMs = 900L,
+                onAsyncReply = onAsyncReply,
+            )
+            return ExecutionResult(
+                reply = "बॉस, मैसेज टाइप करके भेज रहा हूँ...",
+                awaitingAsyncReply = true,
+            )
+        }
+        scheduleWhatsAppAutoSend(
+            displayName = "",
+            attempt = 1,
+            delayMs = 900L,
+            onAsyncReply = {},
+        )
+        return ExecutionResult("बॉस, मैसेज भेज दिया।")
+    }
+
+    private fun handleInAppScroll(direction: String): String {
+        val service = DakshAccessibilityService.instance
+            ?: return "बॉस, स्क्रॉल करने के लिए Settings में Accessibility Service चालू करें।"
+        val ok = service.scroll(direction)
+        return if (ok) {
+            if (direction.equals("DOWN", ignoreCase = true)) {
+                "नीचे स्क्रॉल कर दिया बॉस।"
+            } else {
+                "ऊपर स्क्रॉल कर दिया बॉस।"
+            }
+        } else {
+            "बॉस, यह स्क्रीन स्क्रॉल नहीं हो सकी।"
+        }
+    }
+
+    private fun handleInAppClickFirst(
+        userPrompt: String,
+        onFallbackToTaskLoop: ((String) -> Unit)?,
+    ): ExecutionResult {
+        val service = DakshAccessibilityService.instance
+            ?: return ExecutionResult("बॉस, स्क्रीन पर क्लिक करने के लिए Settings में Accessibility Service चालू करें।")
+        return when (service.clickFirstContentItem()) {
+            DakshAccessibilityService.RESULT_CLICKED ->
+                ExecutionResult("पहला आइटम खोल दिया बॉस।")
+            DakshAccessibilityService.RESULT_BLOCKED_SENSITIVE ->
+                ExecutionResult("बॉस, यह पेमेंट या ज़रूरी बटन है। आप खुद जांच कर लें।")
+            else -> {
+                if (onFallbackToTaskLoop != null && userPrompt.isNotBlank()) {
+                    onFallbackToTaskLoop(userPrompt)
+                    ExecutionResult(
+                        reply = "स्क्रीन देख रहा हूँ बॉस...",
+                        awaitingAsyncReply = true,
+                    )
+                } else {
+                    ExecutionResult("बॉस, स्क्रीन पर कोई आइटम नहीं मिला।")
+                }
+            }
+        }
+    }
+
+    private fun handleInAppSearch(
+        context: Context,
+        query: String,
+        defaultReply: String,
+        userPrompt: String,
+        onAsyncReply: ((String) -> Unit)?,
+        onFallbackToTaskLoop: ((String) -> Unit)?,
+    ): ExecutionResult {
+        val cleanedQuery = query.trim()
+        if (cleanedQuery.isEmpty()) {
+            return ExecutionResult("बॉस, क्या सर्च करना है? कृपया फिर से बोलें।")
+        }
+        val service = DakshAccessibilityService.instance
+        val fgPkg = service?.getForegroundPackage().orEmpty()
+        val inExternalApp = service != null &&
+            fgPkg.isNotBlank() &&
+            !isSelfOrLauncherPackage(context, fgPkg)
+
+        if (!inExternalApp) {
+            return ExecutionResult(handleChrome(context, cleanedQuery, defaultReply))
+        }
+
+        service!!.searchInCurrentApp(cleanedQuery) { ok ->
+            if (ok) {
+                onAsyncReply?.invoke("$cleanedQuery सर्च कर दिया बॉस।")
+            } else if (onFallbackToTaskLoop != null) {
+                onFallbackToTaskLoop(userPrompt.ifBlank { cleanedQuery })
+            } else {
+                onAsyncReply?.invoke("बॉस, इस स्क्रीन पर सर्च बॉक्स नहीं मिला।")
+            }
+        }
+        return ExecutionResult(
+            reply = "$cleanedQuery सर्च कर रहा हूँ बॉस...",
+            awaitingAsyncReply = true,
+        )
+    }
+
+    private fun isSelfOrLauncherPackage(context: Context, pkg: String): Boolean {
+        val lower = pkg.lowercase()
+        return lower == context.packageName.lowercase() ||
+            lower.contains("daksh") ||
+            lower.contains("com.example") ||
+            lower.contains("launcher") ||
+            lower.contains("trebuchet") ||
+            lower.contains("quickstep") ||
+            lower == "com.android.systemui"
     }
 
     private fun scheduleWhatsAppAutoSend(
@@ -449,7 +612,7 @@ object IntentActionRouter {
                 }
                 val clicked = service.clickWhatsAppSendButton()
                 when {
-                    clicked -> onAsyncReply("बॉस, $displayName को व्हाट्सएप मैसेज भेज दिया।")
+                    clicked -> onAsyncReply("बॉस, मैसेज भेज दिया।")
                     attempt < WHATSAPP_SEND_MAX_ATTEMPTS -> scheduleWhatsAppAutoSend(
                         displayName = displayName,
                         attempt = attempt + 1,

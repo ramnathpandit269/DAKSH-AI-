@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.daksh.assistant.actions.IntentActionRouter
 import com.daksh.assistant.actions.LocalCommandParser
 import com.daksh.assistant.agent.DakshTaskLoop
+import com.daksh.assistant.automation.DakshAccessibilityService
 import com.daksh.assistant.brain.DakshAction
 import com.daksh.assistant.brain.GeminiBrainClient
 import com.daksh.assistant.data.ConnectionResult
@@ -455,6 +456,39 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         // 0-API FIRST: execute instant device/system/greeting commands BEFORE checking Gemini API key
         val localCmd = LocalCommandParser.parse(prompt)
         if (localCmd != null) {
+            if (localCmd.action.action == LocalCommandParser.ACTION_DISMISS_FOLLOW_UP) {
+                liveLoopRestartJob?.cancel()
+                liveLoopRestartJob = null
+                consecutiveLiveErrors = 0
+                if (taskLoop.isRunning()) {
+                    taskLoop.stopTask()
+                }
+                _uiState.update {
+                    it.copy(
+                        isLiveMode = false,
+                        isAskingBrain = false,
+                        brainStatus = null,
+                        brainAction = localCmd.action,
+                        voiceError = null,
+                    )
+                }
+                taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, localCmd.action.replyHi)
+                if (speakResponses) {
+                    voiceEngine.speakFinal(localCmd.action.replyHi) {
+                        FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                    }
+                } else {
+                    FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                }
+                return
+            }
+
+            val isExternalLaunch = localCmd.shouldMinimize &&
+                IntentActionRouter.isExternalLaunchAction(localCmd.action.action)
+            val handOffToFloatingBubble = isExternalLaunch &&
+                IntentActionRouter.isFollowUpEligibleAction(localCmd.action.action) &&
+                FloatingDakshService.isRunning.value
+
             val execResult = IntentActionRouter.executeWithCallback(
                 context = getApplication(),
                 action = localCmd.action,
@@ -470,21 +504,36 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                     if (speakResponses) {
+                        keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
                         voiceEngine.speakFinal(asyncReply) {
-                            if (fromLiveLoop && _uiState.value.isLiveMode) {
-                                scheduleNextLiveListen(delayMs = 550L)
-                            } else if (!_uiState.value.isLiveMode) {
-                                FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
-                            }
+                            finishViewModelFollowUp(
+                                fromLiveLoop = fromLiveLoop,
+                                handOffToFloatingBubble = handOffToFloatingBubble,
+                            )
                         }
-                    } else if (fromLiveLoop && _uiState.value.isLiveMode) {
-                        scheduleNextLiveListen(delayMs = 700L)
-                    } else if (!_uiState.value.isLiveMode) {
-                        FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                    } else {
+                        finishViewModelFollowUp(
+                            fromLiveLoop = fromLiveLoop,
+                            handOffToFloatingBubble = handOffToFloatingBubble,
+                        )
                     }
                 },
+                onFallbackToTaskLoop = { fallbackGoal ->
+                    launchTaskLoopFromViewModel(
+                        goal = fallbackGoal,
+                        initialTargetApp = "",
+                        actionPreview = localCmd.action,
+                        fromLiveLoop = fromLiveLoop,
+                    )
+                },
             )
-            if (localCmd.shouldMinimize && IntentActionRouter.isExternalLaunchAction(localCmd.action.action)) {
+            if (isExternalLaunch) {
+                if (handOffToFloatingBubble) {
+                    liveLoopRestartJob?.cancel()
+                    liveLoopRestartJob = null
+                    FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.24f)
+                    _uiState.update { it.copy(isLiveMode = false) }
+                }
                 _externalAppLaunchEvents.tryEmit(Unit)
             }
             _uiState.update {
@@ -502,16 +551,16 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             if (speakResponses) {
                 keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
                 voiceEngine.speakFinal(execResult.reply) {
-                    if (fromLiveLoop && _uiState.value.isLiveMode) {
-                        scheduleNextLiveListen(delayMs = 550L)
-                    } else if (!_uiState.value.isLiveMode) {
-                        FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
-                    }
+                    finishViewModelFollowUp(
+                        fromLiveLoop = fromLiveLoop,
+                        handOffToFloatingBubble = handOffToFloatingBubble,
+                    )
                 }
-            } else if (fromLiveLoop && _uiState.value.isLiveMode) {
-                scheduleNextLiveListen(delayMs = 700L)
-            } else if (!_uiState.value.isLiveMode) {
-                FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+            } else {
+                finishViewModelFollowUp(
+                    fromLiveLoop = fromLiveLoop,
+                    handOffToFloatingBubble = handOffToFloatingBubble,
+                )
             }
             return
         }
@@ -529,9 +578,11 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             voiceEngine.startFillerTimer()
         }
 
+        val screenHint = captureExternalScreenHint()
         viewModelScope.launch {
             brainClient.askDaksh(
                 userText = prompt,
+                screenContextHint = screenHint,
                 onStatus = { status ->
                     _uiState.update { it.copy(brainStatus = status) }
                     if (speakResponses && status == GeminiBrainClient.STATUS_RETRYING) {
@@ -542,38 +593,19 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                     val shouldMinimizeForExternalApp = !action.needsConfirm && action.action in EXTERNAL_LAUNCH_ACTIONS
 
                     if (action.action == GeminiBrainClient.ACTION_APP_TASK && !action.needsConfirm) {
-                        _uiState.update {
-                            it.copy(
-                                isAskingBrain = false,
-                                brainStatus = GeminiBrainClient.STATUS_THINKING,
-                                brainAction = action,
-                            )
-                        }
-                        FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.25f)
-                        _externalAppLaunchEvents.tryEmit(Unit)
                         val taskGoal = prompt.ifBlank { action.target }
-                        taskLoop.start(
+                        launchTaskLoopFromViewModel(
                             goal = taskGoal,
                             initialTargetApp = action.target,
-                            onHudUpdate = { hudMsg ->
-                                val stillRunning = taskLoop.isRunning()
-                                _uiState.update { state ->
-                                    state.copy(
-                                        brainStatus = if (stillRunning) GeminiBrainClient.STATUS_THINKING else null,
-                                        brainAction = action.copy(replyHi = hudMsg),
-                                    )
-                                }
-                                if (!stillRunning) {
-                                    if (fromLiveLoop && _uiState.value.isLiveMode) {
-                                        scheduleNextLiveListen(delayMs = 900L)
-                                    } else {
-                                        FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
-                                    }
-                                }
-                            },
+                            actionPreview = action,
+                            fromLiveLoop = fromLiveLoop,
                         )
                         return@askDaksh
                     }
+
+                    val handOffToFloatingBubble = shouldMinimizeForExternalApp &&
+                        IntentActionRouter.isFollowUpEligibleAction(action.action) &&
+                        FloatingDakshService.isRunning.value
 
                     val finalReply = if (!action.needsConfirm) {
                         IntentActionRouter.execute(
@@ -586,6 +618,12 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, finalReply)
                     if (shouldMinimizeForExternalApp) {
+                        if (handOffToFloatingBubble) {
+                            liveLoopRestartJob?.cancel()
+                            liveLoopRestartJob = null
+                            FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.24f)
+                            _uiState.update { it.copy(isLiveMode = false) }
+                        }
                         _externalAppLaunchEvents.tryEmit(Unit)
                     }
                     _uiState.update {
@@ -596,21 +634,97 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                     if (speakResponses && action.action != GeminiBrainClient.ACTION_CAMERA_VISION) {
+                        keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
                         voiceEngine.speakFinal(finalReply) {
-                            if (fromLiveLoop && _uiState.value.isLiveMode) {
-                                scheduleNextLiveListen(delayMs = 550L)
-                            } else if (!_uiState.value.isLiveMode) {
-                                FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
-                            }
+                            finishViewModelFollowUp(
+                                fromLiveLoop = fromLiveLoop,
+                                handOffToFloatingBubble = handOffToFloatingBubble,
+                            )
                         }
-                    } else if (fromLiveLoop && _uiState.value.isLiveMode && action.action != GeminiBrainClient.ACTION_CAMERA_VISION) {
-                        scheduleNextLiveListen(delayMs = 700L)
-                    } else if (!_uiState.value.isLiveMode && action.action != GeminiBrainClient.ACTION_CAMERA_VISION) {
-                        FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                    } else if (action.action != GeminiBrainClient.ACTION_CAMERA_VISION) {
+                        finishViewModelFollowUp(
+                            fromLiveLoop = fromLiveLoop,
+                            handOffToFloatingBubble = handOffToFloatingBubble,
+                        )
                     }
                 },
             )
         }
+    }
+
+    private fun finishViewModelFollowUp(
+        fromLiveLoop: Boolean,
+        handOffToFloatingBubble: Boolean,
+    ) {
+        if (handOffToFloatingBubble && FloatingDakshService.isRunning.value) {
+            FloatingDakshService.startFollowUpTurn()
+        } else if (fromLiveLoop && _uiState.value.isLiveMode) {
+            scheduleNextLiveListen(delayMs = 550L)
+        } else if (!_uiState.value.isLiveMode) {
+            FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+        }
+    }
+
+    private fun launchTaskLoopFromViewModel(
+        goal: String,
+        initialTargetApp: String,
+        actionPreview: DakshAction,
+        fromLiveLoop: Boolean,
+    ) {
+        val handOffToFloatingBubble = FloatingDakshService.isRunning.value
+        if (handOffToFloatingBubble) {
+            liveLoopRestartJob?.cancel()
+            liveLoopRestartJob = null
+            _uiState.update { it.copy(isLiveMode = false) }
+        }
+        _uiState.update {
+            it.copy(
+                isAskingBrain = false,
+                brainStatus = GeminiBrainClient.STATUS_THINKING,
+                brainAction = actionPreview,
+            )
+        }
+        FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.25f)
+        if (initialTargetApp.isNotBlank()) {
+            _externalAppLaunchEvents.tryEmit(Unit)
+        }
+        taskLoop.start(
+            goal = goal,
+            initialTargetApp = initialTargetApp,
+            onHudUpdate = { hudMsg ->
+                val stillRunning = taskLoop.isRunning()
+                _uiState.update { state ->
+                    state.copy(
+                        brainStatus = if (stillRunning) GeminiBrainClient.STATUS_THINKING else null,
+                        brainAction = actionPreview.copy(replyHi = hudMsg),
+                    )
+                }
+            },
+            onTaskFinished = { completedCleanly ->
+                _uiState.update { it.copy(brainStatus = null) }
+                if (completedCleanly && handOffToFloatingBubble && FloatingDakshService.isRunning.value) {
+                    FloatingDakshService.startFollowUpTurn()
+                } else if (fromLiveLoop && _uiState.value.isLiveMode) {
+                    scheduleNextLiveListen(delayMs = 900L)
+                } else {
+                    FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                }
+            },
+        )
+    }
+
+    private fun captureExternalScreenHint(): String {
+        val service = DakshAccessibilityService.instance ?: return ""
+        val appPkg = getApplication<Application>().packageName.lowercase()
+        val fgPkg = service.getForegroundPackage().lowercase()
+        if (fgPkg.isBlank() ||
+            fgPkg == appPkg ||
+            fgPkg.contains("daksh") ||
+            fgPkg.contains("com.example")
+        ) {
+            return ""
+        }
+        return service.dumpScreenElements().take(900)
     }
 
     override fun onCleared() {

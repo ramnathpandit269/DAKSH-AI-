@@ -45,6 +45,7 @@ class DakshTaskLoop(
         goal: String,
         initialTargetApp: String = "",
         onHudUpdate: (String) -> Unit,
+        onTaskFinished: ((completedCleanly: Boolean) -> Unit)? = null,
     ) {
         val cleanedGoal = goal.trim()
         if (cleanedGoal.isEmpty()) return
@@ -64,6 +65,7 @@ class DakshTaskLoop(
                 goal = cleanedGoal,
                 initialTargetApp = initialTargetApp.trim(),
                 onHudUpdate = onHudUpdate,
+                onTaskFinished = onTaskFinished,
             )
         }
     }
@@ -92,6 +94,7 @@ class DakshTaskLoop(
         goal: String,
         initialTargetApp: String,
         onHudUpdate: (String) -> Unit,
+        onTaskFinished: ((completedCleanly: Boolean) -> Unit)?,
     ) {
         val history = mutableListOf<String>()
         var consecutiveFailures = 0
@@ -120,7 +123,7 @@ class DakshTaskLoop(
                 val msg = "बॉस, ऑटो क्लिकिंग के लिए Accessibility Service चालू करें।"
                 updateMemory(taskId, 0, "Waiting for AccessibilityService", TaskMemoryStore.STATUS_PAUSED_CONFIRM)
                 postHud(onHudUpdate, msg)
-                voice.speakFinal(msg)
+                voice.speakFinal(msg) { onTaskFinished?.invoke(false) }
                 return
             }
 
@@ -136,7 +139,7 @@ class DakshTaskLoop(
                     val msg = "सर, Accessibility Service बंद हो गई है। कृपया दोबारा चालू करें।"
                     updateMemory(taskId, step, "AccessibilityService lost", TaskMemoryStore.STATUS_PAUSED_CONFIRM)
                     postHud(onHudUpdate, msg)
-                    voice.speakFinal(msg)
+                    voice.speakFinal(msg) { onTaskFinished?.invoke(false) }
                     return
                 }
 
@@ -198,7 +201,7 @@ class DakshTaskLoop(
                         val failMsg = "बॉस, आगे का कदम तय नहीं हो सका। कृपया दोबारा कोशिश करें।"
                         updateMemory(taskId, step, "Failed after retries", TaskMemoryStore.STATUS_STOPPED)
                         postHud(onHudUpdate, failMsg)
-                        voice.speakFinal(failMsg)
+                        voice.speakFinal(failMsg) { onTaskFinished?.invoke(false) }
                         return
                     }
                     delay(RETRY_WAIT_MS)
@@ -213,18 +216,18 @@ class DakshTaskLoop(
                     OP_DONE -> {
                         val doneSummary = decision.thoughtHi.ifBlank { "जी बॉस, आपका काम पूरा हो गया है।" }
                         updateMemory(taskId, step, "DONE", TaskMemoryStore.STATUS_DONE)
-                        postHud(onHudUpdate, doneSummary)
-                        voice.speakFinal(doneSummary)
                         activeTaskId = -1L
+                        postHud(onHudUpdate, doneSummary)
+                        voice.speakFinal(doneSummary) { onTaskFinished?.invoke(true) }
                         return
                     }
 
                     OP_ASK_USER -> {
                         val askMsg = decision.thoughtHi.ifBlank { "बॉस, कृपया आगे क्या करना है बता दीजिए।" }
                         updateMemory(taskId, step, "ASK_USER", TaskMemoryStore.STATUS_PAUSED_CONFIRM)
-                        postHud(onHudUpdate, askMsg)
-                        voice.speakFinal(askMsg)
                         activeTaskId = -1L
+                        postHud(onHudUpdate, askMsg)
+                        voice.speakFinal(askMsg) { onTaskFinished?.invoke(false) }
                         return
                     }
 
@@ -237,9 +240,9 @@ class DakshTaskLoop(
                                 "BLOCKED_SENSITIVE idx=${decision.index}",
                                 TaskMemoryStore.STATUS_PAUSED_CONFIRM,
                             )
-                            postHud(onHudUpdate, SENSITIVE_STOP_MESSAGE_HI)
-                            voice.speakFinal(SENSITIVE_STOP_MESSAGE_HI)
                             activeTaskId = -1L
+                            postHud(onHudUpdate, SENSITIVE_STOP_MESSAGE_HI)
+                            voice.speakFinal(SENSITIVE_STOP_MESSAGE_HI) { onTaskFinished?.invoke(false) }
                             return
                         }
                         if (clickResult == DakshAccessibilityService.RESULT_CLICKED) {
@@ -320,9 +323,9 @@ class DakshTaskLoop(
                 if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
                     val failMsg = "बॉस, लगातार कई बार प्रयास करने पर भी यह कदम पूरा नहीं हुआ। कृपया स्क्रीन देख लें।"
                     updateMemory(taskId, step, "Stopped after max failures", TaskMemoryStore.STATUS_STOPPED)
-                    postHud(onHudUpdate, failMsg)
-                    voice.speakFinal(failMsg)
                     activeTaskId = -1L
+                    postHud(onHudUpdate, failMsg)
+                    voice.speakFinal(failMsg) { onTaskFinished?.invoke(false) }
                     return
                 }
 
@@ -332,17 +335,17 @@ class DakshTaskLoop(
             // Reached max 12 steps safely
             val limitMsg = "बॉस, सुरक्षा के लिए $MAX_STEPS कदम के बाद रुक गया हूँ।"
             updateMemory(taskId, MAX_STEPS, "Reached max step limit", TaskMemoryStore.STATUS_STOPPED)
-            postHud(onHudUpdate, limitMsg)
-            voice.speakFinal(limitMsg)
             activeTaskId = -1L
+            postHud(onHudUpdate, limitMsg)
+            voice.speakFinal(limitMsg) { onTaskFinished?.invoke(false) }
         } catch (_: CancellationException) {
             markStopped(taskId, currentStepNumber, "Cancelled")
         } catch (e: Exception) {
             val errMsg = "सर, टास्क लूप में त्रुटि आई: ${e.localizedMessage ?: "error"}"
             updateMemory(taskId, currentStepNumber, "Error: ${e.localizedMessage.orEmpty()}", TaskMemoryStore.STATUS_STOPPED)
-            postHud(onHudUpdate, errMsg)
-            voice.speakFinal(errMsg)
             activeTaskId = -1L
+            postHud(onHudUpdate, errMsg)
+            voice.speakFinal(errMsg) { onTaskFinished?.invoke(false) }
         }
     }
 
