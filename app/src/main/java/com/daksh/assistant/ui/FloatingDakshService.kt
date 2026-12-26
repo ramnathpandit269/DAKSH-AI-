@@ -37,6 +37,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.daksh.assistant.MainActivity
 import com.daksh.assistant.actions.IntentActionRouter
+import com.daksh.assistant.actions.LocalCommandParser
 import com.daksh.assistant.agent.DakshTaskLoop
 import com.daksh.assistant.brain.GeminiBrainClient
 import com.daksh.assistant.data.SecurePrefsManager
@@ -199,6 +200,10 @@ class FloatingDakshService : Service() {
                 if (result != null) {
                     replyTextView?.text = result.replyHi
                     updateHudStatus(STATUS_READY_HI, COLOR_CYAN)
+                    voiceEngine.stopListening()
+                    if (!externalGlowActive.value && !taskLoop.isRunning() && !isHudExpanded) {
+                        hideEdgeGlow()
+                    }
                 }
             }
         }
@@ -499,7 +504,7 @@ class FloatingDakshService : Service() {
         }
     }
 
-    private fun collapseHud() {
+    private fun collapseHud(keepGlow: Boolean = false) {
         if (!isHudExpanded) return
         try {
             hudView?.let { if (it.parent != null) windowManager.removeView(it) }
@@ -508,7 +513,7 @@ class FloatingDakshService : Service() {
         }
         bubbleView?.visibility = View.VISIBLE
         isHudExpanded = false
-        if (!externalGlowActive.value && !taskLoop.isRunning()) {
+        if (!keepGlow && !externalGlowActive.value && !taskLoop.isRunning()) {
             hideEdgeGlow()
         }
     }
@@ -766,8 +771,33 @@ class FloatingDakshService : Service() {
 
         voiceEngine.startListening(
             onTranscript = { transcript ->
+                // Immediately turn off mic and collapse HUD back to circular bubble
+                // while keeping edge glow + voice updates running in the background.
+                voiceEngine.stopListening()
                 setMicButtonActive(false)
                 transcriptTextView?.text = transcript
+                collapseHud(keepGlow = true)
+
+                // 0-API FIRST: run local commands BEFORE checking Gemini API key
+                val localCmd = LocalCommandParser.parse(transcript)
+                if (localCmd != null) {
+                    val replyText = IntentActionRouter.execute(
+                        context = this@FloatingDakshService,
+                        action = localCmd.action,
+                        userPrompt = transcript,
+                    )
+                    updateHudStatus(STATUS_SPEAKING_HI, COLOR_EMERALD)
+                    replyTextView?.text = replyText
+                    voiceEngine.speakFinal(replyText) {
+                        voiceEngine.stopListening()
+                        updateHudStatus(STATUS_READY_HI, COLOR_CYAN)
+                        if (!externalGlowActive.value && !taskLoop.isRunning()) {
+                            hideEdgeGlow()
+                        }
+                    }
+                    return@startListening
+                }
+
                 updateHudStatus(STATUS_THINKING_HI, COLOR_CYAN)
                 voiceEngine.startFillerTimer()
 
@@ -798,8 +828,11 @@ class FloatingDakshService : Service() {
                                             if (stillRunning) STATUS_THINKING_HI else STATUS_READY_HI,
                                             if (stillRunning) COLOR_CYAN else COLOR_EMERALD,
                                         )
-                                        if (!stillRunning && !isHudExpanded && !externalGlowActive.value) {
-                                            hideEdgeGlow()
+                                        if (!stillRunning) {
+                                            voiceEngine.stopListening()
+                                            if (!externalGlowActive.value) {
+                                                hideEdgeGlow()
+                                            }
                                         }
                                     },
                                 )
@@ -818,8 +851,9 @@ class FloatingDakshService : Service() {
                                 // CameraCaptureActivity manages its own voice response
                                 if (action.action != GeminiBrainClient.ACTION_CAMERA_VISION) {
                                     voiceEngine.speakFinal(finalReply) {
+                                        voiceEngine.stopListening()
                                         updateHudStatus(STATUS_READY_HI, COLOR_CYAN)
-                                        if (!isHudExpanded && !externalGlowActive.value && !taskLoop.isRunning()) {
+                                        if (!externalGlowActive.value && !taskLoop.isRunning()) {
                                             hideEdgeGlow()
                                         }
                                     }
@@ -830,12 +864,17 @@ class FloatingDakshService : Service() {
                 }
             },
             onError = { errorMsg ->
+                voiceEngine.stopListening()
                 setMicButtonActive(false)
                 updateHudStatus(STATUS_READY_HI, COLOR_CYAN)
                 replyTextView?.text = errorMsg
-                if (!isHudExpanded && !externalGlowActive.value && !taskLoop.isRunning()) {
+                collapseHud(keepGlow = false)
+                if (!externalGlowActive.value && !taskLoop.isRunning()) {
                     hideEdgeGlow()
                 }
+            },
+            onPartialResult = { partial ->
+                transcriptTextView?.text = partial
             },
         )
     }

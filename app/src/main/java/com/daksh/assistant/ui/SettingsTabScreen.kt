@@ -71,12 +71,9 @@ import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -108,7 +105,6 @@ import com.daksh.assistant.data.ConnectionResult
 import com.daksh.assistant.data.GeminiModels
 import com.daksh.assistant.memory.TaskLogEntry
 import com.daksh.assistant.memory.TaskMemoryStore
-import com.daksh.assistant.voice.FillerVoiceEngine
 import com.daksh.assistant.ui.theme.AmberWash
 import com.daksh.assistant.ui.theme.DangerWash
 import com.daksh.assistant.ui.theme.EmeraldBorder
@@ -143,9 +139,6 @@ fun SettingsTabScreen(
     onBrainInputChanged: (String) -> Unit,
     onAskDakshClicked: () -> Unit,
     onToggleFillerVoice: (Boolean) -> Unit,
-    onVoicePitchChanged: (Float) -> Unit,
-    onSpeechRateChanged: (Float) -> Unit,
-    onResetVoiceTuning: () -> Unit,
     onSpeakButtonClicked: () -> Unit,
     hasOverlayPermission: Boolean,
     hasNotificationPermission: Boolean,
@@ -228,8 +221,6 @@ fun SettingsTabScreen(
                 isAskingBrain = uiState.isAskingBrain,
                 brainAction = uiState.brainAction,
                 isFillerVoiceEnabled = uiState.isFillerVoiceEnabled,
-                voicePitch = uiState.voicePitch,
-                speechRate = uiState.speechRate,
                 isListening = uiState.isListening,
                 voiceError = uiState.voiceError,
                 onBrainInputChanged = onBrainInputChanged,
@@ -238,9 +229,6 @@ fun SettingsTabScreen(
                     onAskDakshClicked()
                 },
                 onToggleFillerVoice = onToggleFillerVoice,
-                onVoicePitchChanged = onVoicePitchChanged,
-                onSpeechRateChanged = onSpeechRateChanged,
-                onResetVoiceTuning = onResetVoiceTuning,
                 onSpeakButtonClicked = {
                     focusManager.clearFocus()
                     onSpeakButtonClicked()
@@ -907,16 +895,11 @@ private fun BrainTestPanel(
     isAskingBrain: Boolean,
     brainAction: DakshAction?,
     isFillerVoiceEnabled: Boolean,
-    voicePitch: Float,
-    speechRate: Float,
     isListening: Boolean,
     voiceError: String?,
     onBrainInputChanged: (String) -> Unit,
     onAskDakshClicked: () -> Unit,
     onToggleFillerVoice: (Boolean) -> Unit,
-    onVoicePitchChanged: (Float) -> Unit,
-    onSpeechRateChanged: (Float) -> Unit,
-    onResetVoiceTuning: () -> Unit,
     onSpeakButtonClicked: () -> Unit,
 ) {
     val statusAccent = when {
@@ -991,104 +974,6 @@ private fun BrainTestPanel(
                     uncheckedThumbColor = TextSecondary,
                     uncheckedTrackColor = PanelElevated,
                     uncheckedBorderColor = EmeraldSubtleBorder,
-                ),
-            )
-        }
-
-        Spacer(modifier = Modifier.height(10.dp))
-
-        // Male Voice Pitch & Speed tuning sliders
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
-                .background(InputSurface.copy(alpha = 0.72f))
-                .border(1.dp, EmeraldSubtleBorder, RoundedCornerShape(10.dp))
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            val pitchDesc = stringResource(R.string.voice_tuning_desc_pitch)
-            val speedDesc = stringResource(R.string.voice_tuning_desc_speed)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = stringResource(R.string.voice_pitch_label),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = TextPrimary,
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = String.format(java.util.Locale.US, "%.2fx", voicePitch),
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontFamily = JetBrainsMonoFontFamily,
-                        ),
-                        color = NeonMint,
-                        modifier = Modifier.testTag("voice_pitch_value"),
-                    )
-                    TextButton(
-                        onClick = onResetVoiceTuning,
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("reset_voice_tuning_button"),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.voice_tuning_reset),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = EmeraldPrimary,
-                        )
-                    }
-                }
-            }
-            Slider(
-                value = voicePitch,
-                onValueChange = onVoicePitchChanged,
-                valueRange = FillerVoiceEngine.MIN_PITCH..FillerVoiceEngine.MAX_PITCH,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .semantics { contentDescription = pitchDesc }
-                    .testTag("voice_pitch_slider"),
-                colors = SliderDefaults.colors(
-                    thumbColor = NeonMint,
-                    activeTrackColor = EmeraldPrimary,
-                    inactiveTrackColor = PanelElevated,
-                ),
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = stringResource(R.string.voice_speed_label),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = TextPrimary,
-                )
-                Text(
-                    text = String.format(java.util.Locale.US, "%.2fx", speechRate),
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontFamily = JetBrainsMonoFontFamily,
-                    ),
-                    color = NeonMint,
-                    modifier = Modifier.testTag("voice_speed_value"),
-                )
-            }
-            Slider(
-                value = speechRate,
-                onValueChange = onSpeechRateChanged,
-                valueRange = FillerVoiceEngine.MIN_SPEED..FillerVoiceEngine.MAX_SPEED,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .semantics { contentDescription = speedDesc }
-                    .testTag("voice_speed_slider"),
-                colors = SliderDefaults.colors(
-                    thumbColor = NeonMint,
-                    activeTrackColor = EmeraldPrimary,
-                    inactiveTrackColor = PanelElevated,
                 ),
             )
         }
@@ -1377,6 +1262,64 @@ private fun OverlayServicePanel(
         }
 
         Spacer(modifier = Modifier.height(12.dp))
+
+        // Clean ON/OFF Screen Bubble toggle switch (checks SYSTEM_ALERT_WINDOW first)
+        val bubbleToggleDesc = stringResource(R.string.screen_bubble_toggle_desc)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(InputSurface.copy(alpha = 0.85f))
+                .border(
+                    width = 1.dp,
+                    color = if (isServiceRunning) SignalEmerald.copy(alpha = 0.45f) else EmeraldSubtleBorder,
+                    shape = RoundedCornerShape(10.dp),
+                )
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Layers,
+                    contentDescription = null,
+                    tint = if (isServiceRunning) SignalEmerald else TextMuted,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = stringResource(R.string.screen_bubble_toggle_label),
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = NotoSansDevanagariFontFamily,
+                        fontWeight = FontWeight.Medium,
+                    ),
+                    color = if (isServiceRunning) TextPrimary else TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Switch(
+                checked = isServiceRunning,
+                onCheckedChange = { enable ->
+                    if (enable) onStartService() else onStopService()
+                },
+                modifier = Modifier
+                    .semantics { contentDescription = bubbleToggleDesc }
+                    .testTag("screen_bubble_switch"),
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = VoidBlack,
+                    checkedTrackColor = EmeraldPrimary,
+                    uncheckedThumbColor = TextSecondary,
+                    uncheckedTrackColor = PanelElevated,
+                    uncheckedBorderColor = EmeraldSubtleBorder,
+                ),
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
 
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             PermissionActionRow(

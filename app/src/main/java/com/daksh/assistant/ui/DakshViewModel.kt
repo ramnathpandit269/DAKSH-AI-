@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.daksh.assistant.actions.IntentActionRouter
+import com.daksh.assistant.actions.LocalCommandParser
 import com.daksh.assistant.agent.DakshTaskLoop
 import com.daksh.assistant.brain.DakshAction
 import com.daksh.assistant.brain.GeminiBrainClient
@@ -54,8 +55,6 @@ data class DakshUiState(
     val voiceError: String? = null,
     val isLiveMode: Boolean = false,
     val orbAmplitude: Float = 0f,
-    val voicePitch: Float = FillerVoiceEngine.DEFAULT_PITCH,
-    val speechRate: Float = FillerVoiceEngine.DEFAULT_SPEECH_RATE,
     val selectedVoiceName: String? = null,
 )
 
@@ -81,16 +80,6 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             voiceEngine.isFillerVoiceEnabled.collect { enabled ->
                 _uiState.update { it.copy(isFillerVoiceEnabled = enabled) }
-            }
-        }
-        viewModelScope.launch {
-            voiceEngine.voicePitch.collect { pitch ->
-                _uiState.update { it.copy(voicePitch = pitch) }
-            }
-        }
-        viewModelScope.launch {
-            voiceEngine.speechRate.collect { rate ->
-                _uiState.update { it.copy(speechRate = rate) }
             }
         }
         viewModelScope.launch {
@@ -156,8 +145,6 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             hasSavedKey = hasKey,
             reactorState = if (hasKey) ReactorState.READY else ReactorState.KEY_REQUIRED,
             isFillerVoiceEnabled = voiceEngine.isFillerEnabled(),
-            voicePitch = voiceEngine.voicePitch.value,
-            speechRate = voiceEngine.speechRate.value,
         )
     }
 
@@ -294,18 +281,6 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         voiceEngine.setFillerVoiceEnabled(enabled)
     }
 
-    fun onVoicePitchChanged(pitch: Float) {
-        voiceEngine.setVoicePitch(pitch)
-    }
-
-    fun onSpeechRateChanged(rate: Float) {
-        voiceEngine.setSpeechRate(rate)
-    }
-
-    fun onResetVoiceTuning() {
-        voiceEngine.resetVoiceTuning()
-    }
-
     fun onToggleLiveMode() {
         if (_uiState.value.isLiveMode) {
             stopLiveMode()
@@ -374,6 +349,9 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 FloatingDakshService.updateExternalGlowAmplitude(amp)
                 _uiState.update { it.copy(orbAmplitude = amp) }
             },
+            onPartialResult = { partial ->
+                _uiState.update { it.copy(brainInput = partial) }
+            },
         )
     }
 
@@ -416,6 +394,9 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 FloatingDakshService.updateExternalGlowAmplitude(amp)
                 _uiState.update { it.copy(orbAmplitude = amp) }
             },
+            onPartialResult = { partial ->
+                _uiState.update { it.copy(brainInput = partial) }
+            },
         )
     }
 
@@ -448,6 +429,42 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         if (current.isAskingBrain) return
 
         val prompt = userText.trim()
+
+        // 0-API FIRST: execute instant device/system/greeting commands BEFORE checking Gemini API key
+        val localCmd = LocalCommandParser.parse(prompt)
+        if (localCmd != null) {
+            val replyText = IntentActionRouter.execute(
+                context = getApplication(),
+                action = localCmd.action,
+                userPrompt = prompt,
+            )
+            if (localCmd.shouldMinimize && IntentActionRouter.isExternalLaunchAction(localCmd.action.action)) {
+                _externalAppLaunchEvents.tryEmit(Unit)
+            }
+            _uiState.update {
+                it.copy(
+                    isAskingBrain = false,
+                    brainStatus = null,
+                    brainAction = localCmd.action.copy(replyHi = replyText),
+                    voiceError = null,
+                )
+            }
+            if (speakResponses) {
+                voiceEngine.speakFinal(replyText) {
+                    if (fromLiveLoop && _uiState.value.isLiveMode) {
+                        scheduleNextLiveListen(delayMs = 550L)
+                    } else if (!_uiState.value.isLiveMode) {
+                        FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                    }
+                }
+            } else if (fromLiveLoop && _uiState.value.isLiveMode) {
+                scheduleNextLiveListen(delayMs = 700L)
+            } else if (!_uiState.value.isLiveMode) {
+                FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+            }
+            return
+        }
+
         _uiState.update {
             it.copy(
                 isAskingBrain = true,

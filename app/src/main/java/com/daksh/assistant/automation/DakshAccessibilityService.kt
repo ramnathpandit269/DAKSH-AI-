@@ -144,6 +144,15 @@ class DakshAccessibilityService : AccessibilityService() {
             "BACK" -> GLOBAL_ACTION_BACK
             "HOME" -> GLOBAL_ACTION_HOME
             "RECENTS" -> GLOBAL_ACTION_RECENTS
+            "NOTIFICATIONS" -> GLOBAL_ACTION_NOTIFICATIONS
+            "QUICK_SETTINGS" -> GLOBAL_ACTION_QUICK_SETTINGS
+            "TAKE_SCREENSHOT", "SCREENSHOT" -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    GLOBAL_ACTION_TAKE_SCREENSHOT
+                } else {
+                    return false
+                }
+            }
             else -> return false
         }
         return try {

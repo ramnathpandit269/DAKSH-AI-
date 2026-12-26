@@ -92,10 +92,7 @@
     <string name="tasks_empty_subtitle">होम या फ्लोटिंग बबल से वॉइस कमांड दें।</string>
     <string name="settings_screen_title">सेटिंग्स</string>
     <string name="settings_screen_subtitle">KEYS, VOICE &amp; PERMISSIONS</string>
-    <string name="voice_pitch_label">Voice Pitch (Male Tone)</string>
-    <string name="voice_speed_label">Voice Speed</string>
-    <string name="voice_tuning_reset">Reset</string>
-    <string name="voice_tuning_desc_pitch">Adjust voice pitch</string>
-    <string name="voice_tuning_desc_speed">Adjust voice speech rate</string>
     <string name="home_speaking_status">बोल रहा हूँ, बॉस...</string>
+    <string name="screen_bubble_toggle_label">फ्लोटिंग बबल (Screen Bubble)</string>
+    <string name="screen_bubble_toggle_desc">Toggle floating screen bubble</string>
 </resources>

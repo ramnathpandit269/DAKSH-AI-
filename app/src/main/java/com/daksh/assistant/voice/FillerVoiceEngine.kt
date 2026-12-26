@@ -11,6 +11,7 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
+import com.daksh.assistant.actions.LocalCommandParser
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -41,16 +42,6 @@ class FillerVoiceEngine(context: Context) {
     )
     val isFillerVoiceEnabled: StateFlow<Boolean> = _isFillerVoiceEnabled.asStateFlow()
 
-    private val _voicePitch = MutableStateFlow(
-        prefs.getFloat(KEY_VOICE_PITCH, DEFAULT_PITCH).coerceIn(MIN_PITCH, MAX_PITCH),
-    )
-    val voicePitch: StateFlow<Float> = _voicePitch.asStateFlow()
-
-    private val _speechRate = MutableStateFlow(
-        prefs.getFloat(KEY_SPEECH_RATE, DEFAULT_SPEECH_RATE).coerceIn(MIN_SPEED, MAX_SPEED),
-    )
-    val speechRate: StateFlow<Float> = _speechRate.asStateFlow()
-
     private val _isListening = MutableStateFlow(false)
     val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
 
@@ -77,6 +68,7 @@ class FillerVoiceEngine(context: Context) {
     private var globalAmplitudeListener: ((Float) -> Unit)? = null
     private val finalCallbacks = ConcurrentHashMap<String, () -> Unit>()
     private var finalUtteranceSeq = 0
+    private var listenSessionSeq = 0
 
     private val hindiLocale: Locale = Locale.forLanguageTag(LOCALE_HINDI_TAG)
 
@@ -254,8 +246,8 @@ class FillerVoiceEngine(context: Context) {
     private fun applyTtsTuning(engine: TextToSpeech?) {
         if (engine == null) return
         try {
-            engine.setPitch(_voicePitch.value)
-            engine.setSpeechRate(_speechRate.value)
+            engine.setPitch(FIXED_PITCH)
+            engine.setSpeechRate(FIXED_SPEECH_RATE)
         } catch (_: Exception) {
             // Keep running if OEM TTS rejects custom pitch/rate bounds.
         }
@@ -273,42 +265,45 @@ class FillerVoiceEngine(context: Context) {
         }
     }
 
-    fun setVoicePitch(pitch: Float) {
-        val clamped = pitch.coerceIn(MIN_PITCH, MAX_PITCH)
-        _voicePitch.value = clamped
-        prefs.edit().putFloat(KEY_VOICE_PITCH, clamped).apply()
-        mainHandler.post { applyTtsTuning(tts) }
-    }
-
-    fun setSpeechRate(rate: Float) {
-        val clamped = rate.coerceIn(MIN_SPEED, MAX_SPEED)
-        _speechRate.value = clamped
-        prefs.edit().putFloat(KEY_SPEECH_RATE, clamped).apply()
-        mainHandler.post { applyTtsTuning(tts) }
-    }
-
-    fun resetVoiceTuning() {
-        setVoicePitch(DEFAULT_PITCH)
-        setSpeechRate(DEFAULT_SPEECH_RATE)
-    }
-
-    fun refreshTuningFromPrefs() {
-        val pitch = prefs.getFloat(KEY_VOICE_PITCH, DEFAULT_PITCH).coerceIn(MIN_PITCH, MAX_PITCH)
-        val rate = prefs.getFloat(KEY_SPEECH_RATE, DEFAULT_SPEECH_RATE).coerceIn(MIN_SPEED, MAX_SPEED)
-        _voicePitch.value = pitch
-        _speechRate.value = rate
-        mainHandler.post { applyTtsTuning(tts) }
-    }
-
     fun isFillerEnabled(): Boolean = _isFillerVoiceEnabled.value
+
+    fun stopListening() {
+        mainHandler.post {
+            listenSessionSeq += 1
+            _isListening.value = false
+            if (!_isSpeaking.value) {
+                emitAmplitude(0f)
+            }
+            destroyRecognizerOnMain()
+        }
+    }
 
     fun startListening(
         onTranscript: (String) -> Unit,
         onError: (String) -> Unit,
         onAmplitude: ((Float) -> Unit)? = null,
+        onPartialResult: ((String) -> Unit)? = null,
+    ) {
+        startListeningInternal(
+            sessionId = ++listenSessionSeq,
+            silenceRetryUsed = false,
+            onTranscript = onTranscript,
+            onError = onError,
+            onAmplitude = onAmplitude,
+            onPartialResult = onPartialResult,
+        )
+    }
+
+    private fun startListeningInternal(
+        sessionId: Int,
+        silenceRetryUsed: Boolean,
+        onTranscript: (String) -> Unit,
+        onError: (String) -> Unit,
+        onAmplitude: ((Float) -> Unit)?,
+        onPartialResult: ((String) -> Unit)?,
     ) {
         mainHandler.post {
-            if (isReleased.get()) return@post
+            if (isReleased.get() || sessionId != listenSessionSeq) return@post
             cancelFillerTimer()
             stopTtsPlayback()
 
@@ -329,14 +324,19 @@ class FillerVoiceEngine(context: Context) {
                         private var delivered = false
 
                         override fun onReadyForSpeech(params: Bundle?) {
-                            _isListening.value = true
+                            if (sessionId == listenSessionSeq) {
+                                _isListening.value = true
+                            }
                         }
 
                         override fun onBeginningOfSpeech() {
-                            _isListening.value = true
+                            if (sessionId == listenSessionSeq) {
+                                _isListening.value = true
+                            }
                         }
 
                         override fun onRmsChanged(rmsdB: Float) {
+                            if (sessionId != listenSessionSeq) return
                             val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
                             _amplitude.value = normalized
                             onAmplitude?.invoke(normalized)
@@ -346,40 +346,86 @@ class FillerVoiceEngine(context: Context) {
                         override fun onBufferReceived(buffer: ByteArray?) = Unit
 
                         override fun onEndOfSpeech() {
+                            if (sessionId != listenSessionSeq) return
                             _isListening.value = false
                             emitAmplitude(0f)
                             onAmplitude?.invoke(0f)
                         }
 
                         override fun onError(error: Int) {
+                            if (sessionId != listenSessionSeq) {
+                                destroyRecognizerOnMain()
+                                return
+                            }
                             _isListening.value = false
                             emitAmplitude(0f)
                             onAmplitude?.invoke(0f)
-                            if (!delivered) {
-                                delivered = true
-                                onError(mapRecognizerError(error))
+                            if (delivered) {
+                                destroyRecognizerOnMain()
+                                return
                             }
+                            // Do not fail immediately on brief silence — silently retry once
+                            val isBriefSilence = error == SpeechRecognizer.ERROR_NO_MATCH ||
+                                error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                            if (isBriefSilence && !silenceRetryUsed && !isReleased.get()) {
+                                delivered = true
+                                destroyRecognizerOnMain()
+                                mainHandler.postDelayed(
+                                    {
+                                        if (sessionId == listenSessionSeq && !isReleased.get()) {
+                                            startListeningInternal(
+                                                sessionId = sessionId,
+                                                silenceRetryUsed = true,
+                                                onTranscript = onTranscript,
+                                                onError = onError,
+                                                onAmplitude = onAmplitude,
+                                                onPartialResult = onPartialResult,
+                                            )
+                                        }
+                                    },
+                                    SILENCE_RETRY_DELAY_MS,
+                                )
+                                return
+                            }
+                            delivered = true
                             destroyRecognizerOnMain()
+                            onError(mapRecognizerError(error))
                         }
 
                         override fun onResults(results: Bundle?) {
+                            if (sessionId != listenSessionSeq) {
+                                destroyRecognizerOnMain()
+                                return
+                            }
                             _isListening.value = false
                             emitAmplitude(0f)
                             onAmplitude?.invoke(0f)
                             if (delivered) return
                             val matches = results
                                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                            val bestMatch = matches?.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+                                ?.map { it.trim() }
+                                ?.filter { it.isNotEmpty() }
+                                .orEmpty()
                             delivered = true
                             destroyRecognizerOnMain()
-                            if (bestMatch.isNotEmpty()) {
-                                onTranscript(bestMatch)
+                            if (matches.isNotEmpty()) {
+                                val (bestCandidate, _) = LocalCommandParser.bestMatchingCandidate(matches)
+                                onTranscript(bestCandidate)
                             } else {
                                 onError("बॉस, आवाज़ साफ़ नहीं सुनाई दी। कृपया दोबारा बोलें।")
                             }
                         }
 
-                        override fun onPartialResults(partialResults: Bundle?) = Unit
+                        override fun onPartialResults(partialResults: Bundle?) {
+                            if (sessionId != listenSessionSeq) return
+                            val partial = partialResults
+                                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                                ?.firstOrNull { it.isNotBlank() }
+                                ?.trim()
+                            if (!partial.isNullOrEmpty()) {
+                                onPartialResult?.invoke(partial)
+                            }
+                        }
 
                         override fun onEvent(eventType: Int, params: Bundle?) = Unit
                     },
@@ -393,7 +439,16 @@ class FillerVoiceEngine(context: Context) {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, LOCALE_HINDI_TAG)
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, LOCALE_HINDI_TAG)
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                    putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
+                    putExtra(
+                        RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
+                        COMPLETE_SILENCE_MS,
+                    )
+                    putExtra(
+                        RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
+                        POSSIBLY_COMPLETE_SILENCE_MS,
+                    )
                 }
 
                 _isListening.value = true
@@ -457,7 +512,7 @@ class FillerVoiceEngine(context: Context) {
         mainHandler.post {
             if (isReleased.get()) return@post
             try {
-                refreshTuningFromPrefs()
+                applyTtsTuning(tts)
                 tts?.stop()
                 if (isTtsReady.get()) {
                     val utteranceId = "${UTTERANCE_FINAL_PREFIX}_${++finalUtteranceSeq}"
@@ -496,6 +551,7 @@ class FillerVoiceEngine(context: Context) {
         finalCallbacks.clear()
         stopTtsPlayback()
         mainHandler.post {
+            listenSessionSeq += 1
             _isListening.value = false
             _isSpeaking.value = false
             emitAmplitude(0f)
@@ -530,7 +586,7 @@ class FillerVoiceEngine(context: Context) {
             if (isReleased.get() || !isTtsReady.get()) return@post
             if (!utteranceId.startsWith(UTTERANCE_FINAL_PREFIX) && finalDelivered.get()) return@post
             try {
-                refreshTuningFromPrefs()
+                applyTtsTuning(tts)
                 val queueMode = if (flush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
                 tts?.speak(text, queueMode, null, utteranceId)
             } catch (_: Exception) {
@@ -575,19 +631,16 @@ class FillerVoiceEngine(context: Context) {
     }
 
     companion object {
-        const val DEFAULT_PITCH = 0.88f
-        const val DEFAULT_SPEECH_RATE = 0.96f
-        const val MIN_PITCH = 0.65f
-        const val MAX_PITCH = 1.35f
-        const val MIN_SPEED = 0.65f
-        const val MAX_SPEED = 1.45f
+        const val FIXED_PITCH = 0.88f
+        const val FIXED_SPEECH_RATE = 0.84f
 
         private const val PREFS_NAME = "daksh_voice_prefs"
         private const val KEY_FILLER_VOICE_ENABLED = "filler_voice_enabled"
-        private const val KEY_VOICE_PITCH = "voice_pitch"
-        private const val KEY_SPEECH_RATE = "voice_speech_rate"
         private const val LOCALE_HINDI_TAG = "hi-IN"
         private const val FILLER_DELAY_MS = 1200L
+        private const val SILENCE_RETRY_DELAY_MS = 250L
+        private const val COMPLETE_SILENCE_MS = 2500L
+        private const val POSSIBLY_COMPLETE_SILENCE_MS = 2000L
 
         private const val UTTERANCE_FILLER = "daksh_filler"
         private const val UTTERANCE_RETRY_FILLER = "daksh_retry_filler"

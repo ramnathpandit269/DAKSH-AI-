@@ -205,9 +205,6 @@ class MainActivity : ComponentActivity() {
                     onBrainInputChanged = viewModel::onBrainInputChanged,
                     onAskDakshClicked = viewModel::onAskDakshClicked,
                     onToggleFillerVoice = viewModel::onToggleFillerVoice,
-                    onVoicePitchChanged = viewModel::onVoicePitchChanged,
-                    onSpeechRateChanged = viewModel::onSpeechRateChanged,
-                    onResetVoiceTuning = viewModel::onResetVoiceTuning,
                     onSpeakButtonClicked = {
                         val granted = hasMicPermission()
                         if (granted || uiState.isListening || uiState.isLiveMode) {
