@@ -11,6 +11,8 @@ import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.AlarmClock
 import android.provider.ContactsContract
 import android.provider.Settings
@@ -21,6 +23,18 @@ import com.daksh.assistant.brain.GeminiBrainClient
 import com.daksh.assistant.vision.CameraVisionHelper
 
 object IntentActionRouter {
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private const val WHATSAPP_PACKAGE = "com.whatsapp"
+    private const val YOUTUBE_PACKAGE = "com.google.android.youtube"
+    private const val WHATSAPP_SEND_INITIAL_DELAY_MS = 1500L
+    private const val WHATSAPP_SEND_RETRY_DELAY_MS = 650L
+    private const val WHATSAPP_SEND_MAX_ATTEMPTS = 3
+
+    data class ExecutionResult(
+        val reply: String,
+        val awaitingAsyncReply: Boolean = false,
+    )
 
     fun isExternalLaunchAction(actionName: String): Boolean {
         return when (actionName.trim().uppercase()) {
@@ -34,6 +48,7 @@ object IntentActionRouter {
             LocalCommandParser.ACTION_SET_ALARM,
             LocalCommandParser.ACTION_SET_TIMER,
             LocalCommandParser.ACTION_YOUTUBE_SEARCH,
+            LocalCommandParser.ACTION_WHATSAPP_MESSAGE,
             -> true
             else -> false
         }
@@ -43,13 +58,30 @@ object IntentActionRouter {
         context: Context,
         action: DakshAction,
         userPrompt: String = "",
-    ): String {
+    ): String = executeWithCallback(
+        context = context,
+        action = action,
+        userPrompt = userPrompt,
+        onAsyncReply = null,
+    ).reply
+
+    fun executeWithCallback(
+        context: Context,
+        action: DakshAction,
+        userPrompt: String = "",
+        onAsyncReply: ((String) -> Unit)? = null,
+    ): ExecutionResult {
         if (action.needsConfirm) {
-            return action.replyHi
+            return ExecutionResult(action.replyHi)
         }
 
         val target = action.target.trim()
-        return when (action.action.trim().uppercase()) {
+        val reply = when (action.action.trim().uppercase()) {
+            LocalCommandParser.ACTION_WHATSAPP_MESSAGE -> return handleWhatsAppMessage(
+                context = context,
+                rawTarget = target,
+                onAsyncReply = onAsyncReply,
+            )
             LocalCommandParser.ACTION_OPEN_APP -> handleDynamicAppLaunch(context, target)
             LocalCommandParser.ACTION_TORCH_ON -> setTorchEnabled(context, enabled = true)
             LocalCommandParser.ACTION_TORCH_OFF -> setTorchEnabled(context, enabled = false)
@@ -79,10 +111,12 @@ object IntentActionRouter {
 
             else -> action.replyHi
         }
+        return ExecutionResult(reply)
     }
 
     private fun handleDynamicAppLaunch(context: Context, rawTarget: String): String {
-        val cleaned = LocalCommandParser.stripStopWords(rawTarget).ifBlank { rawTarget.trim() }
+        val normalizedTarget = LocalCommandParser.normalizeHindiSttTypos(rawTarget)
+        val cleaned = LocalCommandParser.stripStopWords(normalizedTarget).ifBlank { normalizedTarget.trim() }
         if (cleaned.isBlank()) {
             return "बॉस, कौन सा ऐप खोलना है, साफ़ नहीं मिला।"
         }
@@ -102,7 +136,8 @@ object IntentActionRouter {
     }
 
     private fun findInstalledApp(pm: PackageManager, rawQuery: String): ResolvedApp? {
-        val targetNorm = LocalCommandParser.normalizeName(rawQuery)
+        val normalizedQuery = LocalCommandParser.normalizeHindiSttTypos(rawQuery)
+        val targetNorm = LocalCommandParser.normalizeName(normalizedQuery)
         if (targetNorm.isEmpty()) return null
 
         val queryIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
@@ -302,21 +337,140 @@ object IntentActionRouter {
         }
     }
 
+    private fun handleWhatsAppMessage(
+        context: Context,
+        rawTarget: String,
+        onAsyncReply: ((String) -> Unit)?,
+    ): ExecutionResult {
+        val parts = rawTarget.split(LocalCommandParser.WHATSAPP_TARGET_SEPARATOR, limit = 2)
+        val recipientRaw = parts.getOrNull(0)?.trim().orEmpty()
+        val message = parts.getOrNull(1)?.trim().orEmpty()
+
+        if (recipientRaw.isEmpty() || message.isEmpty()) {
+            return ExecutionResult("बॉस, नाम/नंबर और मैसेज दोनों साफ़ नहीं मिले। कृपया फिर से बोलें।")
+        }
+
+        val cleanedInputNumber = recipientRaw.replace(Regex("[\\s\\-()]"), "")
+        val isDigits = cleanedInputNumber.matches(Regex("^\\+?\\d{7,15}$"))
+
+        val (rawPhone, displayName) = if (isDigits) {
+            cleanedInputNumber to recipientRaw
+        } else {
+            val hasContactsPerm = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.READ_CONTACTS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasContactsPerm) {
+                return ExecutionResult("बॉस, कॉन्टैक्ट खोजने के लिए READ_CONTACTS अनुमति चालू करें।")
+            }
+            val match = lookupContactMatch(context, recipientRaw)
+                ?: return ExecutionResult("बॉस, इस नाम से कोई कॉन्टैक्ट नहीं मिला। कृपया सही नाम या नंबर बता दीजिए।")
+            match.number to match.displayName
+        }
+
+        val normalizedDigits = normalizeIndianWhatsAppDigits(rawPhone)
+        if (normalizedDigits.length < 7) {
+            return ExecutionResult("बॉस, इस नाम से कोई कॉन्टैक्ट नहीं मिला। कृपया सही नाम या नंबर बता दीजिए।")
+        }
+
+        val waUri = Uri.parse(
+            "https://api.whatsapp.com/send?phone=$normalizedDigits&text=${Uri.encode(message)}",
+        )
+        val waIntent = Intent(Intent.ACTION_VIEW, waUri).apply {
+            setPackage(WHATSAPP_PACKAGE)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+
+        if (!tryStartActivity(context, waIntent)) {
+            return ExecutionResult("बॉस, आपके फ़ोन में WhatsApp इंस्टॉल नहीं है।")
+        }
+
+        if (DakshAccessibilityService.instance == null) {
+            return ExecutionResult("बॉस, व्हाट्सएप खोल दिया है। ऑटो-सेंड के लिए Settings में Accessibility Service चालू करें।")
+        }
+
+        if (onAsyncReply != null) {
+            scheduleWhatsAppAutoSend(
+                displayName = displayName,
+                attempt = 1,
+                delayMs = WHATSAPP_SEND_INITIAL_DELAY_MS,
+                onAsyncReply = onAsyncReply,
+            )
+            return ExecutionResult(
+                reply = "जी बॉस, $displayName को व्हाट्सएप मैसेज भेज रहा हूँ...",
+                awaitingAsyncReply = true,
+            )
+        }
+
+        scheduleWhatsAppAutoSend(
+            displayName = displayName,
+            attempt = 1,
+            delayMs = WHATSAPP_SEND_INITIAL_DELAY_MS,
+            onAsyncReply = {},
+        )
+        return ExecutionResult("बॉस, $displayName को व्हाट्सएप मैसेज भेज दिया।")
+    }
+
+    private fun scheduleWhatsAppAutoSend(
+        displayName: String,
+        attempt: Int,
+        delayMs: Long,
+        onAsyncReply: (String) -> Unit,
+    ) {
+        mainHandler.postDelayed(
+            {
+                val service = DakshAccessibilityService.instance
+                if (service == null) {
+                    onAsyncReply("बॉस, व्हाट्सएप खोल दिया है। ऑटो-सेंड के लिए Accessibility Service चालू करें।")
+                    return@postDelayed
+                }
+                val clicked = service.clickWhatsAppSendButton()
+                when {
+                    clicked -> onAsyncReply("बॉस, $displayName को व्हाट्सएप मैसेज भेज दिया।")
+                    attempt < WHATSAPP_SEND_MAX_ATTEMPTS -> scheduleWhatsAppAutoSend(
+                        displayName = displayName,
+                        attempt = attempt + 1,
+                        delayMs = WHATSAPP_SEND_RETRY_DELAY_MS,
+                        onAsyncReply = onAsyncReply,
+                    )
+                    else -> onAsyncReply("बॉस, व्हाट्सएप खुल गया लेकिन Send बटन नहीं मिला। कृपया Send दबा दीजिए।")
+                }
+            },
+            delayMs,
+        )
+    }
+
+    private fun normalizeIndianWhatsAppDigits(rawPhone: String): String {
+        val digitsOnly = rawPhone.filter { it.isDigit() }
+        return when {
+            digitsOnly.length == 10 -> "91$digitsOnly"
+            digitsOnly.length == 11 && digitsOnly.startsWith("0") -> "91${digitsOnly.drop(1)}"
+            else -> digitsOnly
+        }
+    }
+
     private fun handleYouTubeSearch(context: Context, query: String, defaultReply: String): String {
-        val cleaned = query.trim()
-        val ytSearchIntent = Intent(Intent.ACTION_SEARCH).apply {
-            setPackage("com.google.android.youtube")
-            putExtra("query", cleaned)
+        val cleanQuery = LocalCommandParser.cleanYouTubeQuery(query).ifBlank { query.trim() }
+        val ytUri = if (cleanQuery.isNotEmpty()) {
+            Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(cleanQuery)}")
+        } else {
+            Uri.parse("https://www.youtube.com/")
+        }
+
+        val ytAppIntent = Intent(Intent.ACTION_VIEW, ytUri).apply {
+            setPackage(YOUTUBE_PACKAGE)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        if (cleaned.isNotEmpty() && tryStartActivity(context, ytSearchIntent)) {
-            return defaultReply.ifBlank { "जी बॉस, YouTube पर $cleaned ढूंढ रहा हूँ।" }
+        if (tryStartActivity(context, ytAppIntent)) {
+            return defaultReply.ifBlank {
+                if (cleanQuery.isNotEmpty()) "जी बॉस, YouTube पर $cleanQuery ढूंढ रहा हूँ।" else "जी बॉस, YouTube खोल रहा हूँ।"
+            }
         }
-        val webUri = Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(cleaned)}")
-        val webIntent = Intent(Intent.ACTION_VIEW, webUri).apply {
+
+        val browserFallback = Intent(Intent.ACTION_VIEW, ytUri).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        return if (tryStartActivity(context, webIntent)) {
+        return if (tryStartActivity(context, browserFallback)) {
             defaultReply.ifBlank { "जी बॉस, YouTube खोल रहा हूँ।" }
         } else {
             "सर, YouTube नहीं खुल सका।"
@@ -399,39 +553,82 @@ object IntentActionRouter {
         }
     }
 
-    private fun lookupContactPhoneNumber(context: Context, contactName: String): String? {
+    private fun lookupContactPhoneNumber(context: Context, contactName: String): String? =
+        lookupContactMatch(context, contactName)?.number
+
+    private fun lookupContactMatch(context: Context, contactName: String): ContactMatch? {
+        val targetTrim = contactName.trim()
+        val targetNorm = LocalCommandParser.normalizeName(targetTrim)
+        if (targetTrim.isEmpty()) return null
+
         val projection = arrayOf(
             ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
             ContactsContract.CommonDataKinds.Phone.NUMBER,
         )
-        val selection = "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?"
-        val selectionArgs = arrayOf("%$contactName%")
         val sortOrder = "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC"
 
-        return try {
+        // First try fast SQL LIKE lookup
+        val sqlResult = try {
             context.contentResolver.query(
                 ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
                 projection,
-                selection,
-                selectionArgs,
+                "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?",
+                arrayOf("%$targetTrim%"),
                 sortOrder,
             )?.use { cursor ->
                 val nameCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
                 val numCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
-                var exactMatch: String? = null
-                var firstMatch: String? = null
-
+                var exactMatch: ContactMatch? = null
+                var firstMatch: ContactMatch? = null
                 while (cursor.moveToNext()) {
-                    val displayName = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else ""
+                    val displayName = if (nameCol >= 0) cursor.getString(nameCol).orEmpty().trim() else ""
                     val number = if (numCol >= 0) cursor.getString(numCol).orEmpty().trim() else ""
                     if (number.isBlank()) continue
-                    if (firstMatch == null) firstMatch = number
-                    if (displayName.equals(contactName, ignoreCase = true)) {
-                        exactMatch = number
+                    val match = ContactMatch(displayName.ifBlank { targetTrim }, number)
+                    if (firstMatch == null) firstMatch = match
+                    if (displayName.equals(targetTrim, ignoreCase = true)) {
+                        exactMatch = match
                         break
                     }
                 }
                 exactMatch ?: firstMatch
+            }
+        } catch (_: SecurityException) {
+            null
+        } catch (_: Exception) {
+            null
+        }
+        if (sqlResult != null || targetNorm.isEmpty()) return sqlResult
+
+        // Fallback: transliterated match so spoken Hindi ("अमित") matches English contact ("Amit")
+        return try {
+            context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                projection,
+                null,
+                null,
+                sortOrder,
+            )?.use { cursor ->
+                val nameCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                val numCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                var exactNorm: ContactMatch? = null
+                var containsNorm: ContactMatch? = null
+                while (cursor.moveToNext()) {
+                    val displayName = if (nameCol >= 0) cursor.getString(nameCol).orEmpty().trim() else ""
+                    val number = if (numCol >= 0) cursor.getString(numCol).orEmpty().trim() else ""
+                    if (displayName.isBlank() || number.isBlank()) continue
+                    val norm = LocalCommandParser.normalizeName(displayName)
+                    if (norm == targetNorm) {
+                        exactNorm = ContactMatch(displayName, number)
+                        break
+                    }
+                    if (containsNorm == null && norm.isNotEmpty() &&
+                        (norm.contains(targetNorm) || targetNorm.contains(norm))
+                    ) {
+                        containsNorm = ContactMatch(displayName, number)
+                    }
+                }
+                exactNorm ?: containsNorm
             }
         } catch (_: SecurityException) {
             null
@@ -477,6 +674,23 @@ object IntentActionRouter {
 
         val isUrl = target.startsWith("http://", ignoreCase = true) ||
             target.startsWith("https://", ignoreCase = true)
+
+        // NEVER route song/video/youtube commands to Chrome
+        val lower = target.lowercase()
+        val latin = LocalCommandParser.transliterateDevanagariToLatin(lower)
+        if (!isUrl && LocalCommandParser.isYouTubeOrMediaCommand(lower, latin)) {
+            return handleYouTubeSearch(context, target, defaultReply)
+        }
+        if (isUrl && (lower.contains("youtube.com") || lower.contains("youtu.be"))) {
+            val ytIntent = Intent(Intent.ACTION_VIEW, Uri.parse(target)).apply {
+                setPackage(YOUTUBE_PACKAGE)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (tryStartActivity(context, ytIntent)) {
+                return defaultReply.ifBlank { "जी बॉस, YouTube खोल रहा हूँ।" }
+            }
+        }
+
         val uri = if (isUrl) {
             Uri.parse(target)
         } else {
@@ -525,5 +739,10 @@ object IntentActionRouter {
         val packageName: String,
         val labelNorm: String,
         val pkgTailNorm: String,
+    )
+
+    private data class ContactMatch(
+        val displayName: String,
+        val number: String,
     )
 }

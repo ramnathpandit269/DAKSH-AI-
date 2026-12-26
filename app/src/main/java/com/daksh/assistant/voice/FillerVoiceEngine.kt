@@ -2,6 +2,8 @@ package com.daksh.assistant.voice
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -11,6 +13,7 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
+import android.util.Log
 import com.daksh.assistant.actions.LocalCommandParser
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -23,6 +26,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -55,11 +60,14 @@ class FillerVoiceEngine(context: Context) {
     val selectedVoiceName: StateFlow<String?> = _selectedVoiceName.asStateFlow()
 
     private val isTtsReady = AtomicBoolean(false)
+    private val isTtsInitializing = AtomicBoolean(false)
     private val finalDelivered = AtomicBoolean(false)
     private val isReleased = AtomicBoolean(false)
     private val retrySpoken = AtomicBoolean(false)
 
     private var tts: TextToSpeech? = null
+    private var ttsInitRetryCount = 0
+    private var pendingSpeech: PendingSpeech? = null
     private var speechRecognizer: SpeechRecognizer? = null
     private var fillerTimerJob: Job? = null
     private var speechPulseJob: Job? = null
@@ -72,31 +80,115 @@ class FillerVoiceEngine(context: Context) {
 
     private val hindiLocale: Locale = Locale.forLanguageTag(LOCALE_HINDI_TAG)
 
+    private data class PendingSpeech(
+        val text: String,
+        val utteranceId: String,
+        val flush: Boolean,
+        val isFinal: Boolean,
+        val onFinished: (() -> Unit)?,
+    )
+
     init {
-        initTts()
+        initTts(isRetry = false)
     }
 
-    private fun initTts() {
-        mainHandler.post {
-            if (isReleased.get()) return@post
+    private fun initTts(isRetry: Boolean) {
+        if (isReleased.get()) return
+        if (!isRetry && isTtsReady.get() && tts != null) return
+        if (!isTtsInitializing.compareAndSet(false, true)) return
+
+        runOnMain {
+            if (isReleased.get()) {
+                isTtsInitializing.set(false)
+                return@runOnMain
+            }
             try {
-                tts = TextToSpeech(appContext) { status ->
-                    if (status == TextToSpeech.SUCCESS && !isReleased.get()) {
-                        val engine = tts
-                        if (engine != null) {
-                            configureHindiMaleVoice(engine)
-                            applyTtsTuning(engine)
-                            attachUtteranceListener(engine)
-                            isTtsReady.set(true)
+                try {
+                    tts?.shutdown()
+                } catch (_: Exception) {
+                    // Ignore previous instance shutdown error.
+                }
+                tts = null
+                isTtsReady.set(false)
+
+                lateinit var newEngine: TextToSpeech
+                newEngine = TextToSpeech(appContext) { status ->
+                    mainHandler.post {
+                        isTtsInitializing.set(false)
+                        if (isReleased.get()) {
+                            try {
+                                newEngine.shutdown()
+                            } catch (_: Exception) {
+                            }
+                            return@post
                         }
-                    } else {
-                        isTtsReady.set(false)
+                        if (status == TextToSpeech.SUCCESS) {
+                            ttsInitRetryCount = 0
+                            tts = newEngine
+                            configureAudioAttributes(newEngine)
+                            configureHindiMaleVoice(newEngine)
+                            applyTtsTuning(newEngine)
+                            attachUtteranceListener(newEngine)
+                            isTtsReady.set(true)
+
+                            val queued = pendingSpeech
+                            pendingSpeech = null
+                            if (queued != null) {
+                                dispatchQueuedSpeechOnMain(queued)
+                            }
+                        } else {
+                            isTtsReady.set(false)
+                            recordTtsError(
+                                "TTS init failed (status=$status, attempt=${ttsInitRetryCount + 1}/$MAX_TTS_INIT_RETRIES)",
+                            )
+                            try {
+                                newEngine.shutdown()
+                            } catch (_: Exception) {
+                            }
+                            tts = null
+                            if (ttsInitRetryCount < MAX_TTS_INIT_RETRIES) {
+                                val delayMs = (ttsInitRetryCount + 1) * TTS_RETRY_BACKOFF_MS
+                                ttsInitRetryCount += 1
+                                mainHandler.postDelayed({ initTts(isRetry = true) }, delayMs)
+                            } else {
+                                val queued = pendingSpeech
+                                pendingSpeech = null
+                                if (queued?.onFinished != null) {
+                                    queued.onFinished.invoke()
+                                }
+                            }
+                        }
                     }
                 }
-            } catch (_: Exception) {
+                tts = newEngine
+            } catch (e: Exception) {
+                isTtsInitializing.set(false)
                 isTtsReady.set(false)
+                recordTtsError("TTS init exception: ${e.message ?: e.javaClass.simpleName}")
+                if (ttsInitRetryCount < MAX_TTS_INIT_RETRIES) {
+                    val delayMs = (ttsInitRetryCount + 1) * TTS_RETRY_BACKOFF_MS
+                    ttsInitRetryCount += 1
+                    mainHandler.postDelayed({ initTts(isRetry = true) }, delayMs)
+                }
             }
         }
+    }
+
+    private fun configureAudioAttributes(engine: TextToSpeech) {
+        try {
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            engine.setAudioAttributes(attrs)
+        } catch (e: Exception) {
+            recordTtsError("AudioAttributes error: ${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    private fun buildSpeakParams(): Bundle = Bundle().apply {
+        putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
+        putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
     }
 
     private fun configureHindiMaleVoice(engine: TextToSpeech) {
@@ -104,20 +196,27 @@ class FillerVoiceEngine(context: Context) {
         if (langResult == TextToSpeech.LANG_MISSING_DATA ||
             langResult == TextToSpeech.LANG_NOT_SUPPORTED
         ) {
+            val reason = if (langResult == TextToSpeech.LANG_MISSING_DATA) {
+                "hi-IN TTS language data missing"
+            } else {
+                "hi-IN TTS language not supported"
+            }
+            recordTtsError("$reason — falling back to default locale")
             engine.setLanguage(Locale.getDefault())
         }
 
         val bestMaleVoice = try {
             selectBestHindiMaleVoice(engine.voices.orEmpty())
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            recordTtsError("TTS voice list error: ${e.message ?: e.javaClass.simpleName}")
             null
         }
         if (bestMaleVoice != null) {
             try {
                 engine.voice = bestMaleVoice
                 _selectedVoiceName.value = bestMaleVoice.name
-            } catch (_: Exception) {
-                // Keep default locale voice if OEM engine rejects explicit assignment.
+            } catch (e: Exception) {
+                recordTtsError("Voice set failed (${bestMaleVoice.name}): ${e.message ?: "error"}")
             }
         }
     }
@@ -181,10 +280,12 @@ class FillerVoiceEngine(context: Context) {
 
                 @Deprecated("Deprecated in Java")
                 override fun onError(utteranceId: String?) {
+                    recordTtsError("TTS playback error (id=${utteranceId ?: "none"})")
                     handleUtteranceEnded(utteranceId)
                 }
 
                 override fun onError(utteranceId: String?, errorCode: Int) {
+                    recordTtsError("TTS playback error: ${mapTtsErrorCode(errorCode)} (code=$errorCode)")
                     handleUtteranceEnded(utteranceId)
                 }
 
@@ -248,8 +349,8 @@ class FillerVoiceEngine(context: Context) {
         try {
             engine.setPitch(FIXED_PITCH)
             engine.setSpeechRate(FIXED_SPEECH_RATE)
-        } catch (_: Exception) {
-            // Keep running if OEM TTS rejects custom pitch/rate bounds.
+        } catch (e: Exception) {
+            recordTtsError("TTS pitch/rate error: ${e.message ?: e.javaClass.simpleName}")
         }
     }
 
@@ -449,6 +550,10 @@ class FillerVoiceEngine(context: Context) {
                         RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
                         POSSIBLY_COMPLETE_SILENCE_MS,
                     )
+                    putExtra(
+                        RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS,
+                        MINIMUM_SPEECH_MS,
+                    )
                 }
 
                 _isListening.value = true
@@ -509,36 +614,93 @@ class FillerVoiceEngine(context: Context) {
             return
         }
 
-        mainHandler.post {
-            if (isReleased.get()) return@post
-            try {
-                applyTtsTuning(tts)
-                tts?.stop()
-                if (isTtsReady.get()) {
-                    val utteranceId = "${UTTERANCE_FINAL_PREFIX}_${++finalUtteranceSeq}"
-                    if (onFinished != null) {
-                        finalCallbacks[utteranceId] = onFinished
-                        // Safety fallback in case OEM TTS engine never invokes onDone
-                        val estimatedMs = (cleaned.length * 85L).coerceIn(2200L, 14000L)
-                        finalFallbackJob = scope.launch {
-                            delay(estimatedMs)
-                            val pending = finalCallbacks.remove(utteranceId)
-                            if (pending != null) {
-                                stopSpeechPulseWave()
-                                _isSpeaking.value = false
-                                emitAmplitude(0f)
-                                mainHandler.post {
-                                    if (!isReleased.get()) pending()
-                                }
-                            }
-                        }
-                    }
-                    tts?.speak(cleaned, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
-                } else {
-                    onFinished?.invoke()
+        runOnMain {
+            if (isReleased.get()) return@runOnMain
+            val utteranceId = "${UTTERANCE_FINAL_PREFIX}_${++finalUtteranceSeq}"
+            val item = PendingSpeech(
+                text = cleaned,
+                utteranceId = utteranceId,
+                flush = true,
+                isFinal = true,
+                onFinished = onFinished,
+            )
+            if (isTtsReady.get() && tts != null) {
+                dispatchQueuedSpeechOnMain(item)
+            } else {
+                pendingSpeech = item
+                ttsInitRetryCount = 0
+                initTts(isRetry = true)
+                if (onFinished != null) {
+                    scheduleFinalFallback(utteranceId, cleaned.length + 30)
+                    finalCallbacks[utteranceId] = onFinished
                 }
-            } catch (_: Exception) {
-                onFinished?.invoke()
+            }
+        }
+    }
+
+    private fun dispatchQueuedSpeechOnMain(item: PendingSpeech) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { dispatchQueuedSpeechOnMain(item) }
+            return
+        }
+        val engine = tts ?: run {
+            recordTtsError("TTS engine null when speaking — reinitializing")
+            pendingSpeech = if (item.isFinal) item else null
+            initTts(isRetry = true)
+            return
+        }
+        if (isReleased.get()) return
+        if (!item.isFinal && finalDelivered.get()) return
+
+        try {
+            if (item.isFinal && item.onFinished != null) {
+                finalCallbacks[item.utteranceId] = item.onFinished
+                scheduleFinalFallback(item.utteranceId, item.text.length)
+            }
+
+            applyTtsTuning(engine)
+            val queueMode = if (item.flush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            val result = engine.speak(item.text, queueMode, buildSpeakParams(), item.utteranceId)
+            if (result == TextToSpeech.ERROR) {
+                val activeVoice = _selectedVoiceName.value ?: "default"
+                recordTtsError("TTS speak() returned ERROR (voice=$activeVoice) — retrying")
+                // Retry once after falling back to default hi-IN locale voice (avoids broken network voice)
+                val langRes = engine.setLanguage(hindiLocale)
+                if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    engine.setLanguage(Locale.getDefault())
+                }
+                applyTtsTuning(engine)
+                val retryResult = engine.speak(item.text, TextToSpeech.QUEUE_FLUSH, buildSpeakParams(), item.utteranceId)
+                if (retryResult == TextToSpeech.ERROR) {
+                    recordTtsError("TTS retry speak() returned ERROR — reinitializing engine")
+                    isTtsReady.set(false)
+                    pendingSpeech = if (item.isFinal) item else null
+                    ttsInitRetryCount = 0
+                    initTts(isRetry = true)
+                }
+            }
+        } catch (e: Exception) {
+            recordTtsError("TTS speak exception: ${e.message ?: e.javaClass.simpleName}")
+            if (item.isFinal) {
+                finalCallbacks.remove(item.utteranceId)?.invoke()
+            }
+        }
+    }
+
+    private fun scheduleFinalFallback(utteranceId: String, charCount: Int) {
+        finalFallbackJob?.cancel()
+        // Safety fallback in case OEM TTS engine never invokes onDone
+        val estimatedMs = (charCount * 90L).coerceIn(2600L, 16000L)
+        finalFallbackJob = scope.launch {
+            delay(estimatedMs)
+            val pending = finalCallbacks.remove(utteranceId)
+            if (pending != null) {
+                stopSpeechPulseWave()
+                _isSpeaking.value = false
+                emitAmplitude(0f)
+                mainHandler.post {
+                    if (!isReleased.get()) pending()
+                }
             }
         }
     }
@@ -581,16 +743,30 @@ class FillerVoiceEngine(context: Context) {
         fillerTimerJob = null
     }
 
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
     private fun speakOnMain(text: String, utteranceId: String, flush: Boolean) {
-        mainHandler.post {
-            if (isReleased.get() || !isTtsReady.get()) return@post
-            if (!utteranceId.startsWith(UTTERANCE_FINAL_PREFIX) && finalDelivered.get()) return@post
-            try {
-                applyTtsTuning(tts)
-                val queueMode = if (flush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-                tts?.speak(text, queueMode, null, utteranceId)
-            } catch (_: Exception) {
-                // Fail silently to avoid crashing during audio focus issues.
+        runOnMain {
+            if (isReleased.get()) return@runOnMain
+            if (!utteranceId.startsWith(UTTERANCE_FINAL_PREFIX) && finalDelivered.get()) return@runOnMain
+            val item = PendingSpeech(
+                text = text,
+                utteranceId = utteranceId,
+                flush = flush,
+                isFinal = false,
+                onFinished = null,
+            )
+            if (isTtsReady.get() && tts != null) {
+                dispatchQueuedSpeechOnMain(item)
+            } else {
+                pendingSpeech = item
+                initTts(isRetry = true)
             }
         }
     }
@@ -630,21 +806,49 @@ class FillerVoiceEngine(context: Context) {
         else -> "आवाज़ पहचानने में त्रुटि आई (code $errorCode)।"
     }
 
+    private fun mapTtsErrorCode(errorCode: Int): String = when (errorCode) {
+        TextToSpeech.ERROR_SYNTHESIS -> "ERROR_SYNTHESIS"
+        TextToSpeech.ERROR_SERVICE -> "ERROR_SERVICE"
+        TextToSpeech.ERROR_OUTPUT -> "ERROR_OUTPUT"
+        TextToSpeech.ERROR_NETWORK -> "ERROR_NETWORK"
+        TextToSpeech.ERROR_NETWORK_TIMEOUT -> "ERROR_NETWORK_TIMEOUT"
+        TextToSpeech.ERROR_INVALID_REQUEST -> "ERROR_INVALID_REQUEST"
+        TextToSpeech.ERROR_NOT_INSTALLED_YET -> "ERROR_NOT_INSTALLED_YET"
+        else -> "ERROR_UNKNOWN"
+    }
+
     companion object {
+        private const val TAG = "DakshTTS"
         const val FIXED_PITCH = 0.88f
         const val FIXED_SPEECH_RATE = 0.84f
+
+        private val _lastTtsError = MutableStateFlow<String?>(null)
+        val lastTtsError: StateFlow<String?> = _lastTtsError.asStateFlow()
+
+        fun clearTtsError() {
+            _lastTtsError.value = null
+        }
+
+        private fun recordTtsError(detail: String) {
+            Log.e(TAG, detail)
+            val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+            _lastTtsError.value = "$time — $detail"
+        }
 
         private const val PREFS_NAME = "daksh_voice_prefs"
         private const val KEY_FILLER_VOICE_ENABLED = "filler_voice_enabled"
         private const val LOCALE_HINDI_TAG = "hi-IN"
         private const val FILLER_DELAY_MS = 1200L
         private const val SILENCE_RETRY_DELAY_MS = 250L
-        private const val COMPLETE_SILENCE_MS = 2500L
-        private const val POSSIBLY_COMPLETE_SILENCE_MS = 2000L
+        private const val COMPLETE_SILENCE_MS = 3000L
+        private const val POSSIBLY_COMPLETE_SILENCE_MS = 2200L
+        private const val MINIMUM_SPEECH_MS = 1500L
 
         private const val UTTERANCE_FILLER = "daksh_filler"
         private const val UTTERANCE_RETRY_FILLER = "daksh_retry_filler"
         private const val UTTERANCE_FINAL_PREFIX = "daksh_final"
+        private const val MAX_TTS_INIT_RETRIES = 3
+        private const val TTS_RETRY_BACKOFF_MS = 700L
 
         private val MALE_TOKENS = listOf(
             "male", "hid", "hie", "prabhat", "madhur", "rishi", "arjun", "mohan", "hemant", "amit",

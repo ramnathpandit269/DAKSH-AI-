@@ -41,6 +41,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.daksh.assistant.memory.ChatHistoryEntry
 import com.daksh.assistant.memory.TaskLogEntry
 import com.daksh.assistant.ui.theme.EmeraldGlowWash
 import com.daksh.assistant.ui.theme.EmeraldPrimary
@@ -80,6 +81,7 @@ enum class DakshTab(
 fun DakshScreen(
     uiState: DakshUiState,
     tasks: List<TaskLogEntry>,
+    chats: List<ChatHistoryEntry> = emptyList(),
     onToggleLiveMode: () -> Unit,
     onApiKeyChanged: (String) -> Unit,
     onToggleApiKeyVisibility: () -> Unit,
@@ -107,6 +109,7 @@ fun DakshScreen(
     onTestCameraVision: () -> Unit,
     onStartOverlayService: () -> Unit,
     onStopOverlayService: () -> Unit,
+    onClearTtsError: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var selectedTab by rememberSaveable { mutableStateOf(DakshTab.HOME) }
@@ -154,7 +157,10 @@ fun DakshScreen(
                             onToggleLiveMode = onToggleLiveMode,
                         )
 
-                        DakshTab.TASKS -> TasksTabScreen(tasks = tasks)
+                        DakshTab.TASKS -> TasksTabScreen(
+                            tasks = tasks,
+                            chats = chats,
+                        )
 
                         DakshTab.SETTINGS -> SettingsTabScreen(
                             uiState = uiState,
@@ -184,6 +190,7 @@ fun DakshScreen(
                             onTestCameraVision = onTestCameraVision,
                             onStartOverlayService = onStartOverlayService,
                             onStopOverlayService = onStopOverlayService,
+                            onClearTtsError = onClearTtsError,
                         )
                     }
                 }

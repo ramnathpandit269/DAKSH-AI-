@@ -155,6 +155,7 @@ fun SettingsTabScreen(
     onTestCameraVision: () -> Unit,
     onStartOverlayService: () -> Unit,
     onStopOverlayService: () -> Unit,
+    onClearTtsError: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val focusManager = LocalFocusManager.current
@@ -223,6 +224,8 @@ fun SettingsTabScreen(
                 isFillerVoiceEnabled = uiState.isFillerVoiceEnabled,
                 isListening = uiState.isListening,
                 voiceError = uiState.voiceError,
+                ttsError = uiState.ttsError,
+                onClearTtsError = onClearTtsError,
                 onBrainInputChanged = onBrainInputChanged,
                 onAskDakshClicked = {
                     focusManager.clearFocus()
@@ -470,19 +473,12 @@ private fun ApiConfigPanel(
                 readOnly = true,
                 singleLine = true,
                 label = { Text(stringResource(R.string.model_label)) },
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.Rounded.Memory,
-                        contentDescription = stringResource(R.string.model_dropdown_desc),
-                        tint = NeonMint,
-                        modifier = Modifier.size(20.dp),
-                    )
-                },
                 trailingIcon = {
                     ExposedDropdownMenuDefaults.TrailingIcon(expanded = modelMenuExpanded)
                 },
                 textStyle = MaterialTheme.typography.bodyMedium.copy(
                     fontFamily = JetBrainsMonoFontFamily,
+                    fontSize = 12.5.sp,
                     color = TextPrimary,
                 ),
                 shape = RoundedCornerShape(12.dp),
@@ -514,9 +510,12 @@ private fun ApiConfigPanel(
                             Text(
                                 text = model,
                                 fontFamily = JetBrainsMonoFontFamily,
-                                fontSize = 14.sp,
+                                fontSize = 13.sp,
                                 color = if (isSelected) EmeraldPrimary else TextPrimary,
                                 fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         },
                         trailingIcon = if (isSelected) {
@@ -555,6 +554,7 @@ private fun ApiConfigPanel(
                     .heightIn(min = 50.dp)
                     .testTag("save_button"),
                 shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                 border = BorderStroke(1.dp, EmeraldBorder),
                 colors = ButtonDefaults.outlinedButtonColors(
                     containerColor = EmeraldGlowWash.copy(alpha = 0.55f),
@@ -571,6 +571,7 @@ private fun ApiConfigPanel(
                     text = stringResource(R.string.save_button),
                     style = MaterialTheme.typography.labelLarge,
                     maxLines = 1,
+                    softWrap = false,
                 )
             }
 
@@ -588,7 +589,7 @@ private fun ApiConfigPanel(
                     )
                     .testTag("test_connection_button"),
                 shape = RoundedCornerShape(12.dp),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = Color.Transparent,
                     disabledContainerColor = PanelElevated,
@@ -602,24 +603,27 @@ private fun ApiConfigPanel(
                         color = NeonMint,
                         strokeWidth = 2.dp,
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = stringResource(R.string.status_testing),
                         style = MaterialTheme.typography.labelLarge,
                         color = NeonMint,
                         maxLines = 1,
+                        softWrap = false,
                     )
                 } else {
                     Icon(
                         imageVector = Icons.Rounded.Bolt,
                         contentDescription = null,
-                        modifier = Modifier.size(19.dp),
+                        modifier = Modifier.size(18.dp),
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
                     Text(
                         text = stringResource(R.string.test_connection_button),
                         style = MaterialTheme.typography.labelLarge,
                         maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -897,6 +901,8 @@ private fun BrainTestPanel(
     isFillerVoiceEnabled: Boolean,
     isListening: Boolean,
     voiceError: String?,
+    ttsError: String?,
+    onClearTtsError: () -> Unit,
     onBrainInputChanged: (String) -> Unit,
     onAskDakshClicked: () -> Unit,
     onToggleFillerVoice: (Boolean) -> Unit,
@@ -1091,7 +1097,7 @@ private fun BrainTestPanel(
         }
 
         AnimatedVisibility(
-            visible = voiceError != null || brainStatus != null || brainAction != null,
+            visible = voiceError != null || ttsError != null || brainStatus != null || brainAction != null,
             enter = fadeIn() + expandVertically(),
             exit = fadeOut() + shrinkVertically(),
         ) {
@@ -1126,6 +1132,59 @@ private fun BrainTestPanel(
                             color = TextPrimary,
                             modifier = Modifier.testTag("voice_error_text"),
                         )
+                    }
+                }
+
+                if (ttsError != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(AmberWash)
+                            .border(1.dp, SignalAmber.copy(alpha = 0.44f), RoundedCornerShape(10.dp))
+                            .padding(start = 12.dp, top = 6.dp, bottom = 6.dp, end = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ErrorOutline,
+                            contentDescription = null,
+                            tint = SignalAmber,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.tts_error_label),
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    letterSpacing = 0.8.sp,
+                                ),
+                                color = SignalAmber,
+                            )
+                            Text(
+                                text = ttsError,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = 11.5.sp,
+                                ),
+                                color = TextPrimary,
+                                modifier = Modifier.testTag("tts_error_log_text"),
+                            )
+                        }
+                        IconButton(
+                            onClick = onClearTtsError,
+                            modifier = Modifier.testTag("clear_tts_error_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Close,
+                                contentDescription = stringResource(R.string.clear_tts_error_desc),
+                                tint = TextSecondary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
                     }
                 }
 

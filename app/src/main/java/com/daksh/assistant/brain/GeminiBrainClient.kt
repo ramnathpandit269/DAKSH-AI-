@@ -54,7 +54,7 @@ class GeminiBrainClient(
             emitResult(
                 onResult,
                 DakshAction(
-                    replyHi = "सर, पहले अपनी Gemini API key डालकर Save कर दीजिए।",
+                    replyHi = OFFLINE_FRIENDLY_REPLY_HI,
                     action = ACTION_REPLY_ONLY,
                     target = "",
                     needsConfirm = false,
@@ -98,7 +98,7 @@ class GeminiBrainClient(
             emitResult(
                 onResult,
                 DakshAction(
-                    replyHi = "सर, पहले अपनी Gemini API key डालकर Save कर दीजिए।",
+                    replyHi = OFFLINE_FRIENDLY_REPLY_HI,
                     action = ACTION_REPLY_ONLY,
                     target = "",
                     needsConfirm = false,
@@ -191,7 +191,7 @@ class GeminiBrainClient(
                         delay(backoffMs)
                     } else {
                         finalAction = DakshAction(
-                            replyHi = "बॉस, अभी सभी मॉडल व्यस्त हैं (HTTP 429)। कृपया कुछ सेकंड बाद फिर प्रयास करें।",
+                            replyHi = OFFLINE_FRIENDLY_REPLY_HI,
                             action = ACTION_REPLY_ONLY,
                             target = "",
                             needsConfirm = false,
@@ -204,7 +204,7 @@ class GeminiBrainClient(
                         emitStatus(onStatus, STATUS_RETRYING)
                     } else {
                         finalAction = DakshAction(
-                            replyHi = "सर, सभी मॉडल से समय पर उत्तर नहीं मिला (timeout)। कृपया फिर से कोशिश करें।",
+                            replyHi = OFFLINE_FRIENDLY_REPLY_HI,
                             action = ACTION_REPLY_ONLY,
                             target = "",
                             needsConfirm = false,
@@ -227,7 +227,7 @@ class GeminiBrainClient(
         emitResult(
             onResult,
             finalAction ?: DakshAction(
-                replyHi = "बॉस, अभी अनुरोध पूरा नहीं हो सका। कृपया दोबारा कोशिश करें।",
+                replyHi = OFFLINE_FRIENDLY_REPLY_HI,
                 action = ACTION_REPLY_ONLY,
                 target = "",
                 needsConfirm = false,
@@ -279,7 +279,7 @@ class GeminiBrainClient(
                             .ifBlank { response.message.ifBlank { "Request failed" } }
                         AttemptResult.FatalError(
                             errorCode = response.code,
-                            messageHi = "सर, अनुरोध में त्रुटि आई (HTTP ${response.code}): $apiError",
+                            messageHi = OFFLINE_FRIENDLY_REPLY_HI,
                         )
                     }
                 }
@@ -290,15 +290,15 @@ class GeminiBrainClient(
             AttemptResult.Timeout
         } catch (_: InterruptedIOException) {
             AttemptResult.Timeout
-        } catch (ioe: IOException) {
+        } catch (_: IOException) {
             AttemptResult.FatalError(
                 errorCode = null,
-                messageHi = "बॉस, नेटवर्क कनेक्शन में समस्या है: ${ioe.localizedMessage ?: "Network error"}",
+                messageHi = OFFLINE_FRIENDLY_REPLY_HI,
             )
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             AttemptResult.FatalError(
                 errorCode = null,
-                messageHi = "सर, कुछ तकनीकी गड़बड़ी हुई: ${e.localizedMessage ?: "Unexpected error"}",
+                messageHi = OFFLINE_FRIENDLY_REPLY_HI,
             )
         }
     }
@@ -531,6 +531,9 @@ class GeminiBrainClient(
     }
 
     companion object {
+        const val OFFLINE_FRIENDLY_REPLY_HI =
+            "किसी तकनीकी कारण से अभी ऑनलाइन जानकारी नहीं मिल पा रही है, लेकिन मैं आपके फ़ोन के सारे ऑफ़लाइन काम कर सकता हूँ।"
+
         const val STATUS_THINKING = "thinking"
         const val STATUS_RETRYING = "retrying"
 

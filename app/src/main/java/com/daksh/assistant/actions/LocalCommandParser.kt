@@ -23,6 +23,11 @@ object LocalCommandParser {
     const val ACTION_SET_ALARM = "SET_ALARM"
     const val ACTION_SET_TIMER = "SET_TIMER"
     const val ACTION_YOUTUBE_SEARCH = "YOUTUBE_SEARCH"
+    const val ACTION_WHATSAPP_MESSAGE = "WHATSAPP_MESSAGE"
+    const val WHATSAPP_TARGET_SEPARATOR = "||"
+
+    private const val CREATOR_REPLY_HI =
+        "मुझे अक्षय कुमार प्रजापति ने बनाया है। जी बोलिए, और क्या मदद करूँ?"
 
     fun bestMatchingCandidate(candidates: List<String>): Pair<String, LocalCommand?> {
         val cleanedList = candidates.map { it.trim() }.filter { it.isNotEmpty() }
@@ -40,9 +45,23 @@ object LocalCommandParser {
         val input = rawInput.trim()
         if (input.isEmpty()) return null
 
-        val lower = input.lowercase()
+        val normalizedInput = normalizeHindiSttTypos(input)
+        val lower = normalizedInput.lowercase()
         val latin = transliterateDevanagariToLatin(lower)
-        val norm = normalizeName(input)
+        val norm = normalizeName(normalizedInput)
+
+        // 0. Creator Identity (0-API instant reply)
+        if (isCreatorQuestion(lower, latin)) {
+            return LocalCommand(
+                action = DakshAction(
+                    replyHi = CREATOR_REPLY_HI,
+                    action = GeminiBrainClient.ACTION_REPLY_ONLY,
+                    target = "",
+                    needsConfirm = false,
+                ),
+                shouldMinimize = false,
+            )
+        }
 
         // 1. Greetings (0-API instant reply)
         if (isGreeting(lower, norm)) {
@@ -177,6 +196,19 @@ object LocalCommandParser {
             )
         }
 
+        // 6.5 WhatsApp Auto-Message (handle BEFORE multi-step guard so it runs 0-API)
+        parseWhatsAppMessage(normalizedInput, lower, latin)?.let { (recipient, message) ->
+            return LocalCommand(
+                action = DakshAction(
+                    replyHi = "जी बॉस, $recipient को व्हाट्सएप मैसेज भेज रहा हूँ।",
+                    action = ACTION_WHATSAPP_MESSAGE,
+                    target = "$recipient$WHATSAPP_TARGET_SEPARATOR$message",
+                    needsConfirm = false,
+                ),
+                shouldMinimize = true,
+            )
+        }
+
         // Skip greedy local routing when user gives a multi-step in-app command
         if (containsInAppActionKeywords(lower, latin)) {
             return null
@@ -196,7 +228,7 @@ object LocalCommandParser {
         }
 
         // 8. YouTube search
-        parseYouTubeSearch(input, lower, latin)?.let { query ->
+        parseYouTubeSearch(normalizedInput, lower, latin)?.let { query ->
             return LocalCommand(
                 action = DakshAction(
                     replyHi = "जी बॉस, YouTube पर $query ढूंढ रहा हूँ।",
@@ -209,7 +241,7 @@ object LocalCommandParser {
         }
 
         // 9. Maps navigation / search
-        parseMapsQuery(input, lower, latin)?.let { query ->
+        parseMapsQuery(normalizedInput, lower, latin)?.let { query ->
             return LocalCommand(
                 action = DakshAction(
                     replyHi = "जी बॉस, Maps खोल रहा हूँ।",
@@ -222,7 +254,7 @@ object LocalCommandParser {
         }
 
         // 10. Chrome URL or Web Search
-        parseChromeQuery(input, lower, latin)?.let { query ->
+        parseChromeQuery(normalizedInput, lower, latin)?.let { query ->
             return LocalCommand(
                 action = DakshAction(
                     replyHi = "जी बॉस, Chrome में खोल रहा हूँ।",
@@ -235,7 +267,7 @@ object LocalCommandParser {
         }
 
         // 11. Dynamic Open App (matches ANY installed app via PackageManager)
-        parseOpenAppTarget(input, lower)?.let { appName ->
+        parseOpenAppTarget(normalizedInput, lower)?.let { appName ->
             return LocalCommand(
                 action = DakshAction(
                     replyHi = "खोल रहा हूँ बॉस: $appName",
@@ -248,6 +280,31 @@ object LocalCommandParser {
         }
 
         return null
+    }
+
+    private fun isCreatorQuestion(lower: String, latin: String): Boolean {
+        val hiMatch = hasAny(
+            lower,
+            "तुमको किसने बनाया",
+            "तुम्हें किसने बनाया",
+            "तुम्हे किसने बनाया",
+            "आपको किसने बनाया",
+            "तुझे किसने बनाया",
+            "किसने बनाया",
+        )
+        val enMatch = hasAny(
+            latin,
+            "who made you",
+            "who created you",
+            "who built you",
+            "who is your creator",
+            "tumko kisne banaya",
+            "tumhe kisne banaya",
+            "aapko kisne banaya",
+            "tujhe kisne banaya",
+            "kisne banaya",
+        )
+        return hiMatch || enMatch
     }
 
     private fun isGreeting(lower: String, norm: String): Boolean {
@@ -376,19 +433,86 @@ object LocalCommandParser {
         return cleaned.takeIf { it.isNotEmpty() }
     }
 
-    private fun parseYouTubeSearch(raw: String, lower: String, latin: String): String? {
-        val mentionsYouTube = hasAny(lower, "यूट्यूब") || hasAny(latin, "youtube")
-        if (!mentionsYouTube) return null
-        val hasSearchIntent = hasAny(lower, "सर्च", "ढूंढो", "बजाओ", "चलाओ", "दिखाओ", "लगाओ") ||
-            hasAny(latin, "search", "play", "find", "dikhao", "chalao", "bajao")
-        if (!hasSearchIntent) return null
-        val query = stripStopWords(
-            raw
-                .replace(Regex("(यूट्यूब|youtube)", RegexOption.IGNORE_CASE), " ")
-                .replace(Regex("\\b(par|pe|in|on|per)\\b", RegexOption.IGNORE_CASE), " ")
-                .replace(Regex("(पर|पे|में)", RegexOption.IGNORE_CASE), " "),
+    private fun parseWhatsAppMessage(raw: String, lower: String, latin: String): Pair<String, String>? {
+        val mentionsWhatsApp = hasAny(lower, "व्हाट्सएप", "व्हाट्सऐप", "वाट्सएप", "वॉट्सऐप", "वॉट्सएप") ||
+            hasAny(latin, "whatsapp", "whats app", "watsapp")
+        if (!mentionsWhatsApp) return null
+
+        val hasMsgIntent = hasAny(lower, "मैसेज", "मेसेज", "संदेश", "भेजो", "भेज दो") ||
+            hasAny(latin, "message", "msg", "bhejo", "send")
+        if (!hasMsgIntent) return null
+
+        // Primary Hindi/Hinglish pattern: "WhatsApp पर <name/number> को मैसेज करो <message>"
+        val patterns = listOf(
+            Regex(
+                """(?:व्हाट्सएप|व्हाट्सऐप|वाट्सएप|वॉट्सऐप|वॉट्सएप|whatsapp|whats\s*app|watsapp)\s*(?:पर|पे|में|par|pe|on|in)?\s*(.+?)\s*(?:को|ko)\s*(?:मैसेज|मेसेज|संदेश|message|msg)?\s*(?:करो|कर दो|भेजो|भेज दो|लिखो|likho|karo|kar do|bhejo|bhej do|send)?\s*(?:कि|ki|that|:|-)?\s*(.+)""",
+                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+            ),
+            Regex(
+                """(?:मैसेज|मेसेज|message|msg)\s*(?:करो|कर दो|भेजो|send|karo|bhejo)?\s*(.+?)\s*(?:को|ko)\s*(?:व्हाट्सएप|व्हाट्सऐप|वाट्सएप|whatsapp)\s*(?:पर|पे|par|pe|on)?\s*(.+)""",
+                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+            ),
         )
-        return query.takeIf { it.isNotBlank() }
+
+        for (pattern in patterns) {
+            val match = pattern.find(raw.trim()) ?: continue
+            val rawRecipient = match.groupValues[1]
+                .replace(Regex("(हे दक्ष|दक्ष|मेरे लिए|कृपया|प्लीज़|प्लीज|जरा|पर|पे)", RegexOption.IGNORE_CASE), " ")
+                .replace(Regex("\\b(hey daksh|daksh|please|for me|par|pe|to)\\b", RegexOption.IGNORE_CASE), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            val rawMessage = match.groupValues[2]
+                .replace(Regex("^(?:मैसेज|मेसेज|संदेश|करो|कर दो|भेजो|भेज दो|लिखो|कि|:|-|\\s)+", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("^(?:message|msg|karo|kar do|bhejo|bhej do|send|likho|ki|that|:|-|\\s)+", RegexOption.IGNORE_CASE), "")
+                .trim()
+            if (rawRecipient.isNotEmpty() && rawMessage.isNotEmpty()) {
+                return rawRecipient to rawMessage
+            }
+        }
+        return null
+    }
+
+    fun isYouTubeOrMediaCommand(lower: String, latin: String): Boolean {
+        val hiMatch = hasAny(lower, "यूट्यूब", "गाना", "गाण", "गाने", "सॉन्ग", "वीडियो", "विडियो")
+        val enMatch = hasAny(latin, "youtube", "song", "songs", "video", "videos", "gana", "gane", "music")
+        return hiMatch || enMatch
+    }
+
+    fun cleanYouTubeQuery(raw: String): String {
+        val noisyHindi = listOf(
+            "हे दक्ष", "दक्ष", "मेरे लिए", "सर्च करो", "यूट्यूब", "खोलो", "ओपन",
+            "और", "सर्च", "चलाओ", "बजाओ", "दिखाओ", "लगाओ", "ढूंढो",
+            "पर", "पे", "में", "का", "के", "की",
+        )
+        var cleaned = normalizeHindiSttTypos(raw)
+        for (phrase in noisyHindi) {
+            cleaned = cleaned.replace(phrase, " ", ignoreCase = true)
+        }
+        cleaned = cleaned
+            .replace(
+                Regex("\\b(hey daksh|daksh|for me|youtube|open|search|and|aur|play|show|find|on|in|par|pe|mein|ka|ke|ki|chalao|bajao|kholo|karo|please)\\b", RegexOption.IGNORE_CASE),
+                " ",
+            )
+            .replace(Regex("[.,!?;:'\"|।]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return cleaned
+    }
+
+    private fun parseYouTubeSearch(raw: String, lower: String, latin: String): String? {
+        if (!isYouTubeOrMediaCommand(lower, latin)) return null
+
+        val mentionsYouTube = hasAny(lower, "यूट्यूब") || hasAny(latin, "youtube")
+        val hasMediaWord = hasAny(lower, "गाना", "गाण", "गाने", "सॉन्ग", "वीडियो", "विडियो") ||
+            hasAny(latin, "song", "songs", "video", "videos", "gana", "gane")
+        val hasSearchIntent = hasAny(lower, "सर्च", "ढूंढो", "बजाओ", "चलाओ", "दिखाओ", "लगाओ", "सुनना", "सुनाओ") ||
+            hasAny(latin, "search", "play", "find", "dikhao", "chalao", "bajao", "sunao")
+
+        if (!hasSearchIntent && !hasMediaWord) return null
+        if (!mentionsYouTube && !hasMediaWord) return null
+
+        val cleanQuery = cleanYouTubeQuery(raw)
+        return cleanQuery.takeIf { it.isNotBlank() }
     }
 
     private fun parseMapsQuery(raw: String, lower: String, latin: String): String? {
@@ -407,7 +531,14 @@ object LocalCommandParser {
         val isUrl = raw.contains("http://", ignoreCase = true) || raw.contains("https://", ignoreCase = true)
         if (isUrl) {
             val urlMatch = Regex("https?://\\S+", RegexOption.IGNORE_CASE).find(raw)
-            return urlMatch?.value
+            val url = urlMatch?.value
+            if (url != null && !url.contains("youtube.com", ignoreCase = true) && !url.contains("youtu.be", ignoreCase = true)) {
+                return url
+            }
+        }
+        // NEVER send song/video/youtube commands to Chrome
+        if (isYouTubeOrMediaCommand(lower, latin)) {
+            return null
         }
         val hasSearchIntent = hasAny(lower, "सर्च", "गूगल पर", "क्रोम में", "ढूंढो") ||
             hasAny(latin, "google ", "search ", "chrome mein", "search on")
@@ -446,17 +577,27 @@ object LocalCommandParser {
             .trim()
     }
 
+    fun normalizeHindiSttTypos(input: String): String {
+        if (input.isBlank()) return input
+        var text = input
+        for ((pattern, replacement) in HINDI_STT_TYPO_RULES) {
+            text = pattern.replace(text, replacement)
+        }
+        return text
+    }
+
     fun normalizeName(input: String): String {
-        val latin = transliterateDevanagariToLatin(input.lowercase())
+        val typoNormalized = normalizeHindiSttTypos(input.lowercase())
+        val latin = transliterateDevanagariToLatin(typoNormalized)
         return latin.replace(Regex("[^a-z0-9]"), "")
     }
 
     fun transliterateDevanagariToLatin(input: String): String {
-        // Check well-known common Hindi phonetic app names first for ultra-accurate matching
-        var text = input
+        // Check well-known common Hindi phonetic app names & STT typos first for ultra-accurate matching
+        var text = normalizeHindiSttTypos(input)
         KNOWN_HINDI_APP_MAP.forEach { (hi, en) ->
-            if (text.contains(hi)) {
-                text = text.replace(hi, en)
+            if (text.contains(hi, ignoreCase = true)) {
+                text = text.replace(hi, en, ignoreCase = true)
             }
         }
         val out = StringBuilder(text.length)
@@ -477,32 +618,77 @@ object LocalCommandParser {
     private fun hasAny(text: String, vararg tokens: String): Boolean =
         tokens.any { text.contains(it) }
 
+    // Ordered longest-first so full app names are replaced before shorter stems (e.g., क्वाट्सएप before क्वाट्स)
     private val KNOWN_HINDI_APP_MAP = listOf(
+        "व्हाट्सऐप" to "whatsapp",
+        "व्हाट्सएप" to "whatsapp",
+        "व्हाट्स एप" to "whatsapp",
+        "व्हाट्स ऐप" to "whatsapp",
+        "क्वाट्सऐप" to "whatsapp",
+        "क्वाट्सएप" to "whatsapp",
+        "क्वाट्स एप" to "whatsapp",
+        "क्वाटसप" to "whatsapp",
+        "वॉट्सऐप" to "whatsapp",
+        "वॉट्सएप" to "whatsapp",
+        "वॉट्स एप" to "whatsapp",
+        "वाट्सऐप" to "whatsapp",
+        "वाट्सएप" to "whatsapp",
+        "वाट्स एप" to "whatsapp",
+        "वटसऐप" to "whatsapp",
+        "वटसप" to "whatsapp",
+        "वाटसप" to "whatsapp",
+        "क्वाट्स" to "whatsapp",
+        "वॉट्स" to "whatsapp",
         "इंस्टाग्राम" to "instagram",
+        "इन्स्टाग्राम" to "instagram",
+        "इन्सटाग्राम" to "instagram",
+        "इंस्टा ग्राम" to "instagram",
+        "इंस्टाग्रम" to "instagram",
         "इंस्टा" to "instagram",
+        "इन्स्टा" to "instagram",
+        "यूट्यूब" to "youtube",
+        "युट्यूब" to "youtube",
+        "यू ट्यूब" to "youtube",
+        "यू ट्युब" to "youtube",
+        "यूटुब" to "youtube",
+        "युट्युब" to "youtube",
         "टेलीग्राम" to "telegram",
+        "टेलीग्रम" to "telegram",
+        "टेलिग्राम" to "telegram",
+        "टेली ग्राम" to "telegram",
+        "पे टी एम" to "paytm",
+        "पेटियम" to "paytm",
         "पेटीएम" to "paytm",
         "मीशो" to "meesho",
-        "व्हाट्सएप" to "whatsapp",
-        "व्हाट्सऐप" to "whatsapp",
-        "वाट्सएप" to "whatsapp",
-        "यूट्यूब" to "youtube",
+        "मिशो" to "meesho",
         "फेसबुक" to "facebook",
+        "फेसबूक" to "facebook",
+        "फेस बुक" to "facebook",
         "स्नैपचैट" to "snapchat",
+        "स्नेपचैट" to "snapchat",
         "ट्विटर" to "twitter",
+        "क्रोम ब्राउज़र" to "chrome",
+        "क्रोम ब्राउजर" to "chrome",
         "क्रोम" to "chrome",
+        "क्रॉम" to "chrome",
         "स्विगी" to "swiggy",
         "ज़ोमैटो" to "zomato",
         "जोमैटो" to "zomato",
+        "जोमेटो" to "zomato",
         "अमेज़न" to "amazon",
         "अमेजन" to "amazon",
+        "अमज़ोन" to "amazon",
         "फ्लिपकार्ट" to "flipkart",
+        "फ्लिप्कार्ट" to "flipkart",
         "फोनपे" to "phonepe",
         "फ़ोनपे" to "phonepe",
+        "फोन पे" to "phonepe",
+        "फ़ोन पे" to "phonepe",
         "जीपे" to "gpay",
         "गूगल पे" to "googlepay",
         "स्पॉटिफाई" to "spotify",
         "स्पोटिफाई" to "spotify",
+        "स्पॉटीफाई" to "spotify",
         "नेटफ्लिक्स" to "netflix",
         "हॉटस्टार" to "hotstar",
         "कैलकुलेटर" to "calculator",
@@ -522,6 +708,80 @@ object LocalCommandParser {
         "जेप्टो" to "zepto",
         "ब्लिंकिट" to "blinkit",
     )
+
+    // Pre-compiled STT typo regex rules applied before command parsing and app matching.
+    // Sorted longest-first; uses Unicode letter/mark boundaries so Devanagari matras are respected.
+    private val HINDI_STT_TYPO_RULES: List<Pair<Regex, String>> = listOf(
+        // WhatsApp Hindi/Hinglish STT typos
+        "व्हाट्सऐप" to "whatsapp",
+        "व्हाट्सएप" to "whatsapp",
+        "व्हाट्स एप" to "whatsapp",
+        "व्हाट्स ऐप" to "whatsapp",
+        "क्वाट्सऐप" to "whatsapp",
+        "क्वाट्सएप" to "whatsapp",
+        "क्वाट्स एप" to "whatsapp",
+        "क्वाटसप" to "whatsapp",
+        "वॉट्सऐप" to "whatsapp",
+        "वॉट्सएप" to "whatsapp",
+        "वॉट्स एप" to "whatsapp",
+        "वाट्सऐप" to "whatsapp",
+        "वाट्सएप" to "whatsapp",
+        "वाट्स एप" to "whatsapp",
+        "वटसऐप" to "whatsapp",
+        "वटसप" to "whatsapp",
+        "वाटसप" to "whatsapp",
+        "क्वाट्स" to "whatsapp",
+        "वॉट्स" to "whatsapp",
+        "whats app" to "whatsapp",
+        "watsapp" to "whatsapp",
+        "whatsap" to "whatsapp",
+        // Instagram Hindi/Hinglish STT typos
+        "इंस्टाग्राम" to "instagram",
+        "इन्स्टाग्राम" to "instagram",
+        "इन्सटाग्राम" to "instagram",
+        "इंस्टा ग्राम" to "instagram",
+        "इंस्टाग्रम" to "instagram",
+        "इन्स्टा" to "instagram",
+        "इंस्टा" to "instagram",
+        "insta gram" to "instagram",
+        // YouTube Hindi/Hinglish STT typos
+        "यूट्यूब" to "youtube",
+        "युट्यूब" to "youtube",
+        "यू ट्यूब" to "youtube",
+        "यू ट्युब" to "youtube",
+        "यूटुब" to "youtube",
+        "युट्युब" to "youtube",
+        "you tube" to "youtube",
+        "utube" to "youtube",
+        // Other frequent app STT typos
+        "टेलीग्राम" to "telegram",
+        "टेलीग्रम" to "telegram",
+        "टेलिग्राम" to "telegram",
+        "टेली ग्राम" to "telegram",
+        "पे टी एम" to "paytm",
+        "पेटियम" to "paytm",
+        "फेस बुक" to "facebook",
+        "फेसबूक" to "facebook",
+        "फोन पे" to "phonepe",
+        "फ़ोन पे" to "phonepe",
+        "क्रोम ब्राउज़र" to "chrome",
+        "क्रोम ब्राउजर" to "chrome",
+        "क्रॉम" to "chrome",
+        "स्पॉटीफाई" to "spotify",
+        "फ्लिप्कार्ट" to "flipkart",
+        "जोमेटो" to "zomato",
+        "अमज़ोन" to "amazon",
+        "स्नेपचैट" to "snapchat",
+        "मिशो" to "meesho",
+    )
+        .sortedByDescending { it.first.length }
+        .map { (typo, canonical) ->
+            val regex = Regex(
+                """(?<![\p{L}\p{M}])${Regex.escape(typo)}(?![\p{L}\p{M}])""",
+                setOf(RegexOption.IGNORE_CASE),
+            )
+            regex to canonical
+        }
 
     private val DEVANAGARI_MAP: Map<Char, String> = mapOf(
         'अ' to "a", 'आ' to "a", 'इ' to "i", 'ई' to "i", 'उ' to "u", 'ऊ' to "u",

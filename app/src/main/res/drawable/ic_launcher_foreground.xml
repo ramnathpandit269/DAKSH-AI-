@@ -3,6 +3,6 @@
     <item
         android:width="66dp"
         android:height="66dp"
-        android:drawable="@drawable/ic_daksh_emblem_1798283723634"
+        android:drawable="@drawable/daksh_neon_icon_1798295891592"
         android:gravity="center" />
 </layer-list>

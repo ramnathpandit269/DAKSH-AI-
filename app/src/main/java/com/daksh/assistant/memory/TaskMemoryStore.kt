@@ -5,6 +5,9 @@ import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 data class TaskLogEntry(
     val id: Long,
@@ -15,6 +18,13 @@ data class TaskLogEntry(
     val updatedAt: Long,
 )
 
+data class ChatHistoryEntry(
+    val id: Long,
+    val role: String,
+    val text: String,
+    val timestamp: Long,
+)
+
 class TaskMemoryStore(context: Context) : SQLiteOpenHelper(
     context.applicationContext,
     DB_NAME,
@@ -23,6 +33,17 @@ class TaskMemoryStore(context: Context) : SQLiteOpenHelper(
 ) {
 
     override fun onCreate(db: SQLiteDatabase) {
+        createTaskLogsTable(db)
+        createChatHistoryTable(db)
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        // Keep existing logs intact across upgrades.
+        createTaskLogsTable(db)
+        createChatHistoryTable(db)
+    }
+
+    private fun createTaskLogsTable(db: SQLiteDatabase) {
         db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS $TABLE_TASK_LOGS (
@@ -37,8 +58,17 @@ class TaskMemoryStore(context: Context) : SQLiteOpenHelper(
         )
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Keep existing logs intact across future minor upgrades when possible.
+    private fun createChatHistoryTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_CHAT_HISTORY (
+                $COL_CHAT_ID INTEGER PRIMARY KEY AUTOINCREMENT,
+                $COL_CHAT_ROLE TEXT NOT NULL,
+                $COL_CHAT_TEXT TEXT NOT NULL,
+                $COL_CHAT_TIMESTAMP INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
     }
 
     fun startTask(goal: String): Long {
@@ -121,6 +151,49 @@ class TaskMemoryStore(context: Context) : SQLiteOpenHelper(
         }
     }
 
+    fun logChat(role: String, text: String) {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) return
+        val safeRole = if (role == ROLE_USER) ROLE_USER else ROLE_ASSISTANT
+        val values = ContentValues().apply {
+            put(COL_CHAT_ROLE, safeRole)
+            put(COL_CHAT_TEXT, cleaned.take(1000))
+            put(COL_CHAT_TIMESTAMP, System.currentTimeMillis())
+        }
+        try {
+            val rowId = writableDatabase.insert(TABLE_CHAT_HISTORY, null, values)
+            if (rowId != -1L) {
+                _chatUpdatedSeq.value = _chatUpdatedSeq.value + 1L
+            }
+        } catch (_: Exception) {
+            // Ignore disk write failure to avoid interrupting voice replies.
+        }
+    }
+
+    fun getRecentChats(limit: Int = 80): List<ChatHistoryEntry> {
+        val safeLimit = limit.coerceIn(1, 200)
+        return try {
+            readableDatabase.query(
+                TABLE_CHAT_HISTORY,
+                CHAT_PROJECTION,
+                null,
+                null,
+                null,
+                null,
+                "$COL_CHAT_TIMESTAMP DESC, $COL_CHAT_ID DESC",
+                safeLimit.toString(),
+            ).use { cursor ->
+                val list = mutableListOf<ChatHistoryEntry>()
+                while (cursor.moveToNext()) {
+                    list.add(cursor.toChatHistoryEntry())
+                }
+                list
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
     private fun Cursor.toTaskLogEntry(): TaskLogEntry = TaskLogEntry(
         id = getLong(getColumnIndexOrThrow(COL_ID)),
         goal = getString(getColumnIndexOrThrow(COL_GOAL)),
@@ -130,9 +203,16 @@ class TaskMemoryStore(context: Context) : SQLiteOpenHelper(
         updatedAt = getLong(getColumnIndexOrThrow(COL_UPDATED_AT)),
     )
 
+    private fun Cursor.toChatHistoryEntry(): ChatHistoryEntry = ChatHistoryEntry(
+        id = getLong(getColumnIndexOrThrow(COL_CHAT_ID)),
+        role = getString(getColumnIndexOrThrow(COL_CHAT_ROLE)),
+        text = getString(getColumnIndexOrThrow(COL_CHAT_TEXT)),
+        timestamp = getLong(getColumnIndexOrThrow(COL_CHAT_TIMESTAMP)),
+    )
+
     companion object {
         const val DB_NAME = "daksh_task_memory.db"
-        const val DB_VERSION = 1
+        const val DB_VERSION = 2
 
         const val TABLE_TASK_LOGS = "task_logs"
         const val COL_ID = "id"
@@ -142,10 +222,22 @@ class TaskMemoryStore(context: Context) : SQLiteOpenHelper(
         const val COL_STATUS = "status"
         const val COL_UPDATED_AT = "updated_at"
 
+        const val TABLE_CHAT_HISTORY = "chat_history"
+        const val COL_CHAT_ID = "id"
+        const val COL_CHAT_ROLE = "role"
+        const val COL_CHAT_TEXT = "text"
+        const val COL_CHAT_TIMESTAMP = "timestamp"
+
+        const val ROLE_USER = "user"
+        const val ROLE_ASSISTANT = "assistant"
+
         const val STATUS_RUNNING = "RUNNING"
         const val STATUS_PAUSED_CONFIRM = "PAUSED_CONFIRM"
         const val STATUS_DONE = "DONE"
         const val STATUS_STOPPED = "STOPPED"
+
+        private val _chatUpdatedSeq = MutableStateFlow(0L)
+        val chatUpdatedSeq: StateFlow<Long> = _chatUpdatedSeq.asStateFlow()
 
         private val VALID_STATUSES = setOf(
             STATUS_RUNNING,
@@ -161,6 +253,13 @@ class TaskMemoryStore(context: Context) : SQLiteOpenHelper(
             COL_LAST_ACTION,
             COL_STATUS,
             COL_UPDATED_AT,
+        )
+
+        private val CHAT_PROJECTION = arrayOf(
+            COL_CHAT_ID,
+            COL_CHAT_ROLE,
+            COL_CHAT_TEXT,
+            COL_CHAT_TIMESTAMP,
         )
     }
 }

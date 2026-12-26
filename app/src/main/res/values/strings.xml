@@ -95,4 +95,12 @@
     <string name="home_speaking_status">बोल रहा हूँ, बॉस...</string>
     <string name="screen_bubble_toggle_label">फ्लोटिंग बबल (Screen Bubble)</string>
     <string name="screen_bubble_toggle_desc">Toggle floating screen bubble</string>
+    <string name="tasks_tab_chat_history">चैट हिस्ट्री</string>
+    <string name="tasks_tab_task_log">टास्क लॉग</string>
+    <string name="chat_empty_title">अभी कोई चैट हिस्ट्री नहीं है</string>
+    <string name="chat_empty_subtitle">होम या फ्लोटिंग ऑर्ब से बोलकर शुरुआत करें।</string>
+    <string name="chat_role_user">आप</string>
+    <string name="chat_role_assistant">दक्ष</string>
+    <string name="tts_error_label">TTS ERROR LOG</string>
+    <string name="clear_tts_error_desc">Clear TTS error log</string>
 </resources>

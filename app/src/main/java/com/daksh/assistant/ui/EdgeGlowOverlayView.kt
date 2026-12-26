@@ -68,8 +68,8 @@ class EdgeGlowOverlayView @JvmOverloads constructor(
             val desiredAmp = maxOf(targetAmplitude, if (glowActive) idleBreath else 0f)
             smoothedAmplitude += (desiredAmp - smoothedAmplitude) * (dt * 12f).coerceAtMost(1f)
 
-            // Smooth flowing perimeter rotation accelerates slightly with audio amplitude
-            rotationDeg = (rotationDeg + dt * (56f + smoothedAmplitude * 74f)) % 360f
+            // Smooth continuous multi-color perimeter rotation accelerating with audio amplitude
+            rotationDeg = (rotationDeg + dt * (82f + smoothedAmplitude * 96f)) % 360f
 
             if (!glowActive && currentAlphaFactor < 0.015f) {
                 currentAlphaFactor = 0f
@@ -148,12 +148,13 @@ class EdgeGlowOverlayView @JvmOverloads constructor(
                 h * 0.5f,
                 intArrayOf(
                     COLOR_EMERALD,
-                    COLOR_MINT,
-                    COLOR_TEAL,
+                    COLOR_CYAN,
+                    COLOR_ELECTRIC_BLUE,
+                    COLOR_PURPLE,
                     COLOR_MINT,
                     COLOR_EMERALD,
                 ),
-                floatArrayOf(0f, 0.25f, 0.5f, 0.75f, 1f),
+                floatArrayOf(0f, 0.20f, 0.42f, 0.64f, 0.84f, 1f),
             )
             glowPaint.shader = sweepShader
             rimPaint.shader = sweepShader
@@ -175,26 +176,26 @@ class EdgeGlowOverlayView @JvmOverloads constructor(
         shaderMatrix.setRotate(rotationDeg, w * 0.5f, h * 0.5f)
         shader.setLocalMatrix(shaderMatrix)
 
-        val cornerRadius = 28f * density
-        val maxSpread = (24f + amp * 18f) * density
+        val cornerRadius = 30f * density
+        val maxSpread = (28f + amp * 20f) * density
 
-        // Multi-pass layered strokes produce a silky 60fps feathered neon aura across all 4 edges
+        // Multi-pass feathered neon aura rotating continuously around all 4 edges
         for (i in 0 until GLOW_PASSES) {
-            val t = i.toFloat() / (GLOW_PASSES - 1).coerceAtLeast(1) // 0 = outer widest, 1 = inner core
-            val strokeWidth = maxSpread * (1f - t * 0.80f)
-            val inset = strokeWidth * 0.34f
-            val baseAlpha = (14f + t * t * 92f) * (0.72f + amp * 0.42f) * fade
+            val t = i.toFloat() / (GLOW_PASSES - 1).coerceAtLeast(1)
+            val strokeWidth = maxSpread * (1f - t * 0.82f)
+            val inset = strokeWidth * 0.30f
+            val baseAlpha = (16f + t * t * 106f) * (0.76f + amp * 0.44f) * fade
             glowPaint.strokeWidth = strokeWidth
-            glowPaint.alpha = baseAlpha.toInt().coerceIn(0, 225)
+            glowPaint.alpha = baseAlpha.toInt().coerceIn(0, 235)
             drawRect.set(inset, inset, w - inset, h - inset)
             canvas.drawRoundRect(drawRect, cornerRadius, cornerRadius, glowPaint)
         }
 
         // Crisp glowing inner border rim wrapping all 4 screen edges
-        val rimWidth = (2.6f + amp * 1.9f) * density
+        val rimWidth = (3.0f + amp * 2.1f) * density
         val rimInset = rimWidth * 0.5f
         rimPaint.strokeWidth = rimWidth
-        rimPaint.alpha = ((175f + amp * 80f) * fade).toInt().coerceIn(0, 255)
+        rimPaint.alpha = ((195f + amp * 60f) * fade).toInt().coerceIn(0, 255)
         drawRect.set(rimInset, rimInset, w - rimInset, h - rimInset)
         canvas.drawRoundRect(drawRect, cornerRadius, cornerRadius, rimPaint)
     }
@@ -202,8 +203,10 @@ class EdgeGlowOverlayView @JvmOverloads constructor(
     companion object {
         private const val GLOW_PASSES = 6
         private val COLOR_EMERALD = Color.parseColor("#00E676")
+        private val COLOR_CYAN = Color.parseColor("#00E5FF")
+        private val COLOR_ELECTRIC_BLUE = Color.parseColor("#2979FF")
+        private val COLOR_PURPLE = Color.parseColor("#D500F9")
         private val COLOR_MINT = Color.parseColor("#1DE9B6")
-        private val COLOR_TEAL = Color.parseColor("#00BFA5")
 
         fun createOverlayLayoutParams(overlayType: Int): WindowManager.LayoutParams =
             WindowManager.LayoutParams(

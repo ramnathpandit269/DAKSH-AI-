@@ -162,6 +162,64 @@ class DakshAccessibilityService : AccessibilityService() {
         }
     }
 
+    fun clickWhatsAppSendButton(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val pkg = root.packageName?.toString()?.lowercase().orEmpty()
+        if (pkg.isNotBlank() && !pkg.contains("whatsapp")) {
+            return false
+        }
+        val target = findWhatsAppSendNode(root) ?: return false
+        return try {
+            if (!target.refresh()) return false
+            var candidate: AccessibilityNodeInfo? = target
+            var depth = 0
+            while (candidate != null && depth <= 3) {
+                if (candidate.isClickable) {
+                    val clicked = candidate.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    if (clicked) return true
+                }
+                candidate = candidate.parent
+                depth += 1
+            }
+            target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun findWhatsAppSendNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        val visible = try {
+            node.isVisibleToUser
+        } catch (_: Exception) {
+            false
+        }
+        if (visible) {
+            val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+            val resId = node.viewIdResourceName?.trim()?.lowercase().orEmpty()
+            val matchesDesc = desc.contains("send") || desc.contains("भेजें")
+            val matchesId = resId.endsWith(":id/send")
+            if (matchesDesc || matchesId) {
+                return node
+            }
+        }
+        val count = try {
+            node.childCount
+        } catch (_: Exception) {
+            0
+        }
+        for (i in 0 until count) {
+            val child = try {
+                node.getChild(i)
+            } catch (_: Exception) {
+                null
+            }
+            val found = findWhatsAppSendNode(child)
+            if (found != null) return found
+        }
+        return null
+    }
+
     private fun isSensitiveNode(node: AccessibilityNodeInfo): Boolean {
         val combined = buildString {
             append(node.text?.toString().orEmpty())

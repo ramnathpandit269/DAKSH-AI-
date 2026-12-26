@@ -13,8 +13,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.PixelFormat
-import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
@@ -27,12 +27,11 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
+import android.widget.ImageView
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.daksh.assistant.MainActivity
@@ -70,17 +69,11 @@ class FloatingDakshService : Service() {
 
     private var bubbleView: View? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
-    private var hudView: View? = null
-    private var hudParams: WindowManager.LayoutParams? = null
+    private var orbContainerView: View? = null
+    private var orbView: Daksh3DOrbView? = null
     private var edgeGlowView: EdgeGlowOverlayView? = null
     private var isEdgeGlowAttached = false
-    private var isHudExpanded = false
-
-    private var statusDotView: View? = null
-    private var statusTextView: TextView? = null
-    private var transcriptTextView: TextView? = null
-    private var replyTextView: TextView? = null
-    private var micButtonView: TextView? = null
+    private var isOrbExpanded = false
 
     private var snapAnimator: ValueAnimator? = null
     private var activeAskJob: Job? = null
@@ -121,8 +114,12 @@ class FloatingDakshService : Service() {
     private fun observeEdgeGlowSignals() {
         serviceScope.launch {
             voiceEngine.amplitude.collect { amp ->
+                val mergedAmp = maxOf(amp, externalGlowAmplitude.value)
                 if (isEdgeGlowAttached) {
-                    edgeGlowView?.setAmplitude(maxOf(amp, externalGlowAmplitude.value))
+                    edgeGlowView?.setAmplitude(mergedAmp)
+                }
+                if (isOrbExpanded) {
+                    orbView?.setAmplitude(mergedAmp)
                 }
             }
         }
@@ -130,15 +127,19 @@ class FloatingDakshService : Service() {
             externalGlowActive.collect { active ->
                 if (active) {
                     showEdgeGlow()
-                } else if (!isHudExpanded && !voiceEngine.isListening.value && !taskLoop.isRunning()) {
+                } else if (!isOrbExpanded && !voiceEngine.isListening.value && !taskLoop.isRunning()) {
                     hideEdgeGlow()
                 }
             }
         }
         serviceScope.launch {
             externalGlowAmplitude.collect { amp ->
+                val mergedAmp = maxOf(amp, voiceEngine.amplitude.value)
                 if (isEdgeGlowAttached) {
-                    edgeGlowView?.setAmplitude(maxOf(amp, voiceEngine.amplitude.value))
+                    edgeGlowView?.setAmplitude(mergedAmp)
+                }
+                if (isOrbExpanded) {
+                    orbView?.setAmplitude(mergedAmp)
                 }
             }
         }
@@ -198,11 +199,10 @@ class FloatingDakshService : Service() {
                     return@collect
                 }
                 if (result != null) {
-                    replyTextView?.text = result.replyHi
-                    updateHudStatus(STATUS_READY_HI, COLOR_CYAN)
                     voiceEngine.stopListening()
-                    if (!externalGlowActive.value && !taskLoop.isRunning() && !isHudExpanded) {
-                        hideEdgeGlow()
+                    orbView?.setMode(OrbMode.IDLE)
+                    if (!externalGlowActive.value && !taskLoop.isRunning()) {
+                        collapseToBubble(keepGlow = false)
                     }
                 }
             }
@@ -310,20 +310,26 @@ class FloatingDakshService : Service() {
         val outer = FrameLayout(this).apply {
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
-                intArrayOf(COLOR_CYAN_GLOW, COLOR_BLUE_GLOW),
+                intArrayOf(COLOR_EMERALD, COLOR_CYAN, COLOR_ELECTRIC_BLUE),
             ).apply {
                 shape = GradientDrawable.OVAL
                 setStroke(dp(2), COLOR_CYAN)
             }
-            elevation = dp(10).toFloat()
-            contentDescription = getString(R.string.notification_title)
+            elevation = dp(12).toFloat()
+            contentDescription = "DAKSH"
         }
 
         val inner = FrameLayout(this).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(COLOR_PANEL_SOLID)
+                setColor(COLOR_VOID)
             }
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setOval(0, 0, view.width, view.height)
+                }
+            }
+            clipToOutline = true
         }
         val innerLp = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
@@ -334,26 +340,23 @@ class FloatingDakshService : Service() {
         }
         outer.addView(inner, innerLp)
 
-        val label = TextView(this).apply {
-            text = "द"
-            setTextColor(COLOR_CYAN)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            gravity = Gravity.CENTER
+        val emblemImage = ImageView(this).apply {
+            setImageResource(R.drawable.daksh_neon_icon_1798295891592)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            contentDescription = "DAKSH"
         }
         inner.addView(
-            label,
+            emblemImage,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
             ),
         )
 
-        val layoutType = overlayWindowType()
         val params = WindowManager.LayoutParams(
             sizePx,
             sizePx,
-            layoutType,
+            overlayWindowType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT,
@@ -410,7 +413,7 @@ class FloatingDakshService : Service() {
                     when {
                         longPressTriggered -> Unit
                         isDragging -> snapBubbleToEdge(outer, params, sizePx, edgeMargin)
-                        else -> toggleHudOverlay()
+                        else -> toggleOrbOverlay()
                     }
                     true
                 }
@@ -467,286 +470,102 @@ class FloatingDakshService : Service() {
         }
     }
 
-    private fun toggleHudOverlay() {
-        if (isHudExpanded) {
-            collapseHud()
+    private fun toggleOrbOverlay() {
+        if (isOrbExpanded) {
+            stopCurrentInteraction()
         } else {
-            expandHud()
+            expandOrbOverlay()
+            startOverlayVoiceTurn()
         }
     }
 
-    private fun expandHud() {
-        if (isHudExpanded) return
-        if (hudView == null) {
-            hudView = buildHudCardView()
+    private fun expandOrbOverlay() {
+        if (isOrbExpanded) return
+        if (orbContainerView == null) {
+            orbContainerView = buildOrbOverlayView()
         }
-        val cardWidth = (getScreenWidthPx() - dp(32)).coerceAtMost(dp(380))
+        val orbSizePx = dp(ORB_OVERLAY_SIZE_DP)
         val params = WindowManager.LayoutParams(
-            cardWidth,
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            orbSizePx,
+            orbSizePx,
             overlayWindowType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT,
         ).apply {
-            gravity = Gravity.CENTER_HORIZONTAL or Gravity.TOP
-            y = dp(96)
+            gravity = Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM
+            y = dp(104)
         }
-        hudParams = params
         try {
             bubbleView?.visibility = View.GONE
-            windowManager.addView(hudView, params)
-            isHudExpanded = true
+            windowManager.addView(orbContainerView, params)
+            isOrbExpanded = true
+            orbView?.setMode(OrbMode.LISTENING)
+            orbView?.setAmplitude(0.18f)
+            orbContainerView?.apply {
+                scaleX = 0.55f
+                scaleY = 0.55f
+                alpha = 0f
+                animate()
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .alpha(1f)
+                    .setDuration(220L)
+                    .setInterpolator(DecelerateInterpolator())
+                    .start()
+            }
             showEdgeGlow()
         } catch (_: Exception) {
             bubbleView?.visibility = View.VISIBLE
-            isHudExpanded = false
+            isOrbExpanded = false
         }
     }
 
-    private fun collapseHud(keepGlow: Boolean = false) {
-        if (!isHudExpanded) return
-        try {
-            hudView?.let { if (it.parent != null) windowManager.removeView(it) }
-        } catch (_: Exception) {
-            // Ignore detach error.
-        }
-        bubbleView?.visibility = View.VISIBLE
-        isHudExpanded = false
-        if (!keepGlow && !externalGlowActive.value && !taskLoop.isRunning()) {
-            hideEdgeGlow()
+    private fun collapseToBubble(keepGlow: Boolean = false) {
+        mainHandler.post {
+            if (isOrbExpanded) {
+                try {
+                    orbContainerView?.animate()?.cancel()
+                    orbContainerView?.let { if (it.parent != null) windowManager.removeView(it) }
+                } catch (_: Exception) {
+                    // Ignore detach error.
+                }
+                isOrbExpanded = false
+            }
+            orbView?.setMode(OrbMode.IDLE)
+            orbView?.setAmplitude(0f)
+            bubbleView?.visibility = View.VISIBLE
+            if (!keepGlow && !externalGlowActive.value && !taskLoop.isRunning()) {
+                hideEdgeGlow()
+            }
         }
     }
 
-    private fun buildHudCardView(): View {
-        // Outer glow border wrapper (cyan -> electric blue)
-        val glowWrapper = FrameLayout(this).apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(COLOR_CYAN, COLOR_BLUE),
-            ).apply {
-                cornerRadius = dp(18).toFloat()
+    private fun buildOrbOverlayView(): View {
+        val container = FrameLayout(this).apply {
+            contentDescription = "DAKSH active orb. Tap to stop."
+            setOnClickListener { stopCurrentInteraction() }
+            setOnLongClickListener {
+                collapseToBubble(keepGlow = false)
+                openMainActivity()
+                true
             }
-            val borderPad = dp(2)
-            setPadding(borderPad, borderPad, borderPad, borderPad)
-            elevation = dp(14).toFloat()
         }
-
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = GradientDrawable().apply {
-                cornerRadius = dp(16).toFloat()
-                setColor(COLOR_HUD_BG)
-            }
-            setPadding(dp(16), dp(14), dp(16), dp(14))
+        val orb = Daksh3DOrbView(this).apply {
+            setMode(OrbMode.LISTENING)
+            setAmplitude(0.15f)
+            isClickable = false
+            isFocusable = false
         }
-        glowWrapper.addView(
-            card,
+        orbView = orb
+        container.addView(
+            orb,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
             ),
         )
-
-        // Header Row: Brand + Collapse (✕)
-        val headerRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        val titleCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        val titleText = TextView(this).apply {
-            text = "दक्ष (DAKSH)"
-            setTextColor(COLOR_TEXT_PRIMARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            letterSpacing = 0.06f
-        }
-        val statusRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(3), 0, 0)
-        }
-        val dot = View(this).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(COLOR_CYAN)
-            }
-        }
-        statusDotView = dot
-        statusRow.addView(dot, LinearLayout.LayoutParams(dp(8), dp(8)))
-
-        val statusTv = TextView(this).apply {
-            text = STATUS_READY_HI
-            setTextColor(COLOR_CYAN)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            setPadding(dp(7), 0, 0, 0)
-        }
-        statusTextView = statusTv
-        statusRow.addView(statusTv)
-
-        titleCol.addView(titleText)
-        titleCol.addView(statusRow)
-        headerRow.addView(
-            titleCol,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
-        )
-
-        val collapseBtn = TextView(this).apply {
-            text = "✕"
-            setTextColor(COLOR_TEXT_SECONDARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-            gravity = Gravity.CENTER
-            contentDescription = "Collapse to bubble"
-            background = makeHudButtonBg(COLOR_INPUT_BG, COLOR_BORDER_SUBTLE, radiusDp = 10)
-            setOnClickListener { collapseHud() }
-        }
-        headerRow.addView(collapseBtn, LinearLayout.LayoutParams(dp(48), dp(48)))
-        card.addView(
-            headerRow,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ),
-        )
-
-        // Divider
-        card.addView(
-            View(this).apply { setBackgroundColor(COLOR_BORDER_SUBTLE) },
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)).apply {
-                setMargins(0, dp(10), 0, dp(10))
-            },
-        )
-
-        // Transcript box
-        val transcriptLabel = TextView(this).apply {
-            text = "आपने कहा"
-            setTextColor(COLOR_TEXT_MUTED)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.MONOSPACE
-        }
-        card.addView(transcriptLabel)
-
-        val transcriptTv = TextView(this).apply {
-            text = "🎤 माइक दबाएँ और बोलें…"
-            setTextColor(COLOR_TEXT_SECONDARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            background = makeHudButtonBg(COLOR_INPUT_BG, COLOR_BORDER_SUBTLE, radiusDp = 10)
-        }
-        transcriptTextView = transcriptTv
-        card.addView(
-            transcriptTv,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                setMargins(0, dp(4), 0, dp(10))
-            },
-        )
-
-        // Reply box (scrollable if reply grows)
-        val replyLabel = TextView(this).apply {
-            text = "DAKSH"
-            setTextColor(COLOR_CYAN)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.MONOSPACE
-        }
-        card.addView(replyLabel)
-
-        val replyScroll = ScrollView(this).apply {
-            background = makeHudButtonBg(COLOR_REPLY_BG, COLOR_CYAN_DIM, radiusDp = 10)
-        }
-        val replyTv = TextView(this).apply {
-            text = "जी बॉस, आज्ञा दीजिए।"
-            setTextColor(COLOR_TEXT_PRIMARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-        }
-        replyTextView = replyTv
-        replyScroll.addView(replyTv)
-        card.addView(
-            replyScroll,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                setMargins(0, dp(4), 0, dp(12))
-                height = dp(86)
-            },
-        )
-
-        // Controls row: Mic, Stop, Settings
-        val controlsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        val micBtn = TextView(this).apply {
-            text = "🎤 Mic"
-            setTextColor(COLOR_VOID)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            gravity = Gravity.CENTER
-            contentDescription = "Start voice input"
-            background = makeHudButtonBg(COLOR_CYAN, COLOR_CYAN, radiusDp = 12)
-            setOnClickListener { startOverlayVoiceTurn() }
-        }
-        micButtonView = micBtn
-        controlsRow.addView(
-            micBtn,
-            LinearLayout.LayoutParams(0, dp(48), 1.25f).apply {
-                marginEnd = dp(8)
-            },
-        )
-
-        val stopBtn = TextView(this).apply {
-            text = "⏹ Stop"
-            setTextColor(COLOR_DANGER)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            gravity = Gravity.CENTER
-            contentDescription = "Stop voice and speech"
-            background = makeHudButtonBg(COLOR_DANGER_WASH, COLOR_DANGER, radiusDp = 12)
-            setOnClickListener { stopCurrentInteraction() }
-        }
-        controlsRow.addView(
-            stopBtn,
-            LinearLayout.LayoutParams(0, dp(48), 1f).apply {
-                marginEnd = dp(8)
-            },
-        )
-
-        val settingsBtn = TextView(this).apply {
-            text = "⚙ Settings"
-            setTextColor(COLOR_CYAN)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            gravity = Gravity.CENTER
-            contentDescription = "Open settings"
-            background = makeHudButtonBg(COLOR_INPUT_BG, COLOR_CYAN_DIM, radiusDp = 12)
-            setOnClickListener {
-                collapseHud()
-                openMainActivity()
-            }
-        }
-        controlsRow.addView(
-            settingsBtn,
-            LinearLayout.LayoutParams(0, dp(48), 1.1f),
-        )
-
-        card.addView(
-            controlsRow,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ),
-        )
-
-        return glowWrapper
+        return container
     }
 
     private fun startOverlayVoiceTurn() {
@@ -759,46 +578,62 @@ class FloatingDakshService : Service() {
                 Manifest.permission.RECORD_AUDIO,
             ) != PackageManager.PERMISSION_GRANTED
         ) {
-            updateHudStatus("अनुमति आवश्यक", COLOR_DANGER)
-            replyTextView?.text = getString(R.string.mic_permission_denied)
+            orbView?.setMode(OrbMode.ERROR)
+            voiceEngine.speakFinal(getString(R.string.mic_permission_denied)) {
+                collapseToBubble(keepGlow = false)
+            }
             return
         }
 
-        updateHudStatus(STATUS_LISTENING_HI, COLOR_AMBER)
-        transcriptTextView?.text = STATUS_LISTENING_HI
-        setMicButtonActive(true)
+        mainHandler.post {
+            orbView?.setMode(OrbMode.LISTENING)
+            orbView?.setAmplitude(0.2f)
+        }
         showEdgeGlow()
 
         voiceEngine.startListening(
             onTranscript = { transcript ->
-                // Immediately turn off mic and collapse HUD back to circular bubble
-                // while keeping edge glow + voice updates running in the background.
                 voiceEngine.stopListening()
-                setMicButtonActive(false)
-                transcriptTextView?.text = transcript
-                collapseHud(keepGlow = true)
+                if (transcript.isNotBlank()) {
+                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_USER, transcript)
+                }
 
                 // 0-API FIRST: run local commands BEFORE checking Gemini API key
                 val localCmd = LocalCommandParser.parse(transcript)
                 if (localCmd != null) {
-                    val replyText = IntentActionRouter.execute(
+                    val isExternalOrTask = localCmd.shouldMinimize &&
+                        IntentActionRouter.isExternalLaunchAction(localCmd.action.action)
+                    if (isExternalOrTask) {
+                        collapseToBubble(keepGlow = true)
+                    } else {
+                        mainHandler.post { orbView?.setMode(OrbMode.SPEAKING) }
+                    }
+
+                    val execResult = IntentActionRouter.executeWithCallback(
                         context = this@FloatingDakshService,
                         action = localCmd.action,
                         userPrompt = transcript,
+                        onAsyncReply = { asyncReply ->
+                            taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, asyncReply)
+                            voiceEngine.speakFinal(asyncReply) {
+                                voiceEngine.stopListening()
+                                collapseToBubble(keepGlow = false)
+                            }
+                        },
                     )
-                    updateHudStatus(STATUS_SPEAKING_HI, COLOR_EMERALD)
-                    replyTextView?.text = replyText
-                    voiceEngine.speakFinal(replyText) {
+                    if (execResult.awaitingAsyncReply) {
+                        collapseToBubble(keepGlow = true)
+                        return@startListening
+                    }
+                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, execResult.reply)
+                    voiceEngine.speakFinal(execResult.reply) {
                         voiceEngine.stopListening()
-                        updateHudStatus(STATUS_READY_HI, COLOR_CYAN)
-                        if (!externalGlowActive.value && !taskLoop.isRunning()) {
-                            hideEdgeGlow()
-                        }
+                        collapseToBubble(keepGlow = false)
                     }
                     return@startListening
                 }
 
-                updateHudStatus(STATUS_THINKING_HI, COLOR_CYAN)
+                mainHandler.post { orbView?.setMode(OrbMode.THINKING) }
                 voiceEngine.startFillerTimer()
 
                 activeAskJob = serviceScope.launch {
@@ -806,28 +641,24 @@ class FloatingDakshService : Service() {
                         userText = transcript,
                         onStatus = { status ->
                             if (status == GeminiBrainClient.STATUS_RETRYING) {
-                                updateHudStatus(STATUS_RETRYING_HI, COLOR_AMBER)
+                                mainHandler.post { orbView?.setMode(OrbMode.THINKING) }
                                 voiceEngine.speakRetryFiller()
                             } else {
-                                updateHudStatus(STATUS_THINKING_HI, COLOR_CYAN)
+                                mainHandler.post { orbView?.setMode(OrbMode.THINKING) }
                             }
                         },
                         onResult = { action ->
                             if (action.action == GeminiBrainClient.ACTION_APP_TASK && !action.needsConfirm) {
                                 val taskGoal = transcript.ifBlank { action.target }
-                                updateHudStatus(STATUS_THINKING_HI, COLOR_CYAN)
-                                replyTextView?.text = action.replyHi
+                                taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, action.replyHi)
+                                // Shrink back into compact bubble while task runs in background
+                                collapseToBubble(keepGlow = true)
                                 showEdgeGlow()
                                 taskLoop.start(
                                     goal = taskGoal,
                                     initialTargetApp = action.target,
-                                    onHudUpdate = { hudMsg ->
-                                        replyTextView?.text = hudMsg
+                                    onHudUpdate = {
                                         val stillRunning = taskLoop.isRunning()
-                                        updateHudStatus(
-                                            if (stillRunning) STATUS_THINKING_HI else STATUS_READY_HI,
-                                            if (stillRunning) COLOR_CYAN else COLOR_EMERALD,
-                                        )
                                         if (!stillRunning) {
                                             voiceEngine.stopListening()
                                             if (!externalGlowActive.value) {
@@ -837,6 +668,14 @@ class FloatingDakshService : Service() {
                                     },
                                 )
                             } else {
+                                val launchesExternal = !action.needsConfirm &&
+                                    IntentActionRouter.isExternalLaunchAction(action.action)
+                                if (launchesExternal) {
+                                    collapseToBubble(keepGlow = true)
+                                } else {
+                                    mainHandler.post { orbView?.setMode(OrbMode.SPEAKING) }
+                                }
+
                                 val finalReply = if (!action.needsConfirm) {
                                     IntentActionRouter.execute(
                                         context = this@FloatingDakshService,
@@ -846,16 +685,12 @@ class FloatingDakshService : Service() {
                                 } else {
                                     action.replyHi
                                 }
-                                updateHudStatus(STATUS_SPEAKING_HI, COLOR_EMERALD)
-                                replyTextView?.text = finalReply
+                                taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, finalReply)
                                 // CameraCaptureActivity manages its own voice response
                                 if (action.action != GeminiBrainClient.ACTION_CAMERA_VISION) {
                                     voiceEngine.speakFinal(finalReply) {
                                         voiceEngine.stopListening()
-                                        updateHudStatus(STATUS_READY_HI, COLOR_CYAN)
-                                        if (!externalGlowActive.value && !taskLoop.isRunning()) {
-                                            hideEdgeGlow()
-                                        }
+                                        collapseToBubble(keepGlow = false)
                                     }
                                 }
                             }
@@ -863,18 +698,17 @@ class FloatingDakshService : Service() {
                     )
                 }
             },
-            onError = { errorMsg ->
+            onError = {
                 voiceEngine.stopListening()
-                setMicButtonActive(false)
-                updateHudStatus(STATUS_READY_HI, COLOR_CYAN)
-                replyTextView?.text = errorMsg
-                collapseHud(keepGlow = false)
-                if (!externalGlowActive.value && !taskLoop.isRunning()) {
-                    hideEdgeGlow()
-                }
+                collapseToBubble(keepGlow = false)
             },
-            onPartialResult = { partial ->
-                transcriptTextView?.text = partial
+            onAmplitude = { amp ->
+                if (isEdgeGlowAttached) {
+                    edgeGlowView?.setAmplitude(amp)
+                }
+                if (isOrbExpanded) {
+                    orbView?.setAmplitude(amp)
+                }
             },
         )
     }
@@ -888,28 +722,7 @@ class FloatingDakshService : Service() {
             taskLoop.stopTask()
         }
         voiceEngine.stopAll()
-        setMicButtonActive(false)
-        updateHudStatus(STATUS_READY_HI, COLOR_CYAN)
-        if (!isHudExpanded) {
-            hideEdgeGlow()
-        }
-    }
-
-    private fun updateHudStatus(text: String, color: Int) {
-        statusTextView?.text = text
-        statusTextView?.setTextColor(color)
-        (statusDotView?.background as? GradientDrawable)?.setColor(color)
-    }
-
-    private fun setMicButtonActive(active: Boolean) {
-        val btn = micButtonView ?: return
-        if (active) {
-            btn.setTextColor(COLOR_VOID)
-            btn.background = makeHudButtonBg(COLOR_AMBER, COLOR_AMBER, radiusDp = 12)
-        } else {
-            btn.setTextColor(COLOR_VOID)
-            btn.background = makeHudButtonBg(COLOR_CYAN, COLOR_CYAN, radiusDp = 12)
-        }
+        collapseToBubble(keepGlow = false)
     }
 
     private fun openMainActivity() {
@@ -920,13 +733,6 @@ class FloatingDakshService : Service() {
         }
         startActivity(intent)
     }
-
-    private fun makeHudButtonBg(fillColor: Int, strokeColor: Int, radiusDp: Int): GradientDrawable =
-        GradientDrawable().apply {
-            cornerRadius = dp(radiusDp).toFloat()
-            setColor(fillColor)
-            setStroke(dp(1), strokeColor)
-        }
 
     private fun overlayWindowType(): Int =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -973,7 +779,8 @@ class FloatingDakshService : Service() {
             taskMemoryStore.close()
         }
         try {
-            hudView?.let { if (it.parent != null) windowManager.removeView(it) }
+            orbContainerView?.animate()?.cancel()
+            orbContainerView?.let { if (it.parent != null) windowManager.removeView(it) }
         } catch (_: Exception) {
             // Ignore cleanup failure.
         }
@@ -991,8 +798,10 @@ class FloatingDakshService : Service() {
             // Ignore cleanup failure.
         }
         isEdgeGlowAttached = false
+        isOrbExpanded = false
         edgeGlowView = null
-        hudView = null
+        orbContainerView = null
+        orbView = null
         bubbleView = null
         super.onDestroy()
     }
@@ -1003,32 +812,13 @@ class FloatingDakshService : Service() {
         private const val CHANNEL_ID = "daksh_overlay_channel"
         private const val NOTIFICATION_ID = 1004
         private const val BUBBLE_SIZE_DP = 58
+        private const val ORB_OVERLAY_SIZE_DP = 172
         private const val LONG_PRESS_DURATION_MS = 1500L
 
-        private const val STATUS_READY_HI = "दक्ष तैयार है"
-        private const val STATUS_LISTENING_HI = "सुन रहा हूँ..."
-        private const val STATUS_THINKING_HI = "सोच रहा हूँ..."
-        private const val STATUS_RETRYING_HI = "फिर से प्रयास..."
-        private const val STATUS_SPEAKING_HI = "बोल रहा हूँ..."
-
-        private val COLOR_VOID = Color.parseColor("#050811")
-        private val COLOR_PANEL_SOLID = Color.parseColor("#0A1122")
-        private val COLOR_HUD_BG = Color.parseColor("#F00A1122")
-        private val COLOR_INPUT_BG = Color.parseColor("#060B16")
-        private val COLOR_REPLY_BG = Color.parseColor("#1800F3FF")
-        private val COLOR_CYAN = Color.parseColor("#00F3FF")
-        private val COLOR_CYAN_DIM = Color.parseColor("#6600F3FF")
-        private val COLOR_CYAN_GLOW = Color.parseColor("#3300F3FF")
-        private val COLOR_BLUE = Color.parseColor("#2563EB")
-        private val COLOR_BLUE_GLOW = Color.parseColor("#552563EB")
-        private val COLOR_EMERALD = Color.parseColor("#10B981")
-        private val COLOR_AMBER = Color.parseColor("#F59E0B")
-        private val COLOR_DANGER = Color.parseColor("#EF4444")
-        private val COLOR_DANGER_WASH = Color.parseColor("#28EF4444")
-        private val COLOR_BORDER_SUBTLE = Color.parseColor("#3300F3FF")
-        private val COLOR_TEXT_PRIMARY = Color.parseColor("#E6F4FF")
-        private val COLOR_TEXT_SECONDARY = Color.parseColor("#8BA3C7")
-        private val COLOR_TEXT_MUTED = Color.parseColor("#587094")
+        private val COLOR_VOID = Color.parseColor("#040A0E")
+        private val COLOR_EMERALD = Color.parseColor("#00E676")
+        private val COLOR_CYAN = Color.parseColor("#00E5FF")
+        private val COLOR_ELECTRIC_BLUE = Color.parseColor("#2979FF")
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()

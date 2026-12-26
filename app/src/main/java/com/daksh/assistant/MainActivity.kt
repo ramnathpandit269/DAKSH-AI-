@@ -53,6 +53,7 @@ class MainActivity : ComponentActivity() {
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
                 val isOverlayRunning by FloatingDakshService.isRunning.collectAsStateWithLifecycle()
                 val liveTaskUpdate by DakshTaskLoop.latestTaskUpdate.collectAsStateWithLifecycle()
+                val chatUpdatedSeq by TaskMemoryStore.chatUpdatedSeq.collectAsStateWithLifecycle()
                 val taskMemoryStore = remember { TaskMemoryStore(applicationContext) }
 
                 var hasOverlayPermission by remember {
@@ -72,6 +73,9 @@ class MainActivity : ComponentActivity() {
                 }
                 var recentTasks by remember {
                     mutableStateOf(taskMemoryStore.getRecentTasks(limit = 20))
+                }
+                var recentChats by remember {
+                    mutableStateOf(taskMemoryStore.getRecentChats(limit = 80))
                 }
                 var recentTaskLog by remember {
                     mutableStateOf(
@@ -97,6 +101,10 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                LaunchedEffect(chatUpdatedSeq) {
+                    recentChats = taskMemoryStore.getRecentChats(limit = 80)
+                }
+
                 val lifecycleOwner = LocalLifecycleOwner.current
                 DisposableEffect(lifecycleOwner) {
                     val observer = LifecycleEventObserver { _, event ->
@@ -108,6 +116,7 @@ class MainActivity : ComponentActivity() {
                             isAccessibilityEnabled = DakshAccessibilityService.isEnabledInSettings(this@MainActivity)
                             val updatedList = taskMemoryStore.getRecentTasks(limit = 20)
                             recentTasks = updatedList
+                            recentChats = taskMemoryStore.getRecentChats(limit = 80)
                             recentTaskLog = taskMemoryStore.getLastActiveTask()
                                 ?: updatedList.firstOrNull()
                         }
@@ -186,6 +195,7 @@ class MainActivity : ComponentActivity() {
                 DakshScreen(
                     uiState = uiState,
                     tasks = recentTasks,
+                    chats = recentChats,
                     onToggleLiveMode = {
                         if (uiState.isLiveMode || hasMicPermission()) {
                             viewModel.onToggleLiveMode()
@@ -273,6 +283,7 @@ class MainActivity : ComponentActivity() {
                     onStopOverlayService = {
                         FloatingDakshService.stop(this)
                     },
+                    onClearTtsError = viewModel::onClearTtsError,
                 )
             }
         }

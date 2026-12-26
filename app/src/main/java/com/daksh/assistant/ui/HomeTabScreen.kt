@@ -152,8 +152,14 @@ fun HomeTabScreen(
                     )
                 }
 
+                // Keep API setup strictly inside Settings; Home always shows clean READY/online state.
+                val homePillState = if (uiState.reactorState == ReactorState.KEY_REQUIRED) {
+                    ReactorState.READY
+                } else {
+                    uiState.reactorState
+                }
                 StatusPill(
-                    reactorState = uiState.reactorState,
+                    reactorState = homePillState,
                     modifier = Modifier.testTag("home_status_pill"),
                 )
             }
@@ -209,7 +215,7 @@ fun HomeTabScreen(
                         ),
                         color = TextMuted,
                         textAlign = TextAlign.Center,
-                        maxLines = 2,
+                        maxLines = 3,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
                             .padding(top = 8.dp, start = 16.dp, end = 16.dp)
