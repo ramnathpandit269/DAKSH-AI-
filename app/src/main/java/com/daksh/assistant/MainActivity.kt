@@ -1,0 +1,342 @@
+package com.daksh.assistant
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.toArgb
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.daksh.assistant.agent.DakshTaskLoop
+import com.daksh.assistant.automation.DakshAccessibilityService
+import com.daksh.assistant.memory.TaskMemoryStore
+import com.daksh.assistant.ui.DakshScreen
+import com.daksh.assistant.ui.DakshViewModel
+import com.daksh.assistant.ui.FloatingDakshService
+import com.daksh.assistant.ui.theme.DakshTheme
+import com.daksh.assistant.ui.theme.VoidBlack
+import com.daksh.assistant.vision.CameraVisionHelper
+import com.example.R
+
+class MainActivity : ComponentActivity() {
+
+    private val viewModel: DakshViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(VoidBlack.toArgb()),
+            navigationBarStyle = SystemBarStyle.dark(VoidBlack.toArgb()),
+        )
+        setContent {
+            DakshTheme {
+                val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+                val isOverlayRunning by FloatingDakshService.isRunning.collectAsStateWithLifecycle()
+                val liveTaskUpdate by DakshTaskLoop.latestTaskUpdate.collectAsStateWithLifecycle()
+                val taskMemoryStore = remember { TaskMemoryStore(applicationContext) }
+
+                var hasOverlayPermission by remember {
+                    mutableStateOf(FloatingDakshService.canDrawOverlay(this))
+                }
+                var hasNotificationPermission by remember {
+                    mutableStateOf(checkNotificationPermission())
+                }
+                var hasPhoneContactsPermission by remember {
+                    mutableStateOf(checkPhoneContactsPermission())
+                }
+                var hasCameraPermission by remember {
+                    mutableStateOf(checkCameraPermission())
+                }
+                var isAccessibilityEnabled by remember {
+                    mutableStateOf(DakshAccessibilityService.isEnabledInSettings(this))
+                }
+                var recentTasks by remember {
+                    mutableStateOf(taskMemoryStore.getRecentTasks(limit = 20))
+                }
+                var recentTaskLog by remember {
+                    mutableStateOf(
+                        taskMemoryStore.getLastActiveTask()
+                            ?: recentTasks.firstOrNull(),
+                    )
+                }
+                var startServiceAfterMicGrant by remember { mutableStateOf(false) }
+                var startLiveAfterMicGrant by remember { mutableStateOf(false) }
+                var launchVisionAfterCameraGrant by remember { mutableStateOf(false) }
+
+                LaunchedEffect(Unit) {
+                    viewModel.externalAppLaunchEvents.collect {
+                        moveTaskToBack(true)
+                    }
+                }
+
+                LaunchedEffect(liveTaskUpdate) {
+                    if (liveTaskUpdate != null) {
+                        val updatedList = taskMemoryStore.getRecentTasks(limit = 20)
+                        recentTasks = updatedList
+                        recentTaskLog = liveTaskUpdate
+                    }
+                }
+
+                val lifecycleOwner = LocalLifecycleOwner.current
+                DisposableEffect(lifecycleOwner) {
+                    val observer = LifecycleEventObserver { _, event ->
+                        if (event == Lifecycle.Event.ON_RESUME) {
+                            hasOverlayPermission = FloatingDakshService.canDrawOverlay(this@MainActivity)
+                            hasNotificationPermission = checkNotificationPermission()
+                            hasPhoneContactsPermission = checkPhoneContactsPermission()
+                            hasCameraPermission = checkCameraPermission()
+                            isAccessibilityEnabled = DakshAccessibilityService.isEnabledInSettings(this@MainActivity)
+                            val updatedList = taskMemoryStore.getRecentTasks(limit = 20)
+                            recentTasks = updatedList
+                            recentTaskLog = taskMemoryStore.getLastActiveTask()
+                                ?: updatedList.firstOrNull()
+                        }
+                    }
+                    lifecycleOwner.lifecycle.addObserver(observer)
+                    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+                }
+
+                val displayedTaskLog = liveTaskUpdate ?: recentTaskLog
+
+                val micPermissionLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestPermission(),
+                ) { isGranted ->
+                    if (isGranted) {
+                        when {
+                            startServiceAfterMicGrant -> {
+                                startServiceAfterMicGrant = false
+                                if (FloatingDakshService.canDrawOverlay(this)) {
+                                    FloatingDakshService.start(this)
+                                } else {
+                                    openOverlaySettings()
+                                }
+                            }
+                            startLiveAfterMicGrant -> {
+                                startLiveAfterMicGrant = false
+                                viewModel.startLiveMode()
+                            }
+                            else -> {
+                                viewModel.onSpeakButtonClicked()
+                            }
+                        }
+                    } else {
+                        startServiceAfterMicGrant = false
+                        startLiveAfterMicGrant = false
+                        viewModel.onMicPermissionDenied()
+                    }
+                }
+
+                val notificationPermissionLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestPermission(),
+                ) { isGranted ->
+                    hasNotificationPermission = isGranted
+                }
+
+                val phoneContactsPermissionLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestMultiplePermissions(),
+                ) { grants ->
+                    val callGranted = grants[Manifest.permission.CALL_PHONE] == true
+                    val contactsGranted = grants[Manifest.permission.READ_CONTACTS] == true
+                    hasPhoneContactsPermission = callGranted && contactsGranted
+                }
+
+                val cameraPermissionLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestPermission(),
+                ) { isGranted ->
+                    hasCameraPermission = isGranted
+                    if (isGranted && launchVisionAfterCameraGrant) {
+                        launchVisionAfterCameraGrant = false
+                        CameraVisionHelper.launchCapture(
+                            context = this,
+                            lens = CameraVisionHelper.LENS_BACK,
+                            prompt = getString(R.string.default_vision_prompt),
+                        )
+                    } else {
+                        launchVisionAfterCameraGrant = false
+                        if (!isGranted) {
+                            Toast.makeText(
+                                this,
+                                getString(R.string.camera_permission_required_msg),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    }
+                }
+
+                DakshScreen(
+                    uiState = uiState,
+                    tasks = recentTasks,
+                    onToggleLiveMode = {
+                        if (uiState.isLiveMode || hasMicPermission()) {
+                            viewModel.onToggleLiveMode()
+                        } else {
+                            startServiceAfterMicGrant = false
+                            startLiveAfterMicGrant = true
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    },
+                    onApiKeyChanged = viewModel::onApiKeyChanged,
+                    onToggleApiKeyVisibility = viewModel::onToggleApiKeyVisibility,
+                    onModelSelected = viewModel::onModelSelected,
+                    onSaveClicked = viewModel::onSaveClicked,
+                    onClearKeyClicked = viewModel::onClearKeyClicked,
+                    onTestConnectionClicked = viewModel::onTestConnectionClicked,
+                    onDismissStatusMessage = viewModel::onDismissStatusMessage,
+                    onBrainInputChanged = viewModel::onBrainInputChanged,
+                    onAskDakshClicked = viewModel::onAskDakshClicked,
+                    onToggleFillerVoice = viewModel::onToggleFillerVoice,
+                    onVoicePitchChanged = viewModel::onVoicePitchChanged,
+                    onSpeechRateChanged = viewModel::onSpeechRateChanged,
+                    onResetVoiceTuning = viewModel::onResetVoiceTuning,
+                    onSpeakButtonClicked = {
+                        val granted = hasMicPermission()
+                        if (granted || uiState.isListening || uiState.isLiveMode) {
+                            viewModel.onSpeakButtonClicked()
+                        } else {
+                            startServiceAfterMicGrant = false
+                            startLiveAfterMicGrant = false
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    },
+                    hasOverlayPermission = hasOverlayPermission,
+                    hasNotificationPermission = hasNotificationPermission,
+                    hasPhoneContactsPermission = hasPhoneContactsPermission,
+                    hasCameraPermission = hasCameraPermission,
+                    isAccessibilityEnabled = isAccessibilityEnabled,
+                    isOverlayServiceRunning = isOverlayRunning,
+                    recentTaskLog = displayedTaskLog,
+                    onRequestOverlayPermission = { openOverlaySettings() },
+                    onRequestNotificationPermission = {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        } else {
+                            hasNotificationPermission = true
+                        }
+                    },
+                    onRequestPhoneContactsPermission = {
+                        phoneContactsPermissionLauncher.launch(
+                            arrayOf(
+                                Manifest.permission.CALL_PHONE,
+                                Manifest.permission.READ_CONTACTS,
+                            ),
+                        )
+                    },
+                    onRequestCameraPermission = {
+                        launchVisionAfterCameraGrant = false
+                        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                    },
+                    onOpenAccessibilitySettings = { openAccessibilitySettings() },
+                    onTestCameraVision = {
+                        if (checkCameraPermission()) {
+                            CameraVisionHelper.launchCapture(
+                                context = this,
+                                lens = CameraVisionHelper.LENS_BACK,
+                                prompt = getString(R.string.default_vision_prompt),
+                            )
+                        } else {
+                            launchVisionAfterCameraGrant = true
+                            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                        }
+                    },
+                    onStartOverlayService = {
+                        if (!FloatingDakshService.canDrawOverlay(this)) {
+                            Toast.makeText(
+                                this,
+                                getString(R.string.overlay_permission_required_msg),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            openOverlaySettings()
+                        } else if (!hasMicPermission()) {
+                            startServiceAfterMicGrant = true
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        } else {
+                            FloatingDakshService.start(this)
+                        }
+                    },
+                    onStopOverlayService = {
+                        FloatingDakshService.stop(this)
+                    },
+                )
+            }
+        }
+    }
+
+    private fun hasMicPermission(): Boolean =
+        ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+
+    private fun checkNotificationPermission(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+
+    private fun checkPhoneContactsPermission(): Boolean {
+        val callGranted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CALL_PHONE,
+        ) == PackageManager.PERMISSION_GRANTED
+        val contactsGranted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.READ_CONTACTS,
+        ) == PackageManager.PERMISSION_GRANTED
+        return callGranted && contactsGranted
+    }
+
+    private fun checkCameraPermission(): Boolean =
+        ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA,
+        ) == PackageManager.PERMISSION_GRANTED
+
+    private fun openOverlaySettings() {
+        val intent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:$packageName"),
+        )
+        startActivity(intent)
+    }
+
+    private fun openAccessibilitySettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        } catch (_: Exception) {
+            Toast.makeText(
+                this,
+                "सर, Accessibility सेटिंग्स नहीं खुल सकीं।",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        viewModel.onStopVoice()
+    }
+}

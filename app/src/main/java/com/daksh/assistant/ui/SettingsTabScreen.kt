@@ -1,0 +1,1649 @@
+package com.daksh.assistant.ui
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Key
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.Save
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material.icons.rounded.AccessibilityNew
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.NotificationsNone
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuAnchorType
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuDefaults
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.daksh.assistant.brain.DakshAction
+import com.daksh.assistant.brain.GeminiBrainClient
+import com.daksh.assistant.data.ConnectionResult
+import com.daksh.assistant.data.GeminiModels
+import com.daksh.assistant.memory.TaskLogEntry
+import com.daksh.assistant.memory.TaskMemoryStore
+import com.daksh.assistant.voice.FillerVoiceEngine
+import com.daksh.assistant.ui.theme.AmberWash
+import com.daksh.assistant.ui.theme.DangerWash
+import com.daksh.assistant.ui.theme.EmeraldBorder
+import com.daksh.assistant.ui.theme.EmeraldGlowWash
+import com.daksh.assistant.ui.theme.EmeraldPrimary
+import com.daksh.assistant.ui.theme.EmeraldSubtleBorder
+import com.daksh.assistant.ui.theme.InputSurface
+import com.daksh.assistant.ui.theme.JetBrainsMonoFontFamily
+import com.daksh.assistant.ui.theme.NeonMint
+import com.daksh.assistant.ui.theme.NotoSansDevanagariFontFamily
+import com.daksh.assistant.ui.theme.PanelElevated
+import com.daksh.assistant.ui.theme.SignalAmber
+import com.daksh.assistant.ui.theme.SignalDanger
+import com.daksh.assistant.ui.theme.SignalEmerald
+import com.daksh.assistant.ui.theme.TealCyan
+import com.daksh.assistant.ui.theme.TextMuted
+import com.daksh.assistant.ui.theme.TextPrimary
+import com.daksh.assistant.ui.theme.TextSecondary
+import com.daksh.assistant.ui.theme.VoidBlack
+import com.example.R
+
+@Composable
+fun SettingsTabScreen(
+    uiState: DakshUiState,
+    onApiKeyChanged: (String) -> Unit,
+    onToggleApiKeyVisibility: () -> Unit,
+    onModelSelected: (String) -> Unit,
+    onSaveClicked: () -> Unit,
+    onClearKeyClicked: () -> Unit,
+    onTestConnectionClicked: () -> Unit,
+    onDismissStatusMessage: () -> Unit,
+    onBrainInputChanged: (String) -> Unit,
+    onAskDakshClicked: () -> Unit,
+    onToggleFillerVoice: (Boolean) -> Unit,
+    onVoicePitchChanged: (Float) -> Unit,
+    onSpeechRateChanged: (Float) -> Unit,
+    onResetVoiceTuning: () -> Unit,
+    onSpeakButtonClicked: () -> Unit,
+    hasOverlayPermission: Boolean,
+    hasNotificationPermission: Boolean,
+    hasPhoneContactsPermission: Boolean,
+    hasCameraPermission: Boolean,
+    isAccessibilityEnabled: Boolean,
+    isOverlayServiceRunning: Boolean,
+    recentTaskLog: TaskLogEntry?,
+    onRequestOverlayPermission: () -> Unit,
+    onRequestNotificationPermission: () -> Unit,
+    onRequestPhoneContactsPermission: () -> Unit,
+    onRequestCameraPermission: () -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
+    onTestCameraVision: () -> Unit,
+    onStartOverlayService: () -> Unit,
+    onStopOverlayService: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val focusManager = LocalFocusManager.current
+    val scrollState = rememberScrollState()
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .imePadding(),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 580.dp)
+                .verticalScroll(scrollState)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            SettingsHeaderRow(
+                reactorState = uiState.reactorState,
+                selectedModel = uiState.selectedModel,
+            )
+
+            ApiConfigPanel(
+                uiState = uiState,
+                onApiKeyChanged = onApiKeyChanged,
+                onToggleApiKeyVisibility = onToggleApiKeyVisibility,
+                onModelSelected = onModelSelected,
+                onSaveClicked = {
+                    focusManager.clearFocus()
+                    onSaveClicked()
+                },
+                onClearKeyClicked = {
+                    focusManager.clearFocus()
+                    onClearKeyClicked()
+                },
+                onTestConnectionClicked = {
+                    focusManager.clearFocus()
+                    onTestConnectionClicked()
+                },
+            )
+
+            AnimatedVisibility(
+                visible = uiState.statusMessage != null,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically(),
+            ) {
+                StatusBanner(
+                    message = uiState.statusMessage.orEmpty(),
+                    isEncrypted = uiState.isEncryptedStorage,
+                    onDismiss = onDismissStatusMessage,
+                )
+            }
+
+            ConnectionLogPanel(
+                isTesting = uiState.isTesting,
+                connectionResult = uiState.connectionResult,
+            )
+
+            BrainTestPanel(
+                brainInput = uiState.brainInput,
+                brainStatus = uiState.brainStatus,
+                isAskingBrain = uiState.isAskingBrain,
+                brainAction = uiState.brainAction,
+                isFillerVoiceEnabled = uiState.isFillerVoiceEnabled,
+                voicePitch = uiState.voicePitch,
+                speechRate = uiState.speechRate,
+                isListening = uiState.isListening,
+                voiceError = uiState.voiceError,
+                onBrainInputChanged = onBrainInputChanged,
+                onAskDakshClicked = {
+                    focusManager.clearFocus()
+                    onAskDakshClicked()
+                },
+                onToggleFillerVoice = onToggleFillerVoice,
+                onVoicePitchChanged = onVoicePitchChanged,
+                onSpeechRateChanged = onSpeechRateChanged,
+                onResetVoiceTuning = onResetVoiceTuning,
+                onSpeakButtonClicked = {
+                    focusManager.clearFocus()
+                    onSpeakButtonClicked()
+                },
+            )
+
+            OverlayServicePanel(
+                hasOverlayPermission = hasOverlayPermission,
+                hasNotificationPermission = hasNotificationPermission,
+                hasPhoneContactsPermission = hasPhoneContactsPermission,
+                hasCameraPermission = hasCameraPermission,
+                isAccessibilityEnabled = isAccessibilityEnabled,
+                isServiceRunning = isOverlayServiceRunning,
+                recentTaskLog = recentTaskLog,
+                onRequestOverlayPermission = onRequestOverlayPermission,
+                onRequestNotificationPermission = onRequestNotificationPermission,
+                onRequestPhoneContactsPermission = onRequestPhoneContactsPermission,
+                onRequestCameraPermission = onRequestCameraPermission,
+                onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+                onTestCameraVision = onTestCameraVision,
+                onStartService = onStartOverlayService,
+                onStopService = onStopOverlayService,
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+        }
+    }
+}
+
+@Composable
+private fun SettingsHeaderRow(
+    reactorState: ReactorState,
+    selectedModel: String,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.weight(1f),
+        ) {
+            Image(
+                painter = painterResource(id = R.drawable.ic_daksh_emblem_1798283723634),
+                contentDescription = stringResource(R.string.app_name),
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .border(1.dp, EmeraldBorder, RoundedCornerShape(10.dp)),
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = stringResource(R.string.settings_screen_title),
+                    style = MaterialTheme.typography.headlineSmall.copy(
+                        fontFamily = NotoSansDevanagariFontFamily,
+                        fontWeight = FontWeight.Bold,
+                    ),
+                    color = EmeraldPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("settings_title_text"),
+                )
+                Text(
+                    text = stringResource(R.string.settings_screen_subtitle),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        Column(
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            StatusPill(
+                reactorState = reactorState,
+                modifier = Modifier.testTag("settings_status_pill"),
+            )
+            Text(
+                text = selectedModel,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontSize = 10.sp,
+                ),
+                color = NeonMint.copy(alpha = 0.8f),
+                maxLines = 1,
+                modifier = Modifier.testTag("active_model_badge"),
+            )
+        }
+    }
+}
+
+@Composable
+private fun SectionHeader(
+    title: String,
+    accentColor: Color = EmeraldPrimary,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(width = 3.dp, height = 14.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(accentColor),
+        )
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleSmall,
+            color = TextSecondary,
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ApiConfigPanel(
+    uiState: DakshUiState,
+    onApiKeyChanged: (String) -> Unit,
+    onToggleApiKeyVisibility: () -> Unit,
+    onModelSelected: (String) -> Unit,
+    onSaveClicked: () -> Unit,
+    onClearKeyClicked: () -> Unit,
+    onTestConnectionClicked: () -> Unit,
+) {
+    var modelMenuExpanded by remember { mutableStateOf(false) }
+
+    HudPanel(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            SectionHeader(title = stringResource(R.string.section_credentials))
+            if (uiState.hasSavedKey) {
+                IconButton(
+                    onClick = onClearKeyClicked,
+                    modifier = Modifier.testTag("clear_api_key_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.DeleteOutline,
+                        contentDescription = stringResource(R.string.clear_api_key),
+                        tint = TextMuted,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+
+        OutlinedTextField(
+            value = uiState.apiKeyInput,
+            onValueChange = onApiKeyChanged,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("api_key_input"),
+            label = { Text(stringResource(R.string.api_key_label)) },
+            placeholder = {
+                Text(
+                    text = stringResource(R.string.api_key_placeholder),
+                    fontFamily = JetBrainsMonoFontFamily,
+                    color = TextMuted,
+                )
+            },
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Outlined.Key,
+                    contentDescription = null,
+                    tint = EmeraldPrimary,
+                    modifier = Modifier.size(20.dp),
+                )
+            },
+            trailingIcon = {
+                IconButton(
+                    onClick = onToggleApiKeyVisibility,
+                    modifier = Modifier.testTag("toggle_api_key_visibility_button"),
+                ) {
+                    Icon(
+                        imageVector = if (uiState.isApiKeyVisible) {
+                            Icons.Outlined.VisibilityOff
+                        } else {
+                            Icons.Outlined.Visibility
+                        },
+                        contentDescription = stringResource(
+                            if (uiState.isApiKeyVisible) {
+                                R.string.hide_api_key
+                            } else {
+                                R.string.show_api_key
+                            },
+                        ),
+                        tint = TextSecondary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            },
+            visualTransformation = if (uiState.isApiKeyVisible) {
+                VisualTransformation.None
+            } else {
+                PasswordVisualTransformation()
+            },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Password,
+                autoCorrectEnabled = false,
+            ),
+            textStyle = MaterialTheme.typography.bodyMedium.copy(
+                fontFamily = JetBrainsMonoFontFamily,
+                color = TextPrimary,
+            ),
+            shape = RoundedCornerShape(12.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedContainerColor = InputSurface,
+                unfocusedContainerColor = InputSurface,
+                focusedBorderColor = EmeraldPrimary,
+                unfocusedBorderColor = EmeraldSubtleBorder,
+                focusedLabelColor = NeonMint,
+                unfocusedLabelColor = TextSecondary,
+                cursorColor = EmeraldPrimary,
+            ),
+        )
+
+        Spacer(modifier = Modifier.height(14.dp))
+
+        ExposedDropdownMenuBox(
+            expanded = modelMenuExpanded,
+            onExpandedChange = { modelMenuExpanded = it },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            OutlinedTextField(
+                value = uiState.selectedModel,
+                onValueChange = {},
+                readOnly = true,
+                singleLine = true,
+                label = { Text(stringResource(R.string.model_label)) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Memory,
+                        contentDescription = stringResource(R.string.model_dropdown_desc),
+                        tint = NeonMint,
+                        modifier = Modifier.size(20.dp),
+                    )
+                },
+                trailingIcon = {
+                    ExposedDropdownMenuDefaults.TrailingIcon(expanded = modelMenuExpanded)
+                },
+                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                    fontFamily = JetBrainsMonoFontFamily,
+                    color = TextPrimary,
+                ),
+                shape = RoundedCornerShape(12.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = InputSurface,
+                    unfocusedContainerColor = InputSurface,
+                    focusedBorderColor = EmeraldPrimary,
+                    unfocusedBorderColor = EmeraldSubtleBorder,
+                    focusedLabelColor = NeonMint,
+                    unfocusedLabelColor = TextSecondary,
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable)
+                    .testTag("model_dropdown"),
+            )
+
+            ExposedDropdownMenu(
+                expanded = modelMenuExpanded,
+                onDismissRequest = { modelMenuExpanded = false },
+                modifier = Modifier
+                    .background(PanelElevated)
+                    .border(1.dp, EmeraldBorder, RoundedCornerShape(8.dp)),
+            ) {
+                GeminiModels.supported.forEach { model ->
+                    val isSelected = model == uiState.selectedModel
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = model,
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontSize = 14.sp,
+                                color = if (isSelected) EmeraldPrimary else TextPrimary,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                            )
+                        },
+                        trailingIcon = if (isSelected) {
+                            {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = null,
+                                    tint = EmeraldPrimary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        } else {
+                            null
+                        },
+                        onClick = {
+                            onModelSelected(model)
+                            modelMenuExpanded = false
+                        },
+                        colors = MenuDefaults.itemColors(textColor = TextPrimary),
+                        modifier = Modifier.testTag("model_option_$model"),
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            OutlinedButton(
+                onClick = onSaveClicked,
+                modifier = Modifier
+                    .weight(0.42f)
+                    .heightIn(min = 50.dp)
+                    .testTag("save_button"),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, EmeraldBorder),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = EmeraldGlowWash.copy(alpha = 0.55f),
+                    contentColor = NeonMint,
+                ),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Save,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.save_button),
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                )
+            }
+
+            Button(
+                onClick = onTestConnectionClicked,
+                enabled = !uiState.isTesting,
+                modifier = Modifier
+                    .weight(0.58f)
+                    .heightIn(min = 50.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(TealCyan, EmeraldPrimary),
+                        ),
+                    )
+                    .testTag("test_connection_button"),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color.Transparent,
+                    disabledContainerColor = PanelElevated,
+                    contentColor = VoidBlack,
+                    disabledContentColor = TextMuted,
+                ),
+            ) {
+                if (uiState.isTesting) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        color = NeonMint,
+                        strokeWidth = 2.dp,
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(R.string.status_testing),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = NeonMint,
+                        maxLines = 1,
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Bolt,
+                        contentDescription = null,
+                        modifier = Modifier.size(19.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(R.string.test_connection_button),
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = if (uiState.isEncryptedStorage) {
+                    Icons.Rounded.Shield
+                } else {
+                    Icons.Outlined.Lock
+                },
+                contentDescription = null,
+                tint = if (uiState.isEncryptedStorage) SignalEmerald else SignalAmber,
+                modifier = Modifier.size(14.dp),
+            )
+            Text(
+                text = stringResource(
+                    if (uiState.isEncryptedStorage) {
+                        R.string.storage_encrypted
+                    } else {
+                        R.string.storage_fallback
+                    },
+                ),
+                style = MaterialTheme.typography.labelSmall,
+                color = if (uiState.isEncryptedStorage) {
+                    SignalEmerald.copy(alpha = 0.9f)
+                } else {
+                    SignalAmber.copy(alpha = 0.9f)
+                },
+                modifier = Modifier.testTag("storage_security_label"),
+            )
+        }
+    }
+}
+
+@Composable
+private fun StatusBanner(
+    message: String,
+    isEncrypted: Boolean,
+    onDismiss: () -> Unit,
+) {
+    val accent = if (isEncrypted) SignalEmerald else SignalAmber
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(accent.copy(alpha = 0.12f))
+            .border(1.dp, accent.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+            .padding(start = 14.dp, top = 4.dp, bottom = 4.dp, end = 4.dp)
+            .testTag("status_banner"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.weight(1f),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.CheckCircle,
+                contentDescription = null,
+                tint = accent,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall,
+                color = TextPrimary,
+            )
+        }
+        IconButton(
+            onClick = onDismiss,
+            modifier = Modifier.testTag("dismiss_status_banner_button"),
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Close,
+                contentDescription = stringResource(android.R.string.cancel),
+                tint = TextSecondary,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ConnectionLogPanel(
+    isTesting: Boolean,
+    connectionResult: ConnectionResult?,
+) {
+    val accent = when (connectionResult) {
+        is ConnectionResult.Success -> SignalEmerald
+        is ConnectionResult.Failure -> SignalDanger
+        null -> EmeraldPrimary
+    }
+
+    HudPanel(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("connection_log_panel"),
+        borderColor = accent.copy(alpha = 0.28f),
+        accentColor = accent,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            SectionHeader(
+                title = stringResource(R.string.section_response),
+                accentColor = accent,
+            )
+
+            if (connectionResult != null && !isTesting) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    connectionResult.httpCode?.let { code ->
+                        HudMetaBadge(
+                            text = stringResource(R.string.http_code_label, code),
+                            accentColor = accent,
+                            textColor = accent,
+                            modifier = Modifier.testTag("http_code_badge"),
+                        )
+                    }
+                    if (connectionResult.latencyMs > 0L) {
+                        HudMetaBadge(
+                            text = stringResource(R.string.latency_ms, connectionResult.latencyMs),
+                            accentColor = EmeraldBorder,
+                            textColor = TextSecondary,
+                            modifier = Modifier.testTag("latency_badge"),
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+        HorizontalDivider(color = EmeraldSubtleBorder)
+        Spacer(modifier = Modifier.height(12.dp))
+
+        when {
+            isTesting -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.padding(vertical = 8.dp),
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(20.dp),
+                        color = SignalAmber,
+                        strokeWidth = 2.dp,
+                    )
+                    Text(
+                        text = stringResource(R.string.testing_connection),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SignalAmber,
+                    )
+                }
+            }
+
+            connectionResult is ConnectionResult.Success -> {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = stringResource(R.string.test_prompt_display),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextMuted,
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(EmeraldGlowWash)
+                            .border(1.dp, SignalEmerald.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                            .padding(12.dp),
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CheckCircle,
+                                    contentDescription = null,
+                                    tint = SignalEmerald,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = stringResource(R.string.reply_label),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = SignalEmerald,
+                                )
+                            }
+                            Text(
+                                text = connectionResult.reply,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = TextPrimary,
+                                modifier = Modifier.testTag("connection_reply_text"),
+                            )
+                        }
+                    }
+                }
+            }
+
+            connectionResult is ConnectionResult.Failure -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(DangerWash)
+                        .border(1.dp, SignalDanger.copy(alpha = 0.38f), RoundedCornerShape(10.dp))
+                        .padding(12.dp),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ErrorOutline,
+                                contentDescription = null,
+                                tint = SignalDanger,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = stringResource(R.string.error_label),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SignalDanger,
+                            )
+                        }
+                        Text(
+                            text = connectionResult.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextPrimary,
+                            modifier = Modifier.testTag("connection_error_text"),
+                        )
+                    }
+                }
+            }
+
+            else -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.padding(vertical = 6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Terminal,
+                        contentDescription = null,
+                        tint = TextMuted,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Text(
+                        text = stringResource(R.string.empty_response_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextMuted,
+                        modifier = Modifier.testTag("empty_response_hint"),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BrainTestPanel(
+    brainInput: String,
+    brainStatus: String?,
+    isAskingBrain: Boolean,
+    brainAction: DakshAction?,
+    isFillerVoiceEnabled: Boolean,
+    voicePitch: Float,
+    speechRate: Float,
+    isListening: Boolean,
+    voiceError: String?,
+    onBrainInputChanged: (String) -> Unit,
+    onAskDakshClicked: () -> Unit,
+    onToggleFillerVoice: (Boolean) -> Unit,
+    onVoicePitchChanged: (Float) -> Unit,
+    onSpeechRateChanged: (Float) -> Unit,
+    onResetVoiceTuning: () -> Unit,
+    onSpeakButtonClicked: () -> Unit,
+) {
+    val statusAccent = when {
+        isListening -> SignalAmber
+        brainStatus == GeminiBrainClient.STATUS_RETRYING -> SignalAmber
+        brainStatus == GeminiBrainClient.STATUS_THINKING -> NeonMint
+        else -> EmeraldBorder
+    }
+
+    HudPanel(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("brain_test_panel"),
+        borderColor = if (isAskingBrain || isListening) statusAccent.copy(alpha = 0.48f) else EmeraldSubtleBorder,
+        accentColor = if (isAskingBrain || isListening) statusAccent else EmeraldPrimary,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            SectionHeader(title = stringResource(R.string.section_brain_test))
+
+            if (brainStatus != null) {
+                HudMetaBadge(
+                    text = brainStatus.uppercase(),
+                    accentColor = statusAccent,
+                    textColor = statusAccent,
+                    modifier = Modifier.testTag("brain_status_badge"),
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        val fillerDesc = stringResource(R.string.filler_switch_desc)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(InputSurface.copy(alpha = 0.72f))
+                .border(1.dp, EmeraldSubtleBorder, RoundedCornerShape(10.dp))
+                .padding(horizontal = 12.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.VolumeUp,
+                    contentDescription = null,
+                    tint = if (isFillerVoiceEnabled) EmeraldPrimary else TextMuted,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = stringResource(R.string.filler_voice_label),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (isFillerVoiceEnabled) TextPrimary else TextMuted,
+                )
+            }
+            Switch(
+                checked = isFillerVoiceEnabled,
+                onCheckedChange = onToggleFillerVoice,
+                modifier = Modifier
+                    .semantics { contentDescription = fillerDesc }
+                    .testTag("filler_voice_switch"),
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = VoidBlack,
+                    checkedTrackColor = EmeraldPrimary,
+                    uncheckedThumbColor = TextSecondary,
+                    uncheckedTrackColor = PanelElevated,
+                    uncheckedBorderColor = EmeraldSubtleBorder,
+                ),
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Male Voice Pitch & Speed tuning sliders
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(InputSurface.copy(alpha = 0.72f))
+                .border(1.dp, EmeraldSubtleBorder, RoundedCornerShape(10.dp))
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            val pitchDesc = stringResource(R.string.voice_tuning_desc_pitch)
+            val speedDesc = stringResource(R.string.voice_tuning_desc_speed)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = stringResource(R.string.voice_pitch_label),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextPrimary,
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = String.format(java.util.Locale.US, "%.2fx", voicePitch),
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = JetBrainsMonoFontFamily,
+                        ),
+                        color = NeonMint,
+                        modifier = Modifier.testTag("voice_pitch_value"),
+                    )
+                    TextButton(
+                        onClick = onResetVoiceTuning,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("reset_voice_tuning_button"),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.voice_tuning_reset),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = EmeraldPrimary,
+                        )
+                    }
+                }
+            }
+            Slider(
+                value = voicePitch,
+                onValueChange = onVoicePitchChanged,
+                valueRange = FillerVoiceEngine.MIN_PITCH..FillerVoiceEngine.MAX_PITCH,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics { contentDescription = pitchDesc }
+                    .testTag("voice_pitch_slider"),
+                colors = SliderDefaults.colors(
+                    thumbColor = NeonMint,
+                    activeTrackColor = EmeraldPrimary,
+                    inactiveTrackColor = PanelElevated,
+                ),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = stringResource(R.string.voice_speed_label),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextPrimary,
+                )
+                Text(
+                    text = String.format(java.util.Locale.US, "%.2fx", speechRate),
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = JetBrainsMonoFontFamily,
+                    ),
+                    color = NeonMint,
+                    modifier = Modifier.testTag("voice_speed_value"),
+                )
+            }
+            Slider(
+                value = speechRate,
+                onValueChange = onSpeechRateChanged,
+                valueRange = FillerVoiceEngine.MIN_SPEED..FillerVoiceEngine.MAX_SPEED,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics { contentDescription = speedDesc }
+                    .testTag("voice_speed_slider"),
+                colors = SliderDefaults.colors(
+                    thumbColor = NeonMint,
+                    activeTrackColor = EmeraldPrimary,
+                    inactiveTrackColor = PanelElevated,
+                ),
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        OutlinedTextField(
+            value = brainInput,
+            onValueChange = onBrainInputChanged,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("brain_input"),
+            placeholder = {
+                Text(
+                    text = stringResource(R.string.brain_input_placeholder),
+                    fontSize = 13.sp,
+                    color = TextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            singleLine = true,
+            textStyle = MaterialTheme.typography.bodyMedium.copy(color = TextPrimary),
+            shape = RoundedCornerShape(12.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedContainerColor = InputSurface,
+                unfocusedContainerColor = InputSurface,
+                focusedBorderColor = EmeraldPrimary,
+                unfocusedBorderColor = EmeraldSubtleBorder,
+                cursorColor = EmeraldPrimary,
+            ),
+        )
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedButton(
+                onClick = onSpeakButtonClicked,
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("speak_button"),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (isListening) SignalAmber else EmeraldBorder,
+                ),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = if (isListening) AmberWash else EmeraldGlowWash.copy(alpha = 0.45f),
+                    contentColor = if (isListening) SignalAmber else NeonMint,
+                ),
+            ) {
+                Icon(
+                    imageVector = if (isListening) Icons.Rounded.Stop else Icons.Rounded.Mic,
+                    contentDescription = stringResource(
+                        if (isListening) R.string.stop_listening_desc else R.string.mic_content_desc,
+                    ),
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(
+                        if (isListening) R.string.listening_button else R.string.speak_button,
+                    ),
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontFamily = NotoSansDevanagariFontFamily,
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Button(
+                onClick = onAskDakshClicked,
+                enabled = !isAskingBrain,
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("ask_daksh_button"),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = EmeraldPrimary,
+                    contentColor = VoidBlack,
+                    disabledContainerColor = PanelElevated,
+                    disabledContentColor = TextMuted,
+                ),
+            ) {
+                if (isAskingBrain) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        color = statusAccent,
+                        strokeWidth = 2.dp,
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        modifier = Modifier.size(17.dp),
+                    )
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.ask_daksh_button),
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        AnimatedVisibility(
+            visible = voiceError != null || brainStatus != null || brainAction != null,
+            enter = fadeIn() + expandVertically(),
+            exit = fadeOut() + shrinkVertically(),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (voiceError != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(DangerWash)
+                            .border(1.dp, SignalDanger.copy(alpha = 0.38f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ErrorOutline,
+                            contentDescription = null,
+                            tint = SignalDanger,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = voiceError,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = NotoSansDevanagariFontFamily,
+                            ),
+                            color = TextPrimary,
+                            modifier = Modifier.testTag("voice_error_text"),
+                        )
+                    }
+                }
+
+                if ((isAskingBrain || isListening) && brainStatus != null) {
+                    val wash = if (isListening || brainStatus == GeminiBrainClient.STATUS_RETRYING) {
+                        AmberWash
+                    } else {
+                        EmeraldGlowWash
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(wash)
+                            .border(1.dp, statusAccent.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            color = statusAccent,
+                            strokeWidth = 2.dp,
+                        )
+                        Text(
+                            text = brainStatus,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = statusAccent,
+                            modifier = Modifier.testTag("brain_status_text"),
+                        )
+                    }
+                }
+
+                if (brainAction != null) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(InputSurface)
+                            .border(1.dp, EmeraldBorder, RoundedCornerShape(10.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = brainAction.replyHi,
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontFamily = NotoSansDevanagariFontFamily,
+                            ),
+                            color = TextPrimary,
+                            modifier = Modifier.testTag("brain_reply_text"),
+                        )
+
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            HudMetaBadge(
+                                text = "${stringResource(R.string.brain_action_label)}: ${brainAction.action}",
+                                accentColor = EmeraldPrimary,
+                                textColor = EmeraldPrimary,
+                                modifier = Modifier.testTag("brain_action_badge"),
+                            )
+                            val targetDisplay = brainAction.target.ifBlank {
+                                stringResource(R.string.brain_empty_target)
+                            }
+                            HudMetaBadge(
+                                text = "${stringResource(R.string.brain_target_label)}: $targetDisplay",
+                                accentColor = EmeraldBorder,
+                                textColor = TextSecondary,
+                                modifier = Modifier.testTag("brain_target_badge"),
+                            )
+                            if (brainAction.needsConfirm) {
+                                HudMetaBadge(
+                                    text = stringResource(R.string.brain_confirm_required),
+                                    accentColor = SignalAmber,
+                                    textColor = SignalAmber,
+                                    modifier = Modifier.testTag("brain_confirm_badge"),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OverlayServicePanel(
+    hasOverlayPermission: Boolean,
+    hasNotificationPermission: Boolean,
+    hasPhoneContactsPermission: Boolean,
+    hasCameraPermission: Boolean,
+    isAccessibilityEnabled: Boolean,
+    isServiceRunning: Boolean,
+    recentTaskLog: TaskLogEntry?,
+    onRequestOverlayPermission: () -> Unit,
+    onRequestNotificationPermission: () -> Unit,
+    onRequestPhoneContactsPermission: () -> Unit,
+    onRequestCameraPermission: () -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
+    onTestCameraVision: () -> Unit,
+    onStartService: () -> Unit,
+    onStopService: () -> Unit,
+) {
+    val stateAccent = if (isServiceRunning) SignalEmerald else TealCyan
+
+    HudPanel(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("overlay_service_panel"),
+        borderColor = if (isServiceRunning) SignalEmerald.copy(alpha = 0.42f) else EmeraldSubtleBorder,
+        accentColor = stateAccent,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            SectionHeader(
+                title = stringResource(R.string.section_overlay),
+                accentColor = stateAccent,
+            )
+
+            HudMetaBadge(
+                text = stringResource(
+                    if (isServiceRunning) R.string.service_running else R.string.service_stopped,
+                ),
+                accentColor = stateAccent,
+                textColor = stateAccent,
+                modifier = Modifier.testTag("overlay_service_status_badge"),
+            )
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            PermissionActionRow(
+                icon = Icons.Rounded.Layers,
+                label = stringResource(R.string.overlay_permission_button),
+                granted = hasOverlayPermission,
+                onClick = onRequestOverlayPermission,
+                testTag = "overlay_permission_button",
+            )
+            PermissionActionRow(
+                icon = Icons.Rounded.NotificationsNone,
+                label = stringResource(R.string.notifications_permission_button),
+                granted = hasNotificationPermission,
+                onClick = onRequestNotificationPermission,
+                testTag = "notifications_permission_button",
+            )
+            PermissionActionRow(
+                icon = Icons.Rounded.Call,
+                label = stringResource(R.string.phone_contacts_permission_button),
+                granted = hasPhoneContactsPermission,
+                onClick = onRequestPhoneContactsPermission,
+                testTag = "phone_contacts_permission_button",
+            )
+            PermissionActionRow(
+                icon = Icons.Rounded.CameraAlt,
+                label = stringResource(R.string.camera_permission_button),
+                granted = hasCameraPermission,
+                onClick = onRequestCameraPermission,
+                testTag = "camera_permission_button",
+            )
+            PermissionActionRow(
+                icon = Icons.Rounded.AccessibilityNew,
+                label = stringResource(R.string.accessibility_service_button),
+                granted = isAccessibilityEnabled,
+                onClick = onOpenAccessibilitySettings,
+                testTag = "accessibility_service_button",
+                deniedBadgeText = stringResource(R.string.status_off),
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        OutlinedButton(
+            onClick = onTestCameraVision,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("test_camera_vision_button"),
+            shape = RoundedCornerShape(12.dp),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+            border = BorderStroke(1.dp, EmeraldBorder),
+            colors = ButtonDefaults.outlinedButtonColors(
+                containerColor = EmeraldGlowWash.copy(alpha = 0.45f),
+                contentColor = NeonMint,
+            ),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.CameraAlt,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = stringResource(R.string.test_camera_vision_button),
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Button(
+                onClick = onStartService,
+                enabled = !isServiceRunning,
+                modifier = Modifier
+                    .weight(1.25f)
+                    .heightIn(min = 48.dp)
+                    .testTag("start_daksh_button"),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = SignalEmerald,
+                    contentColor = VoidBlack,
+                    disabledContainerColor = PanelElevated,
+                    disabledContentColor = TextMuted,
+                ),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                    text = stringResource(R.string.start_daksh_button),
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontFamily = NotoSansDevanagariFontFamily,
+                        fontSize = 13.sp,
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            OutlinedButton(
+                onClick = onStopService,
+                enabled = isServiceRunning,
+                modifier = Modifier
+                    .weight(0.9f)
+                    .heightIn(min = 48.dp)
+                    .testTag("stop_daksh_button"),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (isServiceRunning) SignalDanger.copy(alpha = 0.7f) else EmeraldSubtleBorder,
+                ),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = if (isServiceRunning) DangerWash else InputSurface,
+                    contentColor = SignalDanger,
+                    disabledContentColor = TextMuted,
+                ),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Stop,
+                    contentDescription = null,
+                    modifier = Modifier.size(17.dp),
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                    text = stringResource(R.string.stop_daksh_button),
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontFamily = NotoSansDevanagariFontFamily,
+                        fontSize = 13.sp,
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+        HorizontalDivider(color = EmeraldSubtleBorder)
+        Spacer(modifier = Modifier.height(10.dp))
+
+        RecentTaskLogLine(entry = recentTaskLog)
+    }
+}
+
+@Composable
+private fun RecentTaskLogLine(entry: TaskLogEntry?) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(InputSurface.copy(alpha = 0.72f))
+            .border(1.dp, EmeraldSubtleBorder, RoundedCornerShape(10.dp))
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .testTag("recent_task_log"),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = stringResource(R.string.recent_task_log_label),
+                style = MaterialTheme.typography.labelSmall,
+                color = TextMuted,
+            )
+            if (entry != null) {
+                val badgeColor = when (entry.status) {
+                    TaskMemoryStore.STATUS_DONE -> SignalEmerald
+                    TaskMemoryStore.STATUS_PAUSED_CONFIRM -> SignalAmber
+                    TaskMemoryStore.STATUS_RUNNING -> NeonMint
+                    else -> SignalDanger
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    HudMetaBadge(
+                        text = stringResource(R.string.task_step_badge, entry.currentStep),
+                        accentColor = EmeraldBorder,
+                        textColor = TextSecondary,
+                    )
+                    HudMetaBadge(
+                        text = entry.status,
+                        accentColor = badgeColor,
+                        textColor = badgeColor,
+                    )
+                }
+            }
+        }
+        Text(
+            text = if (entry != null) {
+                "${entry.goal} · ${entry.lastAction}"
+            } else {
+                stringResource(R.string.recent_task_empty)
+            },
+            style = MaterialTheme.typography.bodySmall.copy(
+                fontFamily = NotoSansDevanagariFontFamily,
+            ),
+            color = if (entry != null) TextPrimary else TextMuted,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.testTag("recent_task_log_text"),
+        )
+    }
+}
+
+@Composable
+private fun PermissionActionRow(
+    icon: ImageVector,
+    label: String,
+    granted: Boolean,
+    onClick: () -> Unit,
+    testTag: String,
+    deniedBadgeText: String? = null,
+) {
+    val badgeColor = if (granted) SignalEmerald else SignalAmber
+    OutlinedButton(
+        onClick = onClick,
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .testTag(testTag),
+        shape = RoundedCornerShape(10.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (granted) SignalEmerald.copy(alpha = 0.35f) else EmeraldSubtleBorder,
+        ),
+        colors = ButtonDefaults.outlinedButtonColors(
+            containerColor = InputSurface.copy(alpha = 0.75f),
+            contentColor = TextPrimary,
+        ),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (granted) SignalEmerald else NeonMint,
+            modifier = Modifier.size(18.dp),
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall.copy(
+                fontFamily = NotoSansDevanagariFontFamily,
+            ),
+            color = TextPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        HudMetaBadge(
+            text = if (granted) {
+                stringResource(R.string.permission_granted)
+            } else {
+                deniedBadgeText ?: stringResource(R.string.permission_needed)
+            },
+            accentColor = badgeColor,
+            textColor = badgeColor,
+        )
+    }
+}

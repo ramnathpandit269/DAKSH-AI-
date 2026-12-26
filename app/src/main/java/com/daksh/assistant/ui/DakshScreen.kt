@@ -1,0 +1,264 @@
+package com.daksh.assistant.ui
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.daksh.assistant.memory.TaskLogEntry
+import com.daksh.assistant.ui.theme.EmeraldGlowWash
+import com.daksh.assistant.ui.theme.EmeraldPrimary
+import com.daksh.assistant.ui.theme.EmeraldSubtleBorder
+import com.daksh.assistant.ui.theme.NotoSansDevanagariFontFamily
+import com.daksh.assistant.ui.theme.PanelSolid
+import com.daksh.assistant.ui.theme.TextMuted
+import com.example.R
+
+enum class DakshTab(
+    val labelRes: Int,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector,
+    val testTag: String,
+) {
+    HOME(
+        labelRes = R.string.nav_home,
+        selectedIcon = Icons.Rounded.AutoAwesome,
+        unselectedIcon = Icons.Outlined.AutoAwesome,
+        testTag = "nav_tab_home",
+    ),
+    TASKS(
+        labelRes = R.string.nav_tasks,
+        selectedIcon = Icons.Rounded.History,
+        unselectedIcon = Icons.Rounded.History,
+        testTag = "nav_tab_tasks",
+    ),
+    SETTINGS(
+        labelRes = R.string.nav_settings,
+        selectedIcon = Icons.Rounded.Settings,
+        unselectedIcon = Icons.Outlined.Settings,
+        testTag = "nav_tab_settings",
+    ),
+}
+
+@Composable
+fun DakshScreen(
+    uiState: DakshUiState,
+    tasks: List<TaskLogEntry>,
+    onToggleLiveMode: () -> Unit,
+    onApiKeyChanged: (String) -> Unit,
+    onToggleApiKeyVisibility: () -> Unit,
+    onModelSelected: (String) -> Unit,
+    onSaveClicked: () -> Unit,
+    onClearKeyClicked: () -> Unit,
+    onTestConnectionClicked: () -> Unit,
+    onDismissStatusMessage: () -> Unit,
+    onBrainInputChanged: (String) -> Unit,
+    onAskDakshClicked: () -> Unit,
+    onToggleFillerVoice: (Boolean) -> Unit,
+    onVoicePitchChanged: (Float) -> Unit,
+    onSpeechRateChanged: (Float) -> Unit,
+    onResetVoiceTuning: () -> Unit,
+    onSpeakButtonClicked: () -> Unit,
+    hasOverlayPermission: Boolean,
+    hasNotificationPermission: Boolean,
+    hasPhoneContactsPermission: Boolean,
+    hasCameraPermission: Boolean,
+    isAccessibilityEnabled: Boolean,
+    isOverlayServiceRunning: Boolean,
+    recentTaskLog: TaskLogEntry?,
+    onRequestOverlayPermission: () -> Unit,
+    onRequestNotificationPermission: () -> Unit,
+    onRequestPhoneContactsPermission: () -> Unit,
+    onRequestCameraPermission: () -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
+    onTestCameraVision: () -> Unit,
+    onStartOverlayService: () -> Unit,
+    onStopOverlayService: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var selectedTab by rememberSaveable { mutableStateOf(DakshTab.HOME) }
+
+    BackHandler(enabled = selectedTab != DakshTab.HOME) {
+        selectedTab = DakshTab.HOME
+    }
+
+    HudBackground(
+        modifier = modifier,
+        showGrid = selectedTab != DakshTab.HOME,
+    ) {
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            containerColor = Color.Transparent,
+            contentWindowInsets = WindowInsets(0),
+            bottomBar = {
+                DakshBottomNavBar(
+                    selectedTab = selectedTab,
+                    onTabSelected = { selectedTab = it },
+                )
+            },
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .windowInsetsPadding(
+                        WindowInsets.safeDrawing.only(
+                            WindowInsetsSides.Top + WindowInsetsSides.Horizontal,
+                        ),
+                    )
+                    .padding(bottom = innerPadding.calculateBottomPadding()),
+            ) {
+                Crossfade(
+                    targetState = selectedTab,
+                    animationSpec = tween(durationMillis = 200),
+                    label = "daksh_tab_crossfade",
+                ) { tab ->
+                    when (tab) {
+                        DakshTab.HOME -> HomeTabScreen(
+                            uiState = uiState,
+                            isLiveMode = uiState.isLiveMode,
+                            orbAmplitude = uiState.orbAmplitude,
+                            onMicClicked = onSpeakButtonClicked,
+                            onToggleLiveMode = onToggleLiveMode,
+                        )
+
+                        DakshTab.TASKS -> TasksTabScreen(tasks = tasks)
+
+                        DakshTab.SETTINGS -> SettingsTabScreen(
+                            uiState = uiState,
+                            onApiKeyChanged = onApiKeyChanged,
+                            onToggleApiKeyVisibility = onToggleApiKeyVisibility,
+                            onModelSelected = onModelSelected,
+                            onSaveClicked = onSaveClicked,
+                            onClearKeyClicked = onClearKeyClicked,
+                            onTestConnectionClicked = onTestConnectionClicked,
+                            onDismissStatusMessage = onDismissStatusMessage,
+                            onBrainInputChanged = onBrainInputChanged,
+                            onAskDakshClicked = onAskDakshClicked,
+                            onToggleFillerVoice = onToggleFillerVoice,
+                            onVoicePitchChanged = onVoicePitchChanged,
+                            onSpeechRateChanged = onSpeechRateChanged,
+                            onResetVoiceTuning = onResetVoiceTuning,
+                            onSpeakButtonClicked = onSpeakButtonClicked,
+                            hasOverlayPermission = hasOverlayPermission,
+                            hasNotificationPermission = hasNotificationPermission,
+                            hasPhoneContactsPermission = hasPhoneContactsPermission,
+                            hasCameraPermission = hasCameraPermission,
+                            isAccessibilityEnabled = isAccessibilityEnabled,
+                            isOverlayServiceRunning = isOverlayServiceRunning,
+                            recentTaskLog = recentTaskLog,
+                            onRequestOverlayPermission = onRequestOverlayPermission,
+                            onRequestNotificationPermission = onRequestNotificationPermission,
+                            onRequestPhoneContactsPermission = onRequestPhoneContactsPermission,
+                            onRequestCameraPermission = onRequestCameraPermission,
+                            onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+                            onTestCameraVision = onTestCameraVision,
+                            onStartOverlayService = onStartOverlayService,
+                            onStopOverlayService = onStopOverlayService,
+                        )
+                    }
+                }
+            }
+        }
+
+        // In-app 4-sided flowing edge glow when overlay service is not active
+        val showInAppEdgeGlow = !isOverlayServiceRunning &&
+            (uiState.isLiveMode || uiState.isListening || uiState.isSpeaking)
+        DakshEdgeGlowFrame(
+            active = showInAppEdgeGlow,
+            amplitude = uiState.orbAmplitude,
+            modifier = Modifier.fillMaxSize(),
+        )
+    }
+}
+
+@Composable
+private fun DakshBottomNavBar(
+    selectedTab: DakshTab,
+    onTabSelected: (DakshTab) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(PanelSolid.copy(alpha = 0.96f))
+            .navigationBarsPadding(),
+    ) {
+        HorizontalDivider(
+            thickness = 1.dp,
+            color = EmeraldSubtleBorder,
+        )
+        NavigationBar(
+            containerColor = Color.Transparent,
+            tonalElevation = 0.dp,
+            windowInsets = WindowInsets(0),
+        ) {
+            DakshTab.entries.forEach { tab ->
+                val isSelected = tab == selectedTab
+                val label = stringResource(tab.labelRes)
+                NavigationBarItem(
+                    selected = isSelected,
+                    onClick = { onTabSelected(tab) },
+                    icon = {
+                        Icon(
+                            imageVector = if (isSelected) tab.selectedIcon else tab.unselectedIcon,
+                            contentDescription = label,
+                        )
+                    },
+                    label = {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontFamily = NotoSansDevanagariFontFamily,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                            ),
+                            maxLines = 1,
+                        )
+                    },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = EmeraldPrimary,
+                        selectedTextColor = EmeraldPrimary,
+                        indicatorColor = EmeraldGlowWash,
+                        unselectedIconColor = TextMuted,
+                        unselectedTextColor = TextMuted,
+                    ),
+                    modifier = Modifier.testTag(tab.testTag),
+                )
+            }
+        }
+    }
+}

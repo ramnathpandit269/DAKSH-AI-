@@ -1,0 +1,6 @@
+{
+  "name": "DAKSH",
+  "description": "Personal AI Command Center (Step 1.1) with encrypted Gemini API key storage, model selector, and OkHttp connection tester.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

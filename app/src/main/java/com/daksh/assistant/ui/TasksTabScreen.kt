@@ -1,0 +1,214 @@
+package com.daksh.assistant.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.daksh.assistant.memory.TaskLogEntry
+import com.daksh.assistant.memory.TaskMemoryStore
+import com.daksh.assistant.ui.theme.EmeraldBorder
+import com.daksh.assistant.ui.theme.EmeraldPrimary
+import com.daksh.assistant.ui.theme.EmeraldSubtleBorder
+import com.daksh.assistant.ui.theme.InputSurface
+import com.daksh.assistant.ui.theme.NeonMint
+import com.daksh.assistant.ui.theme.NotoSansDevanagariFontFamily
+import com.daksh.assistant.ui.theme.SignalAmber
+import com.daksh.assistant.ui.theme.SignalDanger
+import com.daksh.assistant.ui.theme.SignalEmerald
+import com.daksh.assistant.ui.theme.TextMuted
+import com.daksh.assistant.ui.theme.TextPrimary
+import com.daksh.assistant.ui.theme.TextSecondary
+import com.example.R
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+@Composable
+fun TasksTabScreen(
+    tasks: List<TaskLogEntry>,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier.fillMaxSize(),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 580.dp)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            // Compact screen header
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = stringResource(R.string.tasks_screen_title),
+                    style = MaterialTheme.typography.headlineSmall.copy(
+                        fontFamily = NotoSansDevanagariFontFamily,
+                        fontWeight = FontWeight.Bold,
+                    ),
+                    color = EmeraldPrimary,
+                )
+                Text(
+                    text = stringResource(R.string.tasks_screen_subtitle),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextMuted,
+                )
+            }
+
+            if (tasks.isEmpty()) {
+                HudPanel(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("tasks_empty_state"),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.History,
+                            contentDescription = null,
+                            tint = NeonMint.copy(alpha = 0.7f),
+                            modifier = Modifier.size(36.dp),
+                        )
+                        Text(
+                            text = stringResource(R.string.tasks_empty_title),
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontFamily = NotoSansDevanagariFontFamily,
+                            ),
+                            color = TextPrimary,
+                        )
+                        Text(
+                            text = stringResource(R.string.tasks_empty_subtitle),
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = NotoSansDevanagariFontFamily,
+                            ),
+                            color = TextMuted,
+                        )
+                    }
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("tasks_list"),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    contentPadding = PaddingValues(bottom = 16.dp),
+                ) {
+                    items(items = tasks, key = { it.id }) { entry ->
+                        TaskLogCard(entry = entry)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TaskLogCard(entry: TaskLogEntry) {
+    val badgeColor = when (entry.status) {
+        TaskMemoryStore.STATUS_DONE -> SignalEmerald
+        TaskMemoryStore.STATUS_PAUSED_CONFIRM -> SignalAmber
+        TaskMemoryStore.STATUS_RUNNING -> NeonMint
+        else -> SignalDanger
+    }
+
+    val timeLabel = formatTaskTime(entry.updatedAt)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(InputSurface.copy(alpha = 0.9f))
+            .border(1.dp, EmeraldSubtleBorder, RoundedCornerShape(14.dp))
+            .padding(14.dp)
+            .testTag("task_item_${entry.id}"),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                HudMetaBadge(
+                    text = stringResource(R.string.task_step_badge, entry.currentStep),
+                    accentColor = EmeraldBorder,
+                    textColor = TextSecondary,
+                )
+                HudMetaBadge(
+                    text = entry.status,
+                    accentColor = badgeColor,
+                    textColor = badgeColor,
+                )
+            }
+            Text(
+                text = timeLabel,
+                style = MaterialTheme.typography.labelSmall,
+                color = TextMuted,
+            )
+        }
+
+        Text(
+            text = entry.goal,
+            style = MaterialTheme.typography.bodyMedium.copy(
+                fontFamily = NotoSansDevanagariFontFamily,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 15.sp,
+            ),
+            color = TextPrimary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+
+        Spacer(modifier = Modifier.height(1.dp))
+
+        Text(
+            text = entry.lastAction,
+            style = MaterialTheme.typography.bodySmall.copy(
+                fontFamily = NotoSansDevanagariFontFamily,
+            ),
+            color = TextSecondary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+private fun formatTaskTime(timestampMs: Long): String = try {
+    SimpleDateFormat("HH:mm · dd MMM", Locale.getDefault()).format(Date(timestampMs))
+} catch (_: Exception) {
+    ""
+}

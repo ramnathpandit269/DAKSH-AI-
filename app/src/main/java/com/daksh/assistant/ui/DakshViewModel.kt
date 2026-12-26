@@ -1,0 +1,567 @@
+package com.daksh.assistant.ui
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.daksh.assistant.actions.IntentActionRouter
+import com.daksh.assistant.agent.DakshTaskLoop
+import com.daksh.assistant.brain.DakshAction
+import com.daksh.assistant.brain.GeminiBrainClient
+import com.daksh.assistant.data.ConnectionResult
+import com.daksh.assistant.data.GeminiApiClient
+import com.daksh.assistant.data.GeminiModels
+import com.daksh.assistant.data.SecurePrefsManager
+import com.daksh.assistant.memory.TaskMemoryStore
+import com.daksh.assistant.vision.CameraVisionHelper
+import com.daksh.assistant.voice.FillerVoiceEngine
+import com.example.R
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+enum class ReactorState {
+    KEY_REQUIRED,
+    READY,
+    TESTING,
+    CONNECTED,
+    ERROR,
+}
+
+data class DakshUiState(
+    val apiKeyInput: String = "",
+    val selectedModel: String = GeminiModels.DEFAULT,
+    val isApiKeyVisible: Boolean = false,
+    val isEncryptedStorage: Boolean = true,
+    val isTesting: Boolean = false,
+    val hasSavedKey: Boolean = false,
+    val connectionResult: ConnectionResult? = null,
+    val statusMessage: String? = null,
+    val reactorState: ReactorState = ReactorState.KEY_REQUIRED,
+    val brainInput: String = "",
+    val brainStatus: String? = null,
+    val isAskingBrain: Boolean = false,
+    val brainAction: DakshAction? = null,
+    val isFillerVoiceEnabled: Boolean = true,
+    val isListening: Boolean = false,
+    val isSpeaking: Boolean = false,
+    val voiceError: String? = null,
+    val isLiveMode: Boolean = false,
+    val orbAmplitude: Float = 0f,
+    val voicePitch: Float = FillerVoiceEngine.DEFAULT_PITCH,
+    val speechRate: Float = FillerVoiceEngine.DEFAULT_SPEECH_RATE,
+    val selectedVoiceName: String? = null,
+)
+
+class DakshViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val prefsManager = SecurePrefsManager(application)
+    private val apiClient = GeminiApiClient()
+    private val brainClient = GeminiBrainClient(prefsManager)
+    private val voiceEngine = FillerVoiceEngine(application)
+    private val taskMemoryStore = TaskMemoryStore(application)
+    private val taskLoop = DakshTaskLoop(application, brainClient, voiceEngine, taskMemoryStore)
+
+    private val _uiState = MutableStateFlow(loadInitialState())
+    val uiState: StateFlow<DakshUiState> = _uiState.asStateFlow()
+
+    private val _externalAppLaunchEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    val externalAppLaunchEvents: SharedFlow<Unit> = _externalAppLaunchEvents.asSharedFlow()
+
+    private var liveLoopRestartJob: Job? = null
+    private var consecutiveLiveErrors = 0
+
+    init {
+        viewModelScope.launch {
+            voiceEngine.isFillerVoiceEnabled.collect { enabled ->
+                _uiState.update { it.copy(isFillerVoiceEnabled = enabled) }
+            }
+        }
+        viewModelScope.launch {
+            voiceEngine.voicePitch.collect { pitch ->
+                _uiState.update { it.copy(voicePitch = pitch) }
+            }
+        }
+        viewModelScope.launch {
+            voiceEngine.speechRate.collect { rate ->
+                _uiState.update { it.copy(speechRate = rate) }
+            }
+        }
+        viewModelScope.launch {
+            voiceEngine.selectedVoiceName.collect { name ->
+                _uiState.update { it.copy(selectedVoiceName = name) }
+            }
+        }
+        viewModelScope.launch {
+            voiceEngine.isSpeaking.collect { speaking ->
+                _uiState.update { it.copy(isSpeaking = speaking) }
+            }
+        }
+        viewModelScope.launch {
+            voiceEngine.amplitude.collect { amp ->
+                _uiState.update { state ->
+                    if (state.isLiveMode || state.isListening || state.isSpeaking) {
+                        FloatingDakshService.updateExternalGlowAmplitude(amp)
+                    }
+                    state.copy(orbAmplitude = amp)
+                }
+            }
+        }
+        viewModelScope.launch {
+            voiceEngine.isListening.collect { listening ->
+                _uiState.update { state ->
+                    state.copy(
+                        isListening = listening,
+                        brainStatus = when {
+                            listening -> getApplication<Application>()
+                                .getString(R.string.voice_status_listening)
+                            state.isAskingBrain -> state.brainStatus
+                            else -> null
+                        },
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
+            var skippedInitial = false
+            CameraVisionHelper.latestResult.collect { visionAction ->
+                if (!skippedInitial) {
+                    skippedInitial = true
+                    return@collect
+                }
+                if (visionAction != null) {
+                    _uiState.update { it.copy(brainAction = visionAction) }
+                    if (_uiState.value.isLiveMode) {
+                        scheduleNextLiveListen(delayMs = 2600L)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun loadInitialState(): DakshUiState {
+        val savedKey = prefsManager.getApiKey()
+        val savedModel = prefsManager.getSelectedModel()
+        val hasKey = savedKey.isNotBlank()
+        return DakshUiState(
+            apiKeyInput = savedKey,
+            selectedModel = savedModel,
+            isEncryptedStorage = prefsManager.isEncrypted,
+            hasSavedKey = hasKey,
+            reactorState = if (hasKey) ReactorState.READY else ReactorState.KEY_REQUIRED,
+            isFillerVoiceEnabled = voiceEngine.isFillerEnabled(),
+            voicePitch = voiceEngine.voicePitch.value,
+            speechRate = voiceEngine.speechRate.value,
+        )
+    }
+
+    fun onApiKeyChanged(newValue: String) {
+        _uiState.update { state ->
+            val trimmedNotEmpty = newValue.isNotBlank()
+            val nextReactor = when {
+                state.isTesting -> ReactorState.TESTING
+                !trimmedNotEmpty -> ReactorState.KEY_REQUIRED
+                state.connectionResult is ConnectionResult.Success -> ReactorState.READY
+                state.connectionResult is ConnectionResult.Failure -> ReactorState.READY
+                else -> ReactorState.READY
+            }
+            state.copy(
+                apiKeyInput = newValue,
+                reactorState = nextReactor,
+                statusMessage = null,
+            )
+        }
+    }
+
+    fun onToggleApiKeyVisibility() {
+        _uiState.update { it.copy(isApiKeyVisible = !it.isApiKeyVisible) }
+    }
+
+    fun onModelSelected(model: String) {
+        if (model !in GeminiModels.supported) return
+        _uiState.update { state ->
+            state.copy(
+                selectedModel = model,
+                statusMessage = null,
+            )
+        }
+    }
+
+    fun onSaveClicked() {
+        val current = _uiState.value
+        val trimmedKey = current.apiKeyInput.trim()
+        prefsManager.saveSettings(apiKey = trimmedKey, model = current.selectedModel)
+
+        val app = getApplication<Application>()
+        val message = when {
+            trimmedKey.isEmpty() -> app.getString(R.string.key_cleared_message)
+            prefsManager.isEncrypted -> app.getString(R.string.settings_saved_encrypted)
+            else -> app.getString(R.string.settings_saved_fallback)
+        }
+
+        _uiState.update { state ->
+            state.copy(
+                apiKeyInput = trimmedKey,
+                hasSavedKey = trimmedKey.isNotEmpty(),
+                statusMessage = message,
+                reactorState = when {
+                    trimmedKey.isEmpty() -> ReactorState.KEY_REQUIRED
+                    state.connectionResult is ConnectionResult.Success -> ReactorState.CONNECTED
+                    else -> ReactorState.READY
+                },
+            )
+        }
+    }
+
+    fun onClearKeyClicked() {
+        prefsManager.clearApiKey()
+        val app = getApplication<Application>()
+        _uiState.update { state ->
+            state.copy(
+                apiKeyInput = "",
+                hasSavedKey = false,
+                isApiKeyVisible = false,
+                connectionResult = null,
+                statusMessage = app.getString(R.string.key_cleared_message),
+                reactorState = ReactorState.KEY_REQUIRED,
+            )
+        }
+    }
+
+    fun onTestConnectionClicked() {
+        val current = _uiState.value
+        if (current.isTesting) return
+
+        val trimmedKey = current.apiKeyInput.trim()
+        if (trimmedKey.isEmpty()) {
+            val app = getApplication<Application>()
+            _uiState.update { state ->
+                state.copy(
+                    connectionResult = ConnectionResult.Failure(
+                        message = app.getString(R.string.error_empty_key),
+                        httpCode = null,
+                        model = state.selectedModel,
+                        latencyMs = 0L,
+                    ),
+                    reactorState = ReactorState.ERROR,
+                    statusMessage = null,
+                )
+            }
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                isTesting = true,
+                statusMessage = null,
+                reactorState = ReactorState.TESTING,
+            )
+        }
+
+        viewModelScope.launch {
+            val result = apiClient.testConnection(
+                apiKey = trimmedKey,
+                model = current.selectedModel,
+            )
+            _uiState.update { state ->
+                state.copy(
+                    isTesting = false,
+                    connectionResult = result,
+                    reactorState = when (result) {
+                        is ConnectionResult.Success -> ReactorState.CONNECTED
+                        is ConnectionResult.Failure -> ReactorState.ERROR
+                    },
+                )
+            }
+        }
+    }
+
+    fun onDismissStatusMessage() {
+        _uiState.update { it.copy(statusMessage = null) }
+    }
+
+    fun onBrainInputChanged(newValue: String) {
+        _uiState.update { it.copy(brainInput = newValue, voiceError = null) }
+    }
+
+    fun onToggleFillerVoice(enabled: Boolean) {
+        voiceEngine.setFillerVoiceEnabled(enabled)
+    }
+
+    fun onVoicePitchChanged(pitch: Float) {
+        voiceEngine.setVoicePitch(pitch)
+    }
+
+    fun onSpeechRateChanged(rate: Float) {
+        voiceEngine.setSpeechRate(rate)
+    }
+
+    fun onResetVoiceTuning() {
+        voiceEngine.resetVoiceTuning()
+    }
+
+    fun onToggleLiveMode() {
+        if (_uiState.value.isLiveMode) {
+            stopLiveMode()
+        } else {
+            startLiveMode()
+        }
+    }
+
+    fun startLiveMode() {
+        liveLoopRestartJob?.cancel()
+        liveLoopRestartJob = null
+        consecutiveLiveErrors = 0
+        _uiState.update {
+            it.copy(
+                isLiveMode = true,
+                voiceError = null,
+                orbAmplitude = 0.2f,
+            )
+        }
+        FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.2f)
+        startLiveListeningTurn()
+    }
+
+    fun stopLiveMode() {
+        liveLoopRestartJob?.cancel()
+        liveLoopRestartJob = null
+        consecutiveLiveErrors = 0
+        if (taskLoop.isRunning()) {
+            taskLoop.stopTask()
+        }
+        voiceEngine.stopAll()
+        FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+        _uiState.update {
+            it.copy(
+                isLiveMode = false,
+                isAskingBrain = false,
+                isListening = false,
+                brainStatus = null,
+                orbAmplitude = 0f,
+            )
+        }
+    }
+
+    private fun startLiveListeningTurn() {
+        if (!_uiState.value.isLiveMode) return
+        FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.18f)
+        voiceEngine.startListening(
+            onTranscript = { transcript ->
+                consecutiveLiveErrors = 0
+                _uiState.update { it.copy(brainInput = transcript, voiceError = null) }
+                askBrain(userText = transcript, speakResponses = true, fromLiveLoop = true)
+            },
+            onError = { errorMsg ->
+                if (!_uiState.value.isLiveMode) return@startListening
+                consecutiveLiveErrors += 1
+                val isFatalPermission = errorMsg.contains("अनुमति")
+                if (isFatalPermission || consecutiveLiveErrors >= MAX_LIVE_RETRIES) {
+                    stopLiveMode()
+                    _uiState.update { it.copy(voiceError = errorMsg) }
+                } else {
+                    _uiState.update { it.copy(voiceError = null) }
+                    scheduleNextLiveListen(delayMs = 750L)
+                }
+            },
+            onAmplitude = { amp ->
+                FloatingDakshService.updateExternalGlowAmplitude(amp)
+                _uiState.update { it.copy(orbAmplitude = amp) }
+            },
+        )
+    }
+
+    private fun scheduleNextLiveListen(delayMs: Long) {
+        liveLoopRestartJob?.cancel()
+        if (!_uiState.value.isLiveMode) return
+        liveLoopRestartJob = viewModelScope.launch {
+            delay(delayMs)
+            if (_uiState.value.isLiveMode && !_uiState.value.isAskingBrain && !taskLoop.isRunning()) {
+                startLiveListeningTurn()
+            }
+        }
+    }
+
+    fun onSpeakButtonClicked() {
+        if (_uiState.value.isLiveMode) {
+            stopLiveMode()
+            return
+        }
+        if (_uiState.value.isListening) {
+            voiceEngine.stopAll()
+            FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+            return
+        }
+        if (_uiState.value.isAskingBrain) {
+            voiceEngine.stopAll()
+        }
+        _uiState.update { it.copy(voiceError = null) }
+        FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.16f)
+        voiceEngine.startListening(
+            onTranscript = { transcript ->
+                _uiState.update { it.copy(brainInput = transcript, voiceError = null) }
+                askBrain(userText = transcript, speakResponses = true, fromLiveLoop = false)
+            },
+            onError = { errorMsg ->
+                FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                _uiState.update { it.copy(voiceError = errorMsg) }
+            },
+            onAmplitude = { amp ->
+                FloatingDakshService.updateExternalGlowAmplitude(amp)
+                _uiState.update { it.copy(orbAmplitude = amp) }
+            },
+        )
+    }
+
+    fun onMicPermissionDenied() {
+        val message = getApplication<Application>().getString(R.string.mic_permission_denied)
+        FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+        _uiState.update { it.copy(voiceError = message, isLiveMode = false) }
+    }
+
+    fun onStopVoice() {
+        if (_uiState.value.isLiveMode) return
+        voiceEngine.stopAll()
+        FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+    }
+
+    fun onAskDakshClicked() {
+        askBrain(
+            userText = _uiState.value.brainInput.trim(),
+            speakResponses = false,
+            fromLiveLoop = false,
+        )
+    }
+
+    private fun askBrain(
+        userText: String,
+        speakResponses: Boolean,
+        fromLiveLoop: Boolean,
+    ) {
+        val current = _uiState.value
+        if (current.isAskingBrain) return
+
+        val prompt = userText.trim()
+        _uiState.update {
+            it.copy(
+                isAskingBrain = true,
+                brainStatus = if (prompt.isNotEmpty()) GeminiBrainClient.STATUS_THINKING else null,
+                brainAction = null,
+                voiceError = null,
+            )
+        }
+
+        if (speakResponses && prompt.isNotEmpty()) {
+            voiceEngine.startFillerTimer()
+        }
+
+        viewModelScope.launch {
+            brainClient.askDaksh(
+                userText = prompt,
+                onStatus = { status ->
+                    _uiState.update { it.copy(brainStatus = status) }
+                    if (speakResponses && status == GeminiBrainClient.STATUS_RETRYING) {
+                        voiceEngine.speakRetryFiller()
+                    }
+                },
+                onResult = { action ->
+                    val shouldMinimizeForExternalApp = !action.needsConfirm && action.action in EXTERNAL_LAUNCH_ACTIONS
+
+                    if (action.action == GeminiBrainClient.ACTION_APP_TASK && !action.needsConfirm) {
+                        _uiState.update {
+                            it.copy(
+                                isAskingBrain = false,
+                                brainStatus = GeminiBrainClient.STATUS_THINKING,
+                                brainAction = action,
+                            )
+                        }
+                        FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.25f)
+                        _externalAppLaunchEvents.tryEmit(Unit)
+                        val taskGoal = prompt.ifBlank { action.target }
+                        taskLoop.start(
+                            goal = taskGoal,
+                            initialTargetApp = action.target,
+                            onHudUpdate = { hudMsg ->
+                                val stillRunning = taskLoop.isRunning()
+                                _uiState.update { state ->
+                                    state.copy(
+                                        brainStatus = if (stillRunning) GeminiBrainClient.STATUS_THINKING else null,
+                                        brainAction = action.copy(replyHi = hudMsg),
+                                    )
+                                }
+                                if (!stillRunning) {
+                                    if (fromLiveLoop && _uiState.value.isLiveMode) {
+                                        scheduleNextLiveListen(delayMs = 900L)
+                                    } else {
+                                        FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                                    }
+                                }
+                            },
+                        )
+                        return@askDaksh
+                    }
+
+                    val finalReply = if (!action.needsConfirm) {
+                        IntentActionRouter.execute(
+                            context = getApplication(),
+                            action = action,
+                            userPrompt = prompt,
+                        )
+                    } else {
+                        action.replyHi
+                    }
+                    if (shouldMinimizeForExternalApp) {
+                        _externalAppLaunchEvents.tryEmit(Unit)
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isAskingBrain = false,
+                            brainStatus = null,
+                            brainAction = action.copy(replyHi = finalReply),
+                        )
+                    }
+                    if (speakResponses && action.action != GeminiBrainClient.ACTION_CAMERA_VISION) {
+                        voiceEngine.speakFinal(finalReply) {
+                            if (fromLiveLoop && _uiState.value.isLiveMode) {
+                                scheduleNextLiveListen(delayMs = 550L)
+                            } else if (!_uiState.value.isLiveMode) {
+                                FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                            }
+                        }
+                    } else if (fromLiveLoop && _uiState.value.isLiveMode && action.action != GeminiBrainClient.ACTION_CAMERA_VISION) {
+                        scheduleNextLiveListen(delayMs = 700L)
+                    } else if (!_uiState.value.isLiveMode && action.action != GeminiBrainClient.ACTION_CAMERA_VISION) {
+                        FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                    }
+                },
+            )
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        liveLoopRestartJob?.cancel()
+        taskLoop.stopTask()
+        FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+        voiceEngine.release()
+        taskMemoryStore.close()
+    }
+
+    companion object {
+        private const val MAX_LIVE_RETRIES = 5
+
+        private val EXTERNAL_LAUNCH_ACTIONS = setOf(
+            GeminiBrainClient.ACTION_CALL,
+            GeminiBrainClient.ACTION_MAPS,
+            GeminiBrainClient.ACTION_CHROME,
+            GeminiBrainClient.ACTION_APP_TASK,
+            GeminiBrainClient.ACTION_CAMERA_VISION,
+        )
+    }
+}
