@@ -20,17 +20,24 @@ import androidx.core.content.ContextCompat
 import com.daksh.assistant.automation.DakshAccessibilityService
 import com.daksh.assistant.brain.DakshAction
 import com.daksh.assistant.brain.GeminiBrainClient
+import com.daksh.assistant.data.SecurePrefsManager
 import com.daksh.assistant.memory.TaskMemoryStore
 import com.daksh.assistant.vision.CameraVisionHelper
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 object IntentActionRouter {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val helperScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private const val WHATSAPP_PACKAGE = "com.whatsapp"
     private const val YOUTUBE_PACKAGE = "com.google.android.youtube"
-    private const val WHATSAPP_SEND_INITIAL_DELAY_MS = 450L
-    private const val WHATSAPP_SEND_RETRY_DELAY_MS = 200L
-    private const val WHATSAPP_SEND_MAX_ATTEMPTS = 4
+    private const val WHATSAPP_SEND_INITIAL_DELAY_MS = 250L
+    private const val WHATSAPP_SEND_RETRY_DELAY_MS = 250L
+    private const val WHATSAPP_SEND_MAX_ATTEMPTS = 14
     private const val YOUTUBE_PLAY_INITIAL_DELAY_MS = 650L
     private const val YOUTUBE_PLAY_RETRY_DELAY_MS = 300L
     private const val YOUTUBE_PLAY_MAX_ATTEMPTS = 6
@@ -545,7 +552,7 @@ object IntentActionRouter {
             DakshAccessibilityService.RESULT_CLICKED ->
                 ExecutionResult("पहला आइटम खोल दिया बॉस।")
             DakshAccessibilityService.RESULT_BLOCKED_SENSITIVE ->
-                ExecutionResult("बॉस, यह पेमेंट या ज़रूरी बटन है। आप खुद जांच कर लें।")
+                ExecutionResult("बॉस, सुरक्षा के लिए यह काम (पैसा / पासवर्ड / डिलीट) आप खुद कन्फ़र्म कर दें।")
             else -> {
                 if (onFallbackToTaskLoop != null && userPrompt.isNotBlank()) {
                     onFallbackToTaskLoop(userPrompt)
@@ -613,6 +620,8 @@ object IntentActionRouter {
         attempt: Int,
         delayMs: Long,
         onAsyncReply: (String) -> Unit,
+        sendFired: Boolean = false,
+        previousInputText: String = "",
     ) {
         mainHandler.postDelayed(
             {
@@ -621,16 +630,32 @@ object IntentActionRouter {
                     onAsyncReply("बॉस, व्हाट्सएप खोल दिया है। ऑटो-सेंड के लिए Accessibility Service चालू करें।")
                     return@postDelayed
                 }
-                val clicked = service.clickWhatsAppSendButton()
-                when {
-                    clicked -> onAsyncReply("भेज दिया बॉस।")
-                    attempt < WHATSAPP_SEND_MAX_ATTEMPTS -> scheduleWhatsAppAutoSend(
+                val currentInput = service.getWhatsAppChatInputText().orEmpty()
+                val trackedText = previousInputText.ifBlank { currentInput }
+
+                if (sendFired && service.isWhatsAppInputCleared(trackedText)) {
+                    onAsyncReply("भेज दिया बॉस।")
+                    return@postDelayed
+                }
+
+                val clickedNow = service.clickWhatsAppSendButton()
+                val nowSendFired = sendFired || clickedNow
+                if (nowSendFired && service.isWhatsAppInputCleared(trackedText)) {
+                    onAsyncReply("भेज दिया बॉस।")
+                    return@postDelayed
+                }
+
+                if (attempt < WHATSAPP_SEND_MAX_ATTEMPTS) {
+                    scheduleWhatsAppAutoSend(
                         displayName = displayName,
                         attempt = attempt + 1,
                         delayMs = WHATSAPP_SEND_RETRY_DELAY_MS,
                         onAsyncReply = onAsyncReply,
+                        sendFired = nowSendFired,
+                        previousInputText = trackedText,
                     )
-                    else -> onAsyncReply("बॉस, व्हाट्सएप खुल गया लेकिन Send बटन नहीं मिला। कृपया Send दबा दीजिए।")
+                } else {
+                    onAsyncReply("बॉस, व्हाट्सएप खुल गया लेकिन Send की पुष्टि नहीं हुई। कृपया एक बार देख लीजिए।")
                 }
             },
             delayMs,
@@ -765,14 +790,71 @@ object IntentActionRouter {
         userPrompt: String = "",
         onAsyncReply: ((String) -> Unit)? = null,
     ): ExecutionResult {
-        val wantsAutoPlay = rawTarget.contains(LocalCommandParser.YOUTUBE_AUTOPLAY_MARKER) ||
+        val localWantsAutoPlay = rawTarget.contains(LocalCommandParser.YOUTUBE_AUTOPLAY_MARKER) ||
             run {
                 val lowerPrompt = userPrompt.lowercase()
                 val latinPrompt = LocalCommandParser.transliterateDevanagariToLatin(lowerPrompt)
                 LocalCommandParser.wantsYouTubeAutoPlay(lowerPrompt, latinPrompt)
             }
         val strippedTarget = rawTarget.replace(LocalCommandParser.YOUTUBE_AUTOPLAY_MARKER, "").trim()
-        val cleanQuery = LocalCommandParser.cleanYouTubeQuery(strippedTarget).ifBlank { strippedTarget }
+        val localCleanQuery = LocalCommandParser.cleanYouTubeQuery(strippedTarget).ifBlank { strippedTarget }
+        val appContext = context.applicationContext
+        val rawSpeechForCleaner = userPrompt.trim().ifBlank { strippedTarget }
+
+        // Use Gemma 4 (gemma-4-26b-a4b-it, thinkingLevel="minimal") when API key is configured
+        // and we can asynchronously launch with clean keywords only.
+        val prefs = try {
+            SecurePrefsManager(appContext)
+        } catch (_: Exception) {
+            null
+        }
+        val canUseGemmaCleaner = onAsyncReply != null &&
+            prefs != null &&
+            prefs.getApiKey().isNotBlank() &&
+            rawSpeechForCleaner.isNotBlank()
+
+        if (canUseGemmaCleaner) {
+            helperScope.launch {
+                val gemmaResult = withTimeoutOrNull(2200L) {
+                    GeminiBrainClient(prefs!!).cleanYouTubeQuery(rawSpeechForCleaner)
+                }
+                val finalQuery = gemmaResult?.first?.trim()?.takeIf { it.isNotBlank() } ?: localCleanQuery
+                val finalAutoPlay = gemmaResult?.second ?: localWantsAutoPlay
+                mainHandler.post {
+                    launchYouTubeUriAndOptionallyPlay(
+                        context = appContext,
+                        cleanQuery = finalQuery,
+                        wantsAutoPlay = finalAutoPlay,
+                        defaultReply = defaultReply,
+                        onAsyncReply = onAsyncReply,
+                        invokeAsyncCallback = true,
+                    )
+                }
+            }
+            return ExecutionResult(
+                reply = "YouTube पर $localCleanQuery खोज रहा हूँ...",
+                awaitingAsyncReply = true,
+            )
+        }
+
+        return launchYouTubeUriAndOptionallyPlay(
+            context = context,
+            cleanQuery = localCleanQuery,
+            wantsAutoPlay = localWantsAutoPlay,
+            defaultReply = defaultReply,
+            onAsyncReply = onAsyncReply,
+            invokeAsyncCallback = false,
+        )
+    }
+
+    private fun launchYouTubeUriAndOptionallyPlay(
+        context: Context,
+        cleanQuery: String,
+        wantsAutoPlay: Boolean,
+        defaultReply: String,
+        onAsyncReply: ((String) -> Unit)?,
+        invokeAsyncCallback: Boolean,
+    ): ExecutionResult {
         val ytUri = if (cleanQuery.isNotEmpty()) {
             Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(cleanQuery)}")
         } else {
@@ -790,16 +872,20 @@ object IntentActionRouter {
             }
             launched = tryStartActivity(context, browserFallback)
             if (!launched) {
-                return ExecutionResult("सर, YouTube नहीं खुल सका।")
+                val msg = "सर, YouTube नहीं खुल सका।"
+                if (invokeAsyncCallback) onAsyncReply?.invoke(msg)
+                return ExecutionResult(msg)
             }
-            return ExecutionResult(
-                defaultReply.ifBlank { "YouTube खोल रहा हूँ।" },
-            )
+            val msg = defaultReply.ifBlank { "YouTube खोल रहा हूँ।" }
+            if (invokeAsyncCallback) onAsyncReply?.invoke(msg)
+            return ExecutionResult(msg)
         }
 
         if (wantsAutoPlay && cleanQuery.isNotEmpty()) {
             if (DakshAccessibilityService.instance == null) {
-                return ExecutionResult("बॉस, YouTube खोल दिया है। पहला वीडियो ऑटो-प्ले करने के लिए Settings में Accessibility Service चालू करें।")
+                val msg = "बॉस, YouTube खोल दिया है। पहला वीडियो ऑटो-प्ले करने के लिए Settings में Accessibility Service चालू करें।"
+                if (invokeAsyncCallback) onAsyncReply?.invoke(msg)
+                return ExecutionResult(msg)
             }
             if (onAsyncReply != null) {
                 scheduleYouTubeAutoPlay(
@@ -820,11 +906,11 @@ object IntentActionRouter {
             return ExecutionResult("बॉस, पहला वीडियो प्ले कर दिया।")
         }
 
-        return ExecutionResult(
-            defaultReply.ifBlank {
-                if (cleanQuery.isNotEmpty()) "YouTube पर $cleanQuery सर्च कर रहा हूँ।" else "YouTube खोल रहा हूँ।"
-            },
-        )
+        val msg = defaultReply.ifBlank {
+            if (cleanQuery.isNotEmpty()) "YouTube पर $cleanQuery सर्च कर रहा हूँ।" else "YouTube खोल रहा हूँ।"
+        }
+        if (invokeAsyncCallback) onAsyncReply?.invoke(msg)
+        return ExecutionResult(msg)
     }
 
     private fun scheduleYouTubeAutoPlay(
@@ -843,7 +929,7 @@ object IntentActionRouter {
                     DakshAccessibilityService.RESULT_CLICKED ->
                         onAsyncReply("बॉस, पहला वीडियो प्ले कर दिया।")
                     DakshAccessibilityService.RESULT_BLOCKED_SENSITIVE ->
-                        onAsyncReply("बॉस, कृपया स्क्रीन पर वीडियो खुद चुन लीजिए।")
+                        onAsyncReply("बॉस, सुरक्षा के लिए यह काम (पैसा / पासवर्ड / डिलीट) आप खुद कन्फ़र्म कर दें।")
                     else -> {
                         if (attempt < YOUTUBE_PLAY_MAX_ATTEMPTS) {
                             scheduleYouTubeAutoPlay(

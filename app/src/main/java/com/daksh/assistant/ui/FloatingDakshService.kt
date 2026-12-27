@@ -83,6 +83,7 @@ class FloatingDakshService : Service() {
     private var edgeGlowView: EdgeGlowOverlayView? = null
     private var isEdgeGlowAttached = false
     private var isOrbExpanded = false
+    private var isHiddenForSettings = false
     @Volatile
     private var isFollowUpSessionActive = false
     @Volatile
@@ -467,7 +468,7 @@ class FloatingDakshService : Service() {
             setCinematicDanceEnabled(PersonaRegistry.isCinematicOrbDanceEnabled(this@FloatingDakshService))
             setLowBatteryMode(true)
             setMode(OrbMode.IDLE)
-            setAmplitude(0.12f)
+            setAmplitude(0f)
             isClickable = false
             isFocusable = false
             visibility = if (activePersona.id == "daksh") View.GONE else View.VISIBLE
@@ -575,6 +576,7 @@ class FloatingDakshService : Service() {
 
         bubbleView = outer
         bubbleParams = params
+        outer.visibility = if (isHiddenForSettings) View.GONE else View.VISIBLE
         try {
             windowManager.addView(outer, params)
         } catch (_: Exception) {
@@ -604,7 +606,7 @@ class FloatingDakshService : Service() {
         bubbleMiniOrbView?.apply {
             setPersona(persona)
             setMode(OrbMode.IDLE)
-            setAmplitude(0.12f)
+            setAmplitude(0f)
             visibility = if (isDefaultDaksh) View.GONE else View.VISIBLE
         }
     }
@@ -661,7 +663,7 @@ class FloatingDakshService : Service() {
     }
 
     private fun expandOrbOverlay() {
-        if (isOrbExpanded) return
+        if (isOrbExpanded || isHiddenForSettings) return
         if (orbContainerView == null) {
             orbContainerView = buildOrbOverlayView()
         }
@@ -682,7 +684,7 @@ class FloatingDakshService : Service() {
             windowManager.addView(orbContainerView, params)
             isOrbExpanded = true
             orbView?.setMode(OrbMode.LISTENING)
-            orbView?.setAmplitude(0.18f)
+            orbView?.setAmplitude(0f)
             orbContainerView?.apply {
                 scaleX = 0.55f
                 scaleY = 0.55f
@@ -697,7 +699,7 @@ class FloatingDakshService : Service() {
             }
             showEdgeGlow()
         } catch (_: Exception) {
-            bubbleView?.visibility = View.VISIBLE
+            bubbleView?.visibility = if (isHiddenForSettings) View.GONE else View.VISIBLE
             isOrbExpanded = false
         }
     }
@@ -715,7 +717,7 @@ class FloatingDakshService : Service() {
             }
             orbView?.setMode(OrbMode.IDLE)
             orbView?.setAmplitude(0f)
-            bubbleView?.visibility = View.VISIBLE
+            bubbleView?.visibility = if (isHiddenForSettings) View.GONE else View.VISIBLE
             if (!keepGlow &&
                 !isFollowUpSessionActive &&
                 !externalGlowActive.value &&
@@ -1422,16 +1424,30 @@ class FloatingDakshService : Service() {
         private val externalGlowAmplitude = MutableStateFlow(0f)
 
         fun hideExpandedOrbForSettings() {
+            setBubbleHiddenForSettings(true)
+        }
+
+        fun setBubbleHiddenForSettings(hidden: Boolean) {
             val svc = activeInstance ?: return
             svc.mainHandler.post {
-                if (svc.isOrbExpanded) {
-                    svc.isFollowUpSessionActive = false
-                    svc.isInteractiveTaskMode = false
-                    _isTaskModeActive.value = false
-                    svc.activeAskJob?.cancel()
-                    svc.activeAskJob = null
-                    svc.voiceEngine.stopAll()
-                    svc.collapseToBubble(keepGlow = false)
+                svc.isHiddenForSettings = hidden
+                if (hidden) {
+                    if (svc.isOrbExpanded) {
+                        svc.isFollowUpSessionActive = false
+                        svc.isInteractiveTaskMode = false
+                        _isTaskModeActive.value = false
+                        svc.activeAskJob?.cancel()
+                        svc.activeAskJob = null
+                        svc.voiceEngine.stopAll()
+                        svc.collapseToBubble(keepGlow = false)
+                    } else {
+                        svc.hideEdgeGlow()
+                    }
+                    svc.bubbleView?.visibility = View.GONE
+                } else {
+                    if (!svc.isOrbExpanded) {
+                        svc.bubbleView?.visibility = View.VISIBLE
+                    }
                 }
             }
         }

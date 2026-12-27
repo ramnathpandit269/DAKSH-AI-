@@ -1,11 +1,20 @@
 package com.daksh.assistant.data
 
 object GeminiModels {
-    const val DEFAULT = "gemini-3.5-flash-lite"
+    const val AUTO = "AUTO (स्मार्ट फ़्री)"
+    const val GEMMA_26B = "gemma-4-26b-a4b-it"
+    const val GEMMA_31B = "gemma-4-31b-it"
+    const val FLASH_LITE = "gemini-3.5-flash-lite"
+    const val FLASH_38 = "gemini-3.8-flash"
+
+    const val DEFAULT = AUTO
 
     val supported: List<String> = listOf(
-        "gemini-3.5-flash-lite",
-        "gemini-3.8-flash",
+        AUTO,
+        FLASH_LITE,
+        FLASH_38,
+        GEMMA_26B,
+        GEMMA_31B,
         "gemini-4-hydrogen",
         "gemma-4",
     )

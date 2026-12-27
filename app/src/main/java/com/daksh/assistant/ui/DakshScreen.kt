@@ -135,22 +135,29 @@ fun DakshScreen(
     var showPersonaGallery by rememberSaveable { mutableStateOf(false) }
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    LaunchedEffect(selectedTab, showPersonaGallery) {
-        if (selectedTab == DakshTab.SETTINGS || showPersonaGallery) {
-            FloatingDakshService.hideExpandedOrbForSettings()
-        }
+    val shouldHideFloatingBubble = selectedTab == DakshTab.SETTINGS || showPersonaGallery
+
+    LaunchedEffect(shouldHideFloatingBubble) {
+        FloatingDakshService.setBubbleHiddenForSettings(shouldHideFloatingBubble)
     }
 
-    DisposableEffect(lifecycleOwner, selectedTab, showPersonaGallery) {
+    DisposableEffect(lifecycleOwner, shouldHideFloatingBubble) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME &&
-                (selectedTab == DakshTab.SETTINGS || showPersonaGallery)
-            ) {
-                FloatingDakshService.hideExpandedOrbForSettings()
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    FloatingDakshService.setBubbleHiddenForSettings(shouldHideFloatingBubble)
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    FloatingDakshService.setBubbleHiddenForSettings(false)
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            FloatingDakshService.setBubbleHiddenForSettings(false)
+        }
     }
 
     BackHandler(enabled = showPersonaGallery) {

@@ -165,6 +165,10 @@ class DakshTaskLoop(
         val history = mutableListOf<String>()
         var activeGoal = goal
         var consecutiveFailures = 0
+        var lastFailedActionSig = ""
+        var sameActionFailCount = 0
+        var taskEscalationLevel = 0
+        var lastModelTag = ""
         var lastErrorNote = ""
 
         try {
@@ -346,6 +350,8 @@ class DakshTaskLoop(
                 brain.askRawJson(
                     systemInstructionText = buildTaskSystemInstruction(persona),
                     userText = stepPrompt,
+                    escalationLevel = taskEscalationLevel,
+                    onModelUsed = { tag -> lastModelTag = tag },
                     onStatus = { status ->
                         if (status == GeminiBrainClient.STATUS_RETRYING) {
                             onHudUpdate("नेट धीमा है, फिर से प्रयास...")
@@ -365,11 +371,12 @@ class DakshTaskLoop(
                 val decision = parseStepDecision(rawJsonResponse)
                 if (decision == null) {
                     consecutiveFailures += 1
+                    taskEscalationLevel = (taskEscalationLevel + 1).coerceAtMost(2)
                     lastErrorNote = "Previous model response was empty or invalid JSON."
-                    updateMemory(taskId, step, "Invalid step JSON (retry)", TaskMemoryStore.STATUS_THINKING)
-                    if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+                    updateMemory(taskId, step, formatWithModelTag("Invalid step JSON (retry)", lastModelTag), TaskMemoryStore.STATUS_THINKING)
+                    if (consecutiveFailures >= MAX_SAME_ACTION_FAILURES) {
                         val failMsg = "बॉस, आगे का कदम तय नहीं हो सका। कृपया दोबारा कोशिश करें।"
-                        updateMemory(taskId, step, "Failed after retries", TaskMemoryStore.STATUS_STOPPED)
+                        updateMemory(taskId, step, formatWithModelTag("Failed after retries", lastModelTag), TaskMemoryStore.STATUS_STOPPED)
                         activeTaskId = -1L
                         setStatus(TaskStatus.IDLE)
                         postHud(onHudUpdate, failMsg)
@@ -449,6 +456,8 @@ class DakshTaskLoop(
                         // Turn mic OFF cleanly, record user's choice, and resume loop!
                         voice.stopListening()
                         consecutiveFailures = 0
+                        lastFailedActionSig = ""
+                        sameActionFailCount = 0
                         activeGoal = "$goal | Latest user choice: $userReply"
                         history.add("ASK_USER('$question') -> USER CHOICE: '$userReply'")
                         setStatus(TaskStatus.THINKING)
@@ -459,13 +468,65 @@ class DakshTaskLoop(
 
                     ACTION_CLICK -> {
                         setStatus(TaskStatus.ACTING)
+                        val actionSig = "CLICK:${decision.target.trim().lowercase()}"
                         val resolvedIdx = resolveTargetIndex(service, decision.target)
                         if (resolvedIdx == null) {
-                            consecutiveFailures += 1
-                            lastErrorNote = "Target '${decision.target}' was not found on screen."
-                            history.add("CLICK('${decision.target}') -> NOT_FOUND")
-                            updateMemory(taskId, step, "Target not found", TaskMemoryStore.STATUS_ACTING)
-                            attemptAlternateRecovery(service, consecutiveFailures)
+                            // Layer 2: Gemma 4 Smart Button Picker fallback on compact clickable node list
+                            val (compactDump, compactNodes) = service.dumpClickableNodesCompact()
+                            val pickedIndex = if (compactDump.isNotBlank() && compactNodes.isNotEmpty()) {
+                                withTimeoutOrNull(4500L) {
+                                    brain.pickClickableNodeIndex(
+                                        goal = "$activeGoal | click target: ${decision.target}",
+                                        compactNodes = compactDump,
+                                        escalationLevel = taskEscalationLevel,
+                                    )
+                                }
+                            } else {
+                                null
+                            }
+                            val pickedNode = pickedIndex?.let { compactNodes.getOrNull(it) }
+                            if (pickedNode != null) {
+                                speakStepNarration(decision.say)
+                                val smartResult = service.clickDirectNodeSafe(pickedNode)
+                                if (smartResult == DakshAccessibilityService.RESULT_BLOCKED_SENSITIVE) {
+                                    triggerBlockedSensitive(taskId, step, onHudUpdate, onTaskFinished)
+                                    return
+                                }
+                                if (smartResult == DakshAccessibilityService.RESULT_CLICKED) {
+                                    consecutiveFailures = 0
+                                    lastFailedActionSig = ""
+                                    sameActionFailCount = 0
+                                    taskEscalationLevel = 0
+                                    history.add("CLICK_SMART[$pickedIndex '${decision.target}'] -> OK")
+                                    updateMemory(taskId, step, formatWithModelTag(decision.say.ifBlank { "SMART CLICK [$pickedIndex]" }, lastModelTag), TaskMemoryStore.STATUS_ACTING)
+                                } else {
+                                    consecutiveFailures += 1
+                                    taskEscalationLevel = (taskEscalationLevel + 1).coerceAtMost(2)
+                                    if (lastFailedActionSig == actionSig) {
+                                        sameActionFailCount += 1
+                                    } else {
+                                        lastFailedActionSig = actionSig
+                                        sameActionFailCount = 1
+                                    }
+                                    lastErrorNote = "Smart click[$pickedIndex] failed ($smartResult)."
+                                    history.add("CLICK_SMART[$pickedIndex] -> $smartResult")
+                                    updateMemory(taskId, step, "SMART CLICK FAILED", TaskMemoryStore.STATUS_ACTING)
+                                    attemptAlternateRecovery(service, sameActionFailCount)
+                                }
+                            } else {
+                                consecutiveFailures += 1
+                                taskEscalationLevel = (taskEscalationLevel + 1).coerceAtMost(2)
+                                if (lastFailedActionSig == actionSig) {
+                                    sameActionFailCount += 1
+                                } else {
+                                    lastFailedActionSig = actionSig
+                                    sameActionFailCount = 1
+                                }
+                                lastErrorNote = "Target '${decision.target}' was not found on screen."
+                                history.add("CLICK('${decision.target}') -> NOT_FOUND")
+                                updateMemory(taskId, step, formatWithModelTag("Target not found", lastModelTag), TaskMemoryStore.STATUS_ACTING)
+                                attemptAlternateRecovery(service, sameActionFailCount)
+                            }
                         } else {
                             if (service.isSensitiveNodeAt(resolvedIdx)) {
                                 triggerBlockedSensitive(taskId, step, onHudUpdate, onTaskFinished)
@@ -479,27 +540,45 @@ class DakshTaskLoop(
                             }
                             if (clickResult == DakshAccessibilityService.RESULT_CLICKED) {
                                 consecutiveFailures = 0
+                                lastFailedActionSig = ""
+                                sameActionFailCount = 0
+                                taskEscalationLevel = 0
                                 history.add("CLICK[$resolvedIdx '${decision.target}'] -> OK")
-                                updateMemory(taskId, step, decision.say.ifBlank { "CLICK [$resolvedIdx]" }, TaskMemoryStore.STATUS_ACTING)
+                                updateMemory(taskId, step, formatWithModelTag(decision.say.ifBlank { "CLICK [$resolvedIdx]" }, lastModelTag), TaskMemoryStore.STATUS_ACTING)
                             } else {
                                 consecutiveFailures += 1
+                                taskEscalationLevel = (taskEscalationLevel + 1).coerceAtMost(2)
+                                if (lastFailedActionSig == actionSig) {
+                                    sameActionFailCount += 1
+                                } else {
+                                    lastFailedActionSig = actionSig
+                                    sameActionFailCount = 1
+                                }
                                 lastErrorNote = "CLICK[$resolvedIdx] failed ($clickResult); tried alternate move."
                                 history.add("CLICK[$resolvedIdx] -> $clickResult")
                                 updateMemory(taskId, step, "CLICK [$resolvedIdx] FAILED", TaskMemoryStore.STATUS_ACTING)
-                                attemptAlternateRecovery(service, consecutiveFailures)
+                                attemptAlternateRecovery(service, sameActionFailCount)
                             }
                         }
                     }
 
                     ACTION_TYPE -> {
                         setStatus(TaskStatus.ACTING)
+                        val actionSig = "TYPE:${decision.target.trim().lowercase()}:${decision.text.trim().lowercase().take(24)}"
                         val resolvedIdx = resolveTargetIndex(service, decision.target)
                         if (resolvedIdx == null) {
                             consecutiveFailures += 1
+                            taskEscalationLevel = (taskEscalationLevel + 1).coerceAtMost(2)
+                            if (lastFailedActionSig == actionSig) {
+                                sameActionFailCount += 1
+                            } else {
+                                lastFailedActionSig = actionSig
+                                sameActionFailCount = 1
+                            }
                             lastErrorNote = "Editable field '${decision.target}' not found on screen."
                             history.add("TYPE('${decision.target}') -> NOT_FOUND")
-                            updateMemory(taskId, step, "Input field not found", TaskMemoryStore.STATUS_ACTING)
-                            attemptAlternateRecovery(service, consecutiveFailures)
+                            updateMemory(taskId, step, formatWithModelTag("Input field not found", lastModelTag), TaskMemoryStore.STATUS_ACTING)
+                            attemptAlternateRecovery(service, sameActionFailCount)
                         } else {
                             if (service.isSensitiveNodeAt(resolvedIdx)) {
                                 triggerBlockedSensitive(taskId, step, onHudUpdate, onTaskFinished)
@@ -517,14 +596,24 @@ class DakshTaskLoop(
                                     }
                                 }
                                 consecutiveFailures = 0
+                                lastFailedActionSig = ""
+                                sameActionFailCount = 0
+                                taskEscalationLevel = 0
                                 history.add("TYPE[$resolvedIdx, '${decision.text.take(24)}'] -> OK")
-                                updateMemory(taskId, step, decision.say.ifBlank { "TYPE '${decision.text.take(24)}'" }, TaskMemoryStore.STATUS_ACTING)
+                                updateMemory(taskId, step, formatWithModelTag(decision.say.ifBlank { "TYPE '${decision.text.take(24)}'" }, lastModelTag), TaskMemoryStore.STATUS_ACTING)
                             } else {
                                 consecutiveFailures += 1
+                                taskEscalationLevel = (taskEscalationLevel + 1).coerceAtMost(2)
+                                if (lastFailedActionSig == actionSig) {
+                                    sameActionFailCount += 1
+                                } else {
+                                    lastFailedActionSig = actionSig
+                                    sameActionFailCount = 1
+                                }
                                 lastErrorNote = "TYPE[$resolvedIdx] failed; waiting and retrying."
                                 history.add("TYPE[$resolvedIdx] -> FAILED")
                                 updateMemory(taskId, step, "TYPE FAILED", TaskMemoryStore.STATUS_ACTING)
-                                attemptAlternateRecovery(service, consecutiveFailures)
+                                attemptAlternateRecovery(service, sameActionFailCount)
                             }
                         }
                     }
@@ -538,11 +627,26 @@ class DakshTaskLoop(
                         } else {
                             "DOWN"
                         }
+                        val actionSig = "SCROLL:$dir"
                         speakStepNarration(decision.say)
                         val ok = service.scroll(dir)
-                        consecutiveFailures = if (ok) 0 else consecutiveFailures + 1
+                        if (ok) {
+                            consecutiveFailures = 0
+                            lastFailedActionSig = ""
+                            sameActionFailCount = 0
+                            taskEscalationLevel = 0
+                        } else {
+                            consecutiveFailures += 1
+                            taskEscalationLevel = (taskEscalationLevel + 1).coerceAtMost(2)
+                            if (lastFailedActionSig == actionSig) {
+                                sameActionFailCount += 1
+                            } else {
+                                lastFailedActionSig = actionSig
+                                sameActionFailCount = 1
+                            }
+                        }
                         history.add("SCROLL_$dir -> ${if (ok) "OK" else "FAILED"}")
-                        updateMemory(taskId, step, decision.say.ifBlank { "SCROLL_$dir" }, TaskMemoryStore.STATUS_ACTING)
+                        updateMemory(taskId, step, formatWithModelTag(decision.say.ifBlank { "SCROLL_$dir" }, lastModelTag), TaskMemoryStore.STATUS_ACTING)
                         if (!ok) {
                             lastErrorNote = "SCROLL_$dir failed."
                             delay(RETRY_WAIT_MS)
@@ -551,11 +655,26 @@ class DakshTaskLoop(
 
                     ACTION_BACK -> {
                         setStatus(TaskStatus.ACTING)
+                        val actionSig = "BACK"
                         speakStepNarration(decision.say)
                         val ok = service.performGlobal("BACK")
-                        consecutiveFailures = if (ok) 0 else consecutiveFailures + 1
+                        if (ok) {
+                            consecutiveFailures = 0
+                            lastFailedActionSig = ""
+                            sameActionFailCount = 0
+                            taskEscalationLevel = 0
+                        } else {
+                            consecutiveFailures += 1
+                            taskEscalationLevel = (taskEscalationLevel + 1).coerceAtMost(2)
+                            if (lastFailedActionSig == actionSig) {
+                                sameActionFailCount += 1
+                            } else {
+                                lastFailedActionSig = actionSig
+                                sameActionFailCount = 1
+                            }
+                        }
                         history.add("BACK -> ${if (ok) "OK" else "FAILED"}")
-                        updateMemory(taskId, step, decision.say.ifBlank { "BACK" }, TaskMemoryStore.STATUS_ACTING)
+                        updateMemory(taskId, step, formatWithModelTag(decision.say.ifBlank { "BACK" }, lastModelTag), TaskMemoryStore.STATUS_ACTING)
                     }
 
                     ACTION_OPEN_APP -> {
@@ -573,15 +692,17 @@ class DakshTaskLoop(
                             userPrompt = goal,
                         )
                         consecutiveFailures = 0
+                        lastFailedActionSig = ""
+                        sameActionFailCount = 0
                         history.add("OPEN_APP('$appToOpen') -> $msg")
                         updateMemory(taskId, step, decision.say.ifBlank { "OPEN_APP $appToOpen" }, TaskMemoryStore.STATUS_ACTING)
                         delay(INITIAL_APP_SETTLE_MS)
                     }
                 }
 
-                if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-                    val failMsg = "बॉस, लगातार कई बार प्रयास करने पर भी यह कदम पूरा नहीं हुआ। कृपया स्क्रीन देख लें।"
-                    updateMemory(taskId, step, "Stopped after max failures", TaskMemoryStore.STATUS_STOPPED)
+                if (sameActionFailCount >= MAX_SAME_ACTION_FAILURES) {
+                    val failMsg = "बॉस, यही एक्शन लगातार 3 बार पूरा नहीं हुआ। कृपया स्क्रीन देख लें।"
+                    updateMemory(taskId, step, "Stopped: same action failed 3x", TaskMemoryStore.STATUS_STOPPED)
                     activeTaskId = -1L
                     setStatus(TaskStatus.IDLE)
                     postHud(onHudUpdate, failMsg)
@@ -593,8 +714,8 @@ class DakshTaskLoop(
                 delay(STEP_UI_SETTLE_MS)
             }
 
-            val limitMsg = "बॉस, सुरक्षा के लिए $MAX_STEPS कदम के बाद रुक गया हूँ।"
-            updateMemory(taskId, MAX_STEPS, "Reached max step limit", TaskMemoryStore.STATUS_STOPPED)
+            val limitMsg = "बॉस, मैंने $MAX_STEPS कदम पूरे कर लिए हैं। आगे कुछ और करना हो तो बताइए।"
+            updateMemory(taskId, MAX_STEPS, "Finished 60 steps", TaskMemoryStore.STATUS_STOPPED)
             activeTaskId = -1L
             setStatus(TaskStatus.IDLE)
             postHud(onHudUpdate, limitMsg)
@@ -720,7 +841,7 @@ class DakshTaskLoop(
             "Personality: ${persona.styleBadge} (${persona.styleSubtitle}). Address user as \"बॉस\" or \"सर\". " +
             "Execute the user's goal step by step on the visible screen. " +
             "Whenever the screen shows user choices (e.g. clothing size S/M/L/XL, color, variant, price options, website/result choice, or missing form info), DO NOT guess — return action=\"ask_user\" and ask naturally in 1 short Hindi sentence in \"say\" (example: \"बॉस, यहाँ कीमत ₹499 है। कौन-सा साइज चुनूँ?\"). " +
-            "CRITICAL SAFETY LOCK: NEVER click or type into Pay, Buy Now, Place Order, Checkout, UPI, Bank PIN, OTP, or CAPTCHA screens; immediately return action=\"blocked\" with say=\"बॉस, पेमेंट/आखिरी कन्फ़र्मेशन आप खुद कर दें।\". " +
+            "CRITICAL SAFETY LOCK (STRICTLY ONLY THESE THREE): NEVER type into or click Password/Login fields (isPassword / password / पासवर्ड), Money/Payment/UPI actions (\"UPI PIN\", \"MPIN\", \"Bank PIN\", \"Pay Now\", \"Send Money\", \"Transfer\", \"पैसे भेजें\", \"पेमेंट करें\"), or Delete/Reset/Uninstall actions on personal media/critical data (\"Delete photo\", \"Delete video\", \"Move to Trash\", \"Delete permanently\", \"हटाएं\", \"डिलीट करें\", \"Factory Reset\", \"Uninstall\"). If encountered, immediately return action=\"blocked\" with say=\"बॉस, सुरक्षा के लिए यह काम (पैसा / पासवर्ड / डिलीट) आप खुद कन्फ़र्म कर दें।\". All normal actions (opening apps, sending messages, searching, scrolling, clicking products/websites) are ALLOWED. " +
             "For every action, write a short natural 1-line Hindi narration in \"say\". " +
             "For \"target\", pass the numeric element index (e.g. \"5\") or exact visible label, or \"DOWN\"/\"UP\" for scroll. " +
             "Respond ONLY in raw JSON with no markdown fences matching this exact schema: " +
@@ -787,6 +908,15 @@ class DakshTaskLoop(
         _activeTaskStatus.value = status
     }
 
+    private fun formatWithModelTag(actionText: String, modelTag: String): String {
+        val tag = modelTag.trim()
+        return if (tag.isNotEmpty() && !actionText.contains(tag)) {
+            "$actionText · $tag"
+        } else {
+            actionText
+        }
+    }
+
     private fun updateMemory(taskId: Long, step: Int, lastAction: String, status: String) {
         memoryStore.updateStep(taskId, step, lastAction, status)
         publishLatestTask(taskId)
@@ -830,8 +960,8 @@ class DakshTaskLoop(
     )
 
     companion object {
-        private const val MAX_STEPS = 12
-        private const val MAX_CONSECUTIVE_FAILURES = 3
+        private const val MAX_STEPS = 60
+        private const val MAX_SAME_ACTION_FAILURES = 3
         private const val MIN_API_SPACING_MS = 3200L
         private const val RETRY_WAIT_MS = 1800L
         private const val INITIAL_APP_SETTLE_MS = 1800L
@@ -847,7 +977,7 @@ class DakshTaskLoop(
         private const val ACTION_BLOCKED = "blocked"
 
         const val SENSITIVE_STOP_MESSAGE_HI =
-            "बॉस, पेमेंट/आखिरी कन्फ़र्मेशन आप खुद कर दें।"
+            "बॉस, सुरक्षा के लिए यह काम (पैसा / पासवर्ड / डिलीट) आप खुद कन्फ़र्म कर दें।"
 
         private val _latestTaskUpdate = MutableStateFlow<TaskLogEntry?>(null)
         val latestTaskUpdate: StateFlow<TaskLogEntry?> = _latestTaskUpdate.asStateFlow()

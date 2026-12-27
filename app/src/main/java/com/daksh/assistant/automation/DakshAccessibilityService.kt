@@ -561,13 +561,214 @@ class DakshAccessibilityService : AccessibilityService() {
         }
     }
 
+    fun getWhatsAppChatInputText(): String? {
+        val root = rootInActiveWindow ?: return null
+        val pkg = root.packageName?.toString()?.lowercase().orEmpty()
+        if (pkg.isNotBlank() && !pkg.contains("whatsapp")) return null
+        val editNode = findWhatsAppMessageEditText(root) ?: return null
+        return extractEditableText(editNode)
+    }
+
+    fun isWhatsAppInputCleared(previousText: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val pkg = root.packageName?.toString()?.lowercase().orEmpty()
+        if (pkg.isNotBlank() && !pkg.contains("whatsapp")) return false
+        val editNode = findWhatsAppMessageEditText(root) ?: return false
+        val currentText = extractEditableText(editNode).trim()
+        val hintText = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            editNode.hintText?.toString()?.trim().orEmpty()
+        } else {
+            ""
+        }
+        val prevTrim = previousText.trim()
+        return currentText.isEmpty() ||
+            (hintText.isNotEmpty() && currentText.equals(hintText, ignoreCase = true)) ||
+            currentText.equals("message", ignoreCase = true) ||
+            currentText.equals("type a message", ignoreCase = true) ||
+            currentText.equals("मैसेज", ignoreCase = true) ||
+            (prevTrim.isNotEmpty() && !currentText.equals(prevTrim, ignoreCase = true) && currentText.length < prevTrim.length / 2)
+    }
+
+    /**
+     * 4-layer reliable WhatsApp Send button trigger. Always pulls a fresh
+     * rootInActiveWindow so stale accessibility trees never misfire.
+     */
     fun clickWhatsAppSendButton(): Boolean {
         val root = rootInActiveWindow ?: return false
         val pkg = root.packageName?.toString()?.lowercase().orEmpty()
         if (pkg.isNotBlank() && !pkg.contains("whatsapp")) {
             return false
         }
-        val target = findWhatsAppSendNode(root) ?: return false
+
+        // Layer 1: viewId ending in :id/send or :id/send_btn
+        val idTarget = findNodeByPredicate(root) { node ->
+            val resId = node.viewIdResourceName?.trim()?.lowercase().orEmpty()
+            resId.endsWith(":id/send") || resId.endsWith(":id/send_btn")
+        }
+        if (idTarget != null && performClickableHierarchyClick(idTarget)) {
+            return true
+        }
+
+        // Layer 2: clickable node matching Send / भेजें / send message
+        val labelTarget = findNodeByPredicate(root) { node ->
+            val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+            val txt = node.text?.toString()?.trim()?.lowercase().orEmpty()
+            val matches = desc == "send" || desc == "send message" || desc == "भेजें" ||
+                desc.contains("send message") || txt == "send" || txt == "भेजें"
+            matches && hasClickableAncestor(node)
+        }
+        if (labelTarget != null && performClickableHierarchyClick(labelTarget)) {
+            return true
+        }
+
+        // Layer 3: rightmost clickable ImageButton/ImageView on the same horizontal row as message EditText
+        val editNode = findWhatsAppMessageEditText(root)
+        if (editNode != null) {
+            val editRect = Rect()
+            editNode.getBoundsInScreen(editRect)
+            if (!editRect.isEmpty) {
+                val editCenterY = editRect.exactCenterY()
+                val maxRowDelta = maxOf(editRect.height() * 0.9f, 72f)
+                val candidates = mutableListOf<Pair<AccessibilityNodeInfo, Int>>()
+                collectNodesMatching(root, candidates) { node ->
+                    val cls = node.className?.toString().orEmpty()
+                    val isImageBtn = cls.contains("ImageButton", ignoreCase = true) ||
+                        cls.contains("ImageView", ignoreCase = true)
+                    if (!isImageBtn || !hasClickableAncestor(node)) return@collectNodesMatching false
+                    val rect = Rect()
+                    node.getBoundsInScreen(rect)
+                    if (rect.isEmpty) return@collectNodesMatching false
+                    val sameRow = kotlin.math.abs(rect.exactCenterY() - editCenterY) <= maxRowDelta
+                    val toTheRight = rect.centerX() >= editRect.right - 20
+                    sameRow && toTheRight
+                }
+                val rightmost = candidates.maxByOrNull { it.second }?.first
+                if (rightmost != null && performClickableHierarchyClick(rightmost)) {
+                    return true
+                }
+            }
+        }
+
+        // Layer 4: ACTION_IME_ENTER on the focused message EditText (API 30+)
+        if (editNode != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return try {
+                if (!editNode.refresh()) return false
+                editNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                editNode.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        return false
+    }
+
+    private fun extractEditableText(node: AccessibilityNodeInfo): String {
+        return try {
+            node.text?.toString().orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun findWhatsAppMessageEditText(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val edits = collectVisibleEditableNodes(root)
+        if (edits.isEmpty()) return null
+        val chatEdits = edits.filterNot { node ->
+            val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                node.hintText?.toString()?.lowercase().orEmpty()
+            } else {
+                ""
+            }
+            val desc = node.contentDescription?.toString()?.lowercase().orEmpty()
+            val id = extractShortId(node).lowercase()
+            hint.contains("search") || desc.contains("search") || id.contains("search")
+        }
+        val pool = chatEdits.ifEmpty { edits }
+        return pool.maxByOrNull { node ->
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            rect.bottom
+        }
+    }
+
+    private fun findNodeByPredicate(
+        node: AccessibilityNodeInfo?,
+        predicate: (AccessibilityNodeInfo) -> Boolean,
+    ): AccessibilityNodeInfo? {
+        if (node == null) return null
+        val visible = try {
+            node.isVisibleToUser
+        } catch (_: Exception) {
+            false
+        }
+        if (visible && predicate(node)) {
+            return node
+        }
+        val count = try {
+            node.childCount
+        } catch (_: Exception) {
+            0
+        }
+        for (i in 0 until count) {
+            val child = try {
+                node.getChild(i)
+            } catch (_: Exception) {
+                null
+            }
+            val found = findNodeByPredicate(child, predicate)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun collectNodesMatching(
+        node: AccessibilityNodeInfo?,
+        out: MutableList<Pair<AccessibilityNodeInfo, Int>>,
+        predicate: (AccessibilityNodeInfo) -> Boolean,
+    ) {
+        if (node == null) return
+        val visible = try {
+            node.isVisibleToUser
+        } catch (_: Exception) {
+            false
+        }
+        if (visible && predicate(node)) {
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            out.add(node to rect.right)
+        }
+        val count = try {
+            node.childCount
+        } catch (_: Exception) {
+            0
+        }
+        for (i in 0 until count) {
+            val child = try {
+                node.getChild(i)
+            } catch (_: Exception) {
+                null
+            }
+            collectNodesMatching(child, out, predicate)
+        }
+    }
+
+    private fun hasClickableAncestor(node: AccessibilityNodeInfo): Boolean {
+        var candidate: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (candidate != null && depth <= 3) {
+            if (candidate.isClickable) return true
+            candidate = try {
+                candidate.parent
+            } catch (_: Exception) {
+                null
+            }
+            depth += 1
+        }
+        return false
+    }
+
+    private fun performClickableHierarchyClick(target: AccessibilityNodeInfo): Boolean {
         return try {
             if (!target.refresh()) return false
             var candidate: AccessibilityNodeInfo? = target
@@ -586,20 +787,38 @@ class DakshAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun findWhatsAppSendNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-        if (node == null) return null
+    fun dumpClickableNodesCompact(maxNodes: Int = 35): Pair<String, List<AccessibilityNodeInfo>> {
+        val root = rootInActiveWindow ?: return "" to emptyList()
+        val nodes = mutableListOf<AccessibilityNodeInfo>()
+        val lines = mutableListOf<String>()
+        collectClickableCompact(root, nodes, lines, maxNodes)
+        return lines.joinToString("\n") to nodes
+    }
+
+    private fun collectClickableCompact(
+        node: AccessibilityNodeInfo?,
+        nodes: MutableList<AccessibilityNodeInfo>,
+        lines: MutableList<String>,
+        maxNodes: Int,
+    ) {
+        if (node == null || nodes.size >= maxNodes) return
         val visible = try {
             node.isVisibleToUser
         } catch (_: Exception) {
             false
         }
-        if (visible) {
-            val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
-            val resId = node.viewIdResourceName?.trim()?.lowercase().orEmpty()
-            val matchesDesc = desc.contains("send") || desc.contains("भेजें")
-            val matchesId = resId.endsWith(":id/send")
-            if (matchesDesc || matchesId) {
-                return node
+        if (visible && (node.isClickable || node.isEditable || isEditTextClass(node))) {
+            val label = extractLabel(node)
+            val desc = node.contentDescription?.toString()?.trim()?.replace(Regex("\\s+"), " ").orEmpty()
+            val id = extractShortId(node)
+            if (label.isNotBlank() || desc.isNotBlank() || id.isNotBlank()) {
+                val idx = nodes.size
+                nodes.add(node)
+                val parts = mutableListOf("$idx:")
+                if (label.isNotBlank()) parts.add("text='${label.take(40)}'")
+                if (desc.isNotBlank() && !desc.equals(label, ignoreCase = true)) parts.add("desc='${desc.take(40)}'")
+                if (id.isNotBlank()) parts.add("id=$id")
+                lines.add(parts.joinToString(" "))
             }
         }
         val count = try {
@@ -608,18 +827,51 @@ class DakshAccessibilityService : AccessibilityService() {
             0
         }
         for (i in 0 until count) {
+            if (nodes.size >= maxNodes) return
             val child = try {
                 node.getChild(i)
             } catch (_: Exception) {
                 null
             }
-            val found = findWhatsAppSendNode(child)
-            if (found != null) return found
+            collectClickableCompact(child, nodes, lines, maxNodes)
         }
-        return null
+    }
+
+    fun clickDirectNodeSafe(node: AccessibilityNodeInfo): String {
+        return try {
+            if (!node.refresh()) return RESULT_NOT_FOUND
+            if (isSensitiveNode(node)) {
+                lastClickStatus = RESULT_BLOCKED_SENSITIVE
+                return RESULT_BLOCKED_SENSITIVE
+            }
+            var candidate: AccessibilityNodeInfo? = node
+            var depth = 0
+            while (candidate != null && depth <= 3) {
+                if (isSensitiveNode(candidate)) {
+                    lastClickStatus = RESULT_BLOCKED_SENSITIVE
+                    return RESULT_BLOCKED_SENSITIVE
+                }
+                if (candidate.isClickable) {
+                    val ok = candidate.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    val status = if (ok) RESULT_CLICKED else RESULT_FAILED
+                    lastClickStatus = status
+                    return status
+                }
+                candidate = candidate.parent
+                depth += 1
+            }
+            val ok = node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            val status = if (ok) RESULT_CLICKED else RESULT_FAILED
+            lastClickStatus = status
+            status
+        } catch (_: Exception) {
+            lastClickStatus = RESULT_FAILED
+            RESULT_FAILED
+        }
     }
 
     private fun isSensitiveNode(node: AccessibilityNodeInfo): Boolean {
+        if (node.isPassword) return true
         val combined = buildString {
             append(node.text?.toString().orEmpty())
             append(' ')
@@ -630,10 +882,10 @@ class DakshAccessibilityService : AccessibilityService() {
                 append(' ')
                 append(node.hintText?.toString().orEmpty())
             }
-            // Also inspect immediate child labels (e.g. a clickable container wrapping a TextView "Pay Now")
             val count = node.childCount.coerceAtMost(6)
             for (i in 0 until count) {
                 val child = node.getChild(i) ?: continue
+                if (child.isPassword) return true
                 append(' ')
                 append(child.text?.toString().orEmpty())
                 append(' ')
@@ -774,38 +1026,38 @@ class DakshAccessibilityService : AccessibilityService() {
         private const val MAX_INFO_SNIPPETS = 12
 
         private val SENSITIVE_KEYWORDS = listOf(
-            "pay now",
-            "proceed to pay",
-            "make payment",
-            "complete payment",
-            "place order",
-            "order now",
-            "confirm order",
-            "buy now",
-            "checkout",
-            "check out",
-            "upi",
+            // 1. Passwords & logins
+            "password",
+            "pass word",
+            "पासवर्ड",
+            // 2. Money / Payments / UPI
+            "upi pin",
+            "enter pin",
+            "enter upi pin",
+            "mpin",
             "bank pin",
             "atm pin",
-            "upi pin",
-            "mpin",
-            "enter pin",
-            "cvv",
-            "otp",
-            "captcha",
-            "i am not a robot",
-            "verify you are human",
-            "पेमेंट",
-            "ऑर्डर करें",
-            "अभी खरीदें",
-            "भुगतान",
+            "payment pin",
+            "pay now",
+            "send money",
+            "transfer",
+            "पैसे भेजें",
+            "पेमेंट करें",
             "पिन डालें",
-            "ओटीपी",
-            "कैप्चा",
+            // 3. Deleting personal media or critical data
+            "delete photo",
+            "delete video",
+            "move to trash",
+            "delete permanently",
+            "permanently delete",
+            "हटाएं",
+            "डिलीट करें",
+            "factory reset",
+            "uninstall",
         )
 
         private val SENSITIVE_WORD_REGEX = Regex(
-            """\b(?:pay|pin|otp|upi|cvv|captcha|mpin)\b""",
+            """\b(?:password|mpin|uninstall)\b""",
             RegexOption.IGNORE_CASE,
         )
 

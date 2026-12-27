@@ -349,11 +349,13 @@ private fun SettingsHeaderRow(
             Text(
                 text = selectedModel,
                 style = MaterialTheme.typography.labelSmall.copy(
-                    fontFamily = JetBrainsMonoFontFamily,
+                    fontFamily = if (selectedModel == GeminiModels.AUTO) NotoSansDevanagariFontFamily else JetBrainsMonoFontFamily,
                     fontSize = 10.sp,
                 ),
                 color = NeonMint.copy(alpha = 0.8f),
                 maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.testTag("active_model_badge"),
             )
         }
@@ -540,7 +542,7 @@ private fun ApiConfigPanel(
                         text = {
                             Text(
                                 text = model,
-                                fontFamily = JetBrainsMonoFontFamily,
+                                fontFamily = if (model == GeminiModels.AUTO) NotoSansDevanagariFontFamily else JetBrainsMonoFontFamily,
                                 fontSize = 13.sp,
                                 color = if (isSelected) EmeraldPrimary else TextPrimary,
                                 fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,

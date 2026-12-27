@@ -77,7 +77,11 @@ class GeminiBrainClient(
         } else {
             cleanedInput
         }
-        val models = buildModelOrder(prefsManager.getSelectedModel())
+        val models = SmartModelRouter.planChatModels(
+            savedModel = prefsManager.getSelectedModel(),
+            userText = cleanedInput,
+            hasImage = false,
+        )
         val payload = buildPayloadJson(promptWithContext, maxOutputTokens = STREAM_MAX_OUTPUT_TOKENS).toString()
         runStreamingWithFallback(
             apiKey = apiKey,
@@ -127,7 +131,7 @@ class GeminiBrainClient(
         val payload = buildImagePayloadJson(prompt, jpegBytes).toString()
         runWithFallback(
             apiKey = apiKey,
-            models = VISION_MODELS,
+            models = SmartModelRouter.planVisionModels(prefsManager.getSelectedModel()),
             payloadJson = payload,
             onStatus = onStatus,
             onResult = onResult,
@@ -158,7 +162,11 @@ class GeminiBrainClient(
             temperature = 0.4,
         ).toString()
 
-        val models = buildModelOrder(prefsManager.getSelectedModel())
+        val models = SmartModelRouter.planTaskModels(
+            savedModel = prefsManager.getSelectedModel(),
+            kind = SmartModelRouter.RouteKind.NOTIFICATION_REPLY,
+            escalationLevel = 0,
+        )
         var draftedReply: String? = null
 
         for ((index, model) in models.withIndex()) {
@@ -206,6 +214,8 @@ class GeminiBrainClient(
     suspend fun askRawJson(
         systemInstructionText: String,
         userText: String,
+        escalationLevel: Int = 0,
+        onModelUsed: ((String) -> Unit)? = null,
         onStatus: (String) -> Unit,
         onResult: (String?) -> Unit,
     ) {
@@ -215,11 +225,16 @@ class GeminiBrainClient(
             return
         }
 
-        val models = buildModelOrder(prefsManager.getSelectedModel())
+        val models = SmartModelRouter.planTaskModels(
+            savedModel = prefsManager.getSelectedModel(),
+            kind = SmartModelRouter.RouteKind.TASK_STEP,
+            escalationLevel = escalationLevel,
+        )
         val basePayload = buildCustomPayloadJson(systemInstructionText, userText).toString()
         emitStatus(onStatus, STATUS_THINKING)
 
         var rawOutput: String? = null
+        var usedModel = ""
         for ((index, model) in models.withIndex()) {
             val hasNext = index < models.lastIndex
             var sameModel503Retried = false
@@ -228,6 +243,7 @@ class GeminiBrainClient(
                 when (val attempt = executeRawModelWithThinkingFallback(apiKey, model, basePayload)) {
                     is RawAttemptResult.Success -> {
                         rawOutput = attempt.text
+                        usedModel = model
                         break
                     }
 
@@ -271,6 +287,11 @@ class GeminiBrainClient(
                 }
             }
             if (rawOutput != null || fatalAuthError) break
+        }
+        if (usedModel.isNotBlank()) {
+            withContext(Dispatchers.Main) {
+                onModelUsed?.invoke(SmartModelRouter.shortModelTag(usedModel))
+            }
         }
         emitRawResult(onResult, rawOutput)
     }
@@ -378,16 +399,8 @@ class GeminiBrainClient(
         )
     }
 
-    internal fun buildModelOrder(savedModel: String): List<String> {
-        val ordered = LinkedHashSet<String>()
-        val trimmed = savedModel.trim()
-        if (trimmed.isNotEmpty() && (trimmed in GeminiModels.supported || trimmed in GEMMA_4_FALLBACK_MODELS)) {
-            ordered.add(trimmed)
-        }
-        ordered.add(GeminiModels.DEFAULT)
-        ordered.addAll(GEMMA_4_FALLBACK_MODELS)
-        return ordered.toList()
-    }
+    internal fun buildModelOrder(savedModel: String): List<String> =
+        SmartModelRouter.planChatModels(savedModel = savedModel, userText = "", hasImage = false)
 
     private fun isGemma4Model(model: String): Boolean =
         model.trim().startsWith("gemma-4", ignoreCase = true)
@@ -413,6 +426,181 @@ class GeminiBrainClient(
             basePayloadJson
         }
     }
+
+    /**
+     * Lightweight Gemma 4 JSON helper (thinkingLevel="minimal") so main
+     * gemini-3.5-flash-lite quota stays reserved for study/detailed answers.
+     * Returns strict (cleanQuery, autoPlay) or null when offline / no key / parse error.
+     */
+    suspend fun cleanYouTubeQuery(rawSpeech: String): Pair<String, Boolean>? {
+        val trimmed = rawSpeech.trim()
+        if (trimmed.isEmpty()) return null
+        val systemPrompt =
+            "Extract ONLY the clean YouTube search keywords (song/movie/video/artist/topic name) " +
+                "from the user's Hindi/Hinglish/English voice command. " +
+                "Strip filler phrases like 'youtube kholo', 'aur search karo', 'pehla play kar do', 'chalao', 'bajao', 'batao', 'please'. " +
+                "Set autoplay=true if the user asks to play/chalao/bajao/sunao or open the first result. " +
+                "Respond ONLY with raw JSON and no markdown fences: {\"query\":\"clean keywords only\",\"autoplay\":true}"
+        val raw = callGemma4JsonHelper(
+            systemPrompt = systemPrompt,
+            userPrompt = trimmed,
+            maxOutputTokens = 96,
+            routeKind = SmartModelRouter.RouteKind.QUERY_CLEAN,
+            escalationLevel = 0,
+        ) ?: return null
+        return parseJsonObjectFromText(raw)?.let { obj ->
+            val query = obj.optString("query", "").trim()
+            if (query.isBlank()) return@let null
+            val autoplay = obj.optBoolean("autoplay", true)
+            query to autoplay
+        }
+    }
+
+    /**
+     * Smart Button Picker using Gemma 4 (thinkingLevel="minimal") with silent
+     * escalation (Gemma-26B -> Gemma-31B -> Flash-3.8) and 429/503 fallback.
+     */
+    suspend fun pickClickableNodeIndex(
+        goal: String,
+        compactNodes: String,
+        escalationLevel: Int = 0,
+    ): Int? {
+        if (goal.isBlank() || compactNodes.isBlank()) return null
+        val systemPrompt =
+            "Pick the single best UI element index from the list to satisfy the user's goal. " +
+                "Never pick password fields, money/payment/UPI buttons, or delete/uninstall/factory-reset buttons. " +
+                "Respond ONLY with raw JSON and no markdown fences: {\"clickIndex\":0}. " +
+                "If none matches, respond {\"clickIndex\":-1}."
+        val userPrompt = "Goal: ${goal.take(200)}\nNodes:\n${compactNodes.take(2200)}"
+        val raw = callGemma4JsonHelper(
+            systemPrompt = systemPrompt,
+            userPrompt = userPrompt,
+            maxOutputTokens = 48,
+            routeKind = SmartModelRouter.RouteKind.BUTTON_PICK,
+            escalationLevel = escalationLevel,
+        ) ?: return null
+        return parseJsonObjectFromText(raw)?.let { obj ->
+            if (!obj.has("clickIndex")) return@let null
+            val idx = obj.optInt("clickIndex", -1)
+            if (idx >= 0) idx else null
+        }
+    }
+
+    private suspend fun callGemma4JsonHelper(
+        systemPrompt: String,
+        userPrompt: String,
+        maxOutputTokens: Int,
+        routeKind: SmartModelRouter.RouteKind = SmartModelRouter.RouteKind.QUERY_CLEAN,
+        escalationLevel: Int = 0,
+    ): String? = withContext(Dispatchers.IO) {
+        val apiKey = prefsManager.getApiKey().trim()
+        if (apiKey.isEmpty()) return@withContext null
+
+        val basePayloadObj = JSONObject().apply {
+            put(
+                "systemInstruction",
+                JSONObject().put(
+                    "parts",
+                    JSONArray().put(JSONObject().put("text", systemPrompt)),
+                ),
+            )
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put(
+                            "parts",
+                            JSONArray().put(JSONObject().put("text", userPrompt)),
+                        ),
+                ),
+            )
+            put(
+                "generationConfig",
+                JSONObject()
+                    .put("temperature", 0.0)
+                    .put("maxOutputTokens", maxOutputTokens),
+            )
+        }
+
+        val basePayload = basePayloadObj.toString()
+        val models = SmartModelRouter.planTaskModels(
+            savedModel = GeminiModels.AUTO,
+            kind = routeKind,
+            escalationLevel = escalationLevel,
+        )
+
+        for (model in models) {
+            val payloadWithThinking = preparePayloadForModel(
+                basePayloadJson = basePayload,
+                model = model,
+                includeThinkingConfig = isGemma4Model(model),
+            )
+            val attempt = executeHelperPost(apiKey, model, payloadWithThinking)
+            if (attempt.code in 200..299) {
+                val text = extractCandidateText(attempt.body).trim()
+                if (text.isNotBlank()) return@withContext text
+            }
+            if (attempt.code == HTTP_BAD_REQUEST && isGemma4Model(model)) {
+                val retryAttempt = executeHelperPost(apiKey, model, basePayload)
+                if (retryAttempt.code in 200..299) {
+                    val text = extractCandidateText(retryAttempt.body).trim()
+                    if (text.isNotBlank()) return@withContext text
+                }
+            }
+            // Silent step-down on 429 / 503 / timeout / fallbackable HTTP errors
+            if (attempt.code == HTTP_UNAUTHORIZED || attempt.code == HTTP_FORBIDDEN) {
+                return@withContext null
+            }
+        }
+        null
+    }
+
+    private fun executeHelperPost(
+        apiKey: String,
+        model: String,
+        payloadJson: String,
+    ): HelperHttpResponse {
+        val url = "$BASE_URL/v1beta/models/$model:generateContent?key=$apiKey"
+        val request = Request.Builder()
+            .url(url)
+            .post(payloadJson.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        return try {
+            client.newCall(request).execute().use { response ->
+                HelperHttpResponse(
+                    code = response.code,
+                    body = response.body?.string().orEmpty(),
+                )
+            }
+        } catch (_: Exception) {
+            HelperHttpResponse(code = -1, body = "")
+        }
+    }
+
+    private fun parseJsonObjectFromText(rawText: String): JSONObject? {
+        var cleaned = rawText.trim()
+        if (cleaned.startsWith("```")) {
+            val nl = cleaned.indexOf('\n')
+            cleaned = if (nl != -1) cleaned.substring(nl + 1) else cleaned.removePrefix("```json").removePrefix("```")
+            if (cleaned.trimEnd().endsWith("```")) {
+                cleaned = cleaned.trimEnd().removeSuffix("```")
+            }
+        }
+        val start = cleaned.indexOf('{')
+        val end = cleaned.lastIndexOf('}')
+        if (start == -1 || end <= start) return null
+        return try {
+            JSONObject(cleaned.substring(start, end + 1))
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private data class HelperHttpResponse(
+        val code: Int,
+        val body: String,
+    )
 
     private suspend fun runStreamingWithFallback(
         apiKey: String,
@@ -1276,14 +1464,17 @@ class GeminiBrainClient(
             ACTION_ASK_CONFIRM,
         )
 
+        const val GEMMA_4_HELPER_MODEL = GeminiModels.GEMMA_26B
+
         private val GEMMA_4_FALLBACK_MODELS = listOf(
-            "gemma-4-26b-a4b-it",
-            "gemma-4-31b-it",
+            GeminiModels.GEMMA_31B,
+            GeminiModels.GEMMA_26B,
         )
         private val VISION_MODELS = listOf(
-            GeminiModels.DEFAULT,
-            "gemma-4-26b-a4b-it",
-            "gemma-4-31b-it",
+            GeminiModels.FLASH_38,
+            GeminiModels.GEMMA_31B,
+            GeminiModels.GEMMA_26B,
+            GeminiModels.FLASH_LITE,
         )
         private const val DEFAULT_VISION_PROMPT =
             "सामने क्या दिख रहा है? संक्षेप में हिंदी में बताओ।"

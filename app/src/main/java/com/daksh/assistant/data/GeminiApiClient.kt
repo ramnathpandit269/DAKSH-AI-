@@ -19,7 +19,11 @@ class GeminiApiClient(
     suspend fun testConnection(apiKey: String, model: String): ConnectionResult =
         withContext(Dispatchers.IO) {
             val trimmedKey = apiKey.trim()
-            val safeModel = if (model in GeminiModels.supported) model else GeminiModels.DEFAULT
+            val safeModel = when {
+                model == GeminiModels.AUTO -> GeminiModels.FLASH_LITE
+                model in GeminiModels.supported -> model
+                else -> GeminiModels.FLASH_LITE
+            }
             val startMs = System.currentTimeMillis()
 
             if (trimmedKey.isEmpty()) {

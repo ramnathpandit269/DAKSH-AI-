@@ -163,25 +163,23 @@ class Daksh3DOrbView @JvmOverloads constructor(
             yawRad += dt * baseSpeed * styleSpeedFactor
             pitchRad = 0.30 + sin(timeSec * 0.55) * 0.16
 
-            val syntheticWave = when (orbMode) {
-                OrbMode.IDLE -> when (persona.pulseStyle) {
-                    PersonaPulseStyle.AGGRESSIVE_JAGGED -> (0.09 + 0.07 * sin(timeSec * 9.5) + 0.03 * cos(timeSec * 21.0)).toFloat()
-                    PersonaPulseStyle.EXTREME_THUNDER -> (0.10 + 0.08 * sin(timeSec * 11.0) + 0.04 * sin(timeSec * 25.0)).toFloat()
-                    PersonaPulseStyle.TECH_RADAR -> (0.06 + 0.04 * sin(timeSec * 4.2)).toFloat()
-                    PersonaPulseStyle.FLUID_WAVE -> (0.07 + 0.05 * sin(timeSec * 2.6)).toFloat()
-                    PersonaPulseStyle.COSMIC_STARDUST -> (0.06 + 0.04 * sin(timeSec * 2.3)).toFloat()
-                    PersonaPulseStyle.CALM_SMOOTH -> (0.04 + 0.03 * sin(timeSec * 1.9)).toFloat()
-                }
-                OrbMode.WAKE_BURST -> 0.72f
-                OrbMode.LISTENING -> (0.34 + 0.24 * sin(timeSec * 9.5) + 0.12 * cos(timeSec * 14.3)).toFloat()
-                OrbMode.THINKING -> (0.32 + 0.18 * sin(timeSec * 7.4)).toFloat()
-                OrbMode.SPEAKING -> (0.44 + 0.28 * sin(timeSec * 11.4) + 0.16 * sin(timeSec * 17.8)).toFloat()
-                OrbMode.LIVE -> (0.36 + 0.22 * sin(timeSec * 7.8) + 0.14 * cos(timeSec * 12.6)).toFloat()
-                OrbMode.ERROR -> (0.12 + 0.08 * sin(timeSec * 8.0)).toFloat()
-            }.coerceIn(0f, 1f)
-
-            val desiredAmp = maxOf(targetAmplitude, syntheticWave)
-            smoothedAmplitude += (desiredAmp - smoothedAmplitude) * (dt.toFloat() * 11f).coerceAtMost(1f)
+            // Voice-Only Amplitude: strictly follow real audio amplitude while LISTENING/SPEAKING.
+            // Zero synthetic jitter/pulsing when IDLE, silent LIVE, THINKING, or ERROR.
+            val desiredAmp = when (orbMode) {
+                OrbMode.LISTENING,
+                OrbMode.SPEAKING,
+                -> targetAmplitude.coerceIn(0f, 1f)
+                OrbMode.WAKE_BURST -> if (cinematicDanceEnabled) targetAmplitude.coerceAtLeast(0.35f) else 0f
+                OrbMode.IDLE,
+                OrbMode.LIVE,
+                OrbMode.THINKING,
+                OrbMode.ERROR,
+                -> 0f
+            }
+            smoothedAmplitude += (desiredAmp - smoothedAmplitude) * (dt.toFloat() * 12f).coerceAtMost(1f)
+            if (smoothedAmplitude < 0.004f && desiredAmp == 0f) {
+                smoothedAmplitude = 0f
+            }
 
             invalidate()
             postOnAnimation(this)
@@ -346,23 +344,29 @@ class Daksh3DOrbView @JvmOverloads constructor(
         val density = resources.displayMetrics.density
         val amp = smoothedAmplitude
 
-        // Vibration / jitter offset for high-aggression & thunder styles
+        // Voice-Only Vibration: NEVER jitter while IDLE/silent — only vibrate on real audio amplitude
+        // during LISTENING (mic input) or SPEAKING (active TTS playback beat).
         var jitterX = 0f
         var jitterY = 0f
-        if (orbMode != OrbMode.ERROR && !lowBatteryMode) {
+        val isVoiceActive = (orbMode == OrbMode.LISTENING || orbMode == OrbMode.SPEAKING) && amp > 0.04f
+        if (isVoiceActive && !lowBatteryMode) {
             when (persona.pulseStyle) {
                 PersonaPulseStyle.AGGRESSIVE_JAGGED -> {
-                    val vibStrength = (1.1f + amp * 3.1f) * density
+                    val vibStrength = (amp * 3.2f) * density
                     jitterX = (sin(timeSec * 43.0) * vibStrength).toFloat()
                     jitterY = (cos(timeSec * 51.0) * vibStrength).toFloat()
                 }
                 PersonaPulseStyle.EXTREME_THUNDER -> {
-                    val surge = if (sin(timeSec * 14.0) > 0.65) 1.7f else 0.7f
-                    val vibStrength = (0.7f + amp * 2.2f) * surge * density
+                    val surge = if (sin(timeSec * 14.0) > 0.65) 1.55f else 0.75f
+                    val vibStrength = (amp * 2.3f) * surge * density
                     jitterX = (sin(timeSec * 39.0) * vibStrength).toFloat()
                     jitterY = (cos(timeSec * 47.0) * vibStrength).toFloat()
                 }
-                else -> Unit
+                else -> {
+                    val vibStrength = (amp * 1.1f) * density
+                    jitterX = (sin(timeSec * 32.0) * vibStrength).toFloat()
+                    jitterY = (cos(timeSec * 38.0) * vibStrength).toFloat()
+                }
             }
         }
 
@@ -1093,9 +1097,10 @@ class Daksh3DOrbView @JvmOverloads constructor(
                 jaggedOuterPath.reset()
                 val steps = if (lowBatteryMode) 28 else 48
                 val baseWaveR = baseRadius * (1.35f + amp * 0.09f)
+                val waveHeight = (amp * 7.5f) * density
                 for (i in 0..steps) {
                     val a = (i.toDouble() / steps) * 2.0 * PI
-                    val waveOffset = sin(a * 4.0 - timeSec * 4.8) * (3.5f + amp * 6.0f) * density
+                    val waveOffset = if (amp > 0.01f) sin(a * 4.0 - timeSec * 4.8) * waveHeight else 0.0
                     val r = baseWaveR + waveOffset.toFloat()
                     val px = cx + (cos(a) * r).toFloat()
                     val py = cy + (sin(a) * r).toFloat()
@@ -1110,11 +1115,11 @@ class Daksh3DOrbView @JvmOverloads constructor(
                 specialEffectPaint.pathEffect = null
                 val teeth = if (lowBatteryMode) 16 else 24
                 val outerR = baseRadius * (1.44f + amp * 0.14f)
-                val spikeAmp = (4.5f + amp * 8.0f) * density
+                val spikeAmp = (2.8f + amp * 9.0f) * density
 
                 jaggedOuterPath.reset()
                 for (i in 0 until teeth) {
-                    val a = (i.toDouble() / teeth) * 2.0 * PI + timeSec * 1.4
+                    val a = (i.toDouble() / teeth) * 2.0 * PI + (if (amp > 0.01f) timeSec * 1.4 else 0.0)
                     val spike = if (i % 2 == 0) spikeAmp else -spikeAmp * 0.55f
                     val r = outerR + spike
                     val px = cx + (cos(a) * r).toFloat()
@@ -1122,16 +1127,16 @@ class Daksh3DOrbView @JvmOverloads constructor(
                     if (i == 0) jaggedOuterPath.moveTo(px, py) else jaggedOuterPath.lineTo(px, py)
                 }
                 jaggedOuterPath.close()
-                specialEffectPaint.strokeWidth = (1.6f + amp * 1.0f) * density
-                specialEffectPaint.color = withAlpha(primaryColor, (145 + amp * 95).toInt().coerceAtMost(245))
+                specialEffectPaint.strokeWidth = (1.4f + amp * 1.1f) * density
+                specialEffectPaint.color = withAlpha(primaryColor, (115 + amp * 125).toInt().coerceAtMost(245))
                 canvas.drawPath(jaggedOuterPath, specialEffectPaint)
 
                 if (!lowBatteryMode) {
                     jaggedInnerPath.reset()
                     val innerR = baseRadius * (1.26f + amp * 0.08f)
-                    val innerSpike = (3.0f + amp * 5.2f) * density
+                    val innerSpike = (1.8f + amp * 6.0f) * density
                     for (i in 0 until 18) {
-                        val a = (i.toDouble() / 18) * 2.0 * PI - timeSec * 2.1
+                        val a = (i.toDouble() / 18) * 2.0 * PI - (if (amp > 0.01f) timeSec * 2.1 else 0.0)
                         val spike = if (i % 2 == 0) innerSpike else -innerSpike * 0.6f
                         val r = innerR + spike
                         val px = cx + (cos(a) * r).toFloat()
@@ -1139,8 +1144,8 @@ class Daksh3DOrbView @JvmOverloads constructor(
                         if (i == 0) jaggedInnerPath.moveTo(px, py) else jaggedInnerPath.lineTo(px, py)
                     }
                     jaggedInnerPath.close()
-                    specialEffectPaint.strokeWidth = 1.2f * density
-                    specialEffectPaint.color = withAlpha(accentColor, (120 + amp * 90).toInt().coerceAtMost(230))
+                    specialEffectPaint.strokeWidth = 1.1f * density
+                    specialEffectPaint.color = withAlpha(accentColor, (90 + amp * 115).toInt().coerceAtMost(230))
                     canvas.drawPath(jaggedInnerPath, specialEffectPaint)
                 }
             }
@@ -1148,7 +1153,7 @@ class Daksh3DOrbView @JvmOverloads constructor(
             PersonaPulseStyle.COSMIC_STARDUST -> {
                 val starCount = if (lowBatteryMode) 8 else 16
                 for (i in 0 until starCount) {
-                    val orbitSpeed = 0.7 + (i % 3) * 0.35
+                    val orbitSpeed = 0.25 + (i % 3) * 0.15
                     val angle = timeSec * orbitSpeed + i * (2.0 * PI / starCount)
                     val orbitRx = baseRadius * (1.30f + (i % 4) * 0.08f + amp * 0.08f)
                     val orbitRy = orbitRx * (0.42f + (i % 2) * 0.25f)
@@ -1159,9 +1164,13 @@ class Daksh3DOrbView @JvmOverloads constructor(
                     val rx = lx * cos(tilt) - ly * sin(tilt)
                     val ry = lx * sin(tilt) + ly * cos(tilt)
 
-                    val twinkle = (0.55 + 0.45 * sin(timeSec * 5.0 + i * 1.3)).toFloat()
+                    val twinkle = if (amp > 0.01f) {
+                        (0.55 + 0.45 * sin(timeSec * 5.0 + i * 1.3)).toFloat()
+                    } else {
+                        0.8f
+                    }
                     val dotColor = if (i % 2 == 0) secondaryColor else primaryColor
-                    stardustPaint.color = withAlpha(dotColor, ((125 + amp * 110) * twinkle).toInt().coerceIn(50, 255))
+                    stardustPaint.color = withAlpha(dotColor, ((115 + amp * 120) * twinkle).toInt().coerceIn(50, 255))
                     canvas.drawCircle(
                         cx + rx.toFloat(),
                         cy + ry.toFloat(),
@@ -1173,20 +1182,21 @@ class Daksh3DOrbView @JvmOverloads constructor(
 
             PersonaPulseStyle.EXTREME_THUNDER -> {
                 specialEffectPaint.pathEffect = null
-                specialEffectPaint.strokeWidth = (1.8f + amp * 1.2f) * density
+                specialEffectPaint.strokeWidth = (1.5f + amp * 1.4f) * density
                 val bolts = if (lowBatteryMode) 2 else 3
+                val jagStrength = (amp * 10.0f) * density
                 for (b in 0 until bolts) {
                     thunderArcPath.reset()
-                    val startAngle = timeSec * 2.8 + b * (2.0 * PI / bolts)
-                    val arcSpan = 0.95 + amp * 0.4
+                    val startAngle = (if (amp > 0.01f) timeSec * 2.8 else timeSec * 0.35) + b * (2.0 * PI / bolts)
+                    val arcSpan = 0.85 + amp * 0.45
                     val segs = 7
                     for (s in 0..segs) {
                         val frac = s.toDouble() / segs
                         val a = startAngle + frac * arcSpan
-                        val jag = if (s == 0 || s == segs) {
+                        val jag = if (s == 0 || s == segs || amp <= 0.01f) {
                             0f
                         } else {
-                            (sin(timeSec * 36.0 + s * 2.9 + b * 4.1) * (4.0f + amp * 8.0f) * density).toFloat()
+                            (sin(timeSec * 36.0 + s * 2.9 + b * 4.1) * jagStrength).toFloat()
                         }
                         val r = baseRadius * (1.36f + amp * 0.1f) + jag
                         val px = cx + (cos(a) * r).toFloat()
@@ -1195,7 +1205,7 @@ class Daksh3DOrbView @JvmOverloads constructor(
                     }
                     specialEffectPaint.color = withAlpha(
                         if (b % 2 == 0) accentColor else secondaryColor,
-                        (145 + amp * 95).toInt().coerceAtMost(250),
+                        (105 + amp * 135).toInt().coerceAtMost(250),
                     )
                     canvas.drawPath(thunderArcPath, specialEffectPaint)
                 }

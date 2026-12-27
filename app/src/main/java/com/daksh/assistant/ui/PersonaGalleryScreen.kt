@@ -276,10 +276,10 @@ private fun PersonaOrbCard(
 
         Spacer(modifier = Modifier.height(6.dp))
 
-        // Live animated 3D Persona Orb
+        // Live 3D Persona Orb (calm when silent, zero idle jitter)
         Daksh3DOrb(
-            mode = if (isSelected) OrbMode.LIVE else OrbMode.IDLE,
-            amplitude = if (isSelected) 0.28f else 0.08f,
+            mode = OrbMode.IDLE,
+            amplitude = 0f,
             persona = persona,
             cinematicDanceEnabled = cinematicOrbDance,
             lowBatteryMode = false,
