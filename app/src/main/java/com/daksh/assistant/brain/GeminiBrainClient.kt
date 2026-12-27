@@ -3,6 +3,7 @@ package com.daksh.assistant.brain
 import android.util.Base64
 import com.daksh.assistant.actions.LocalCommandParser
 import com.daksh.assistant.actions.PendingTaskState
+import com.daksh.assistant.data.ConnectionLogStore
 import com.daksh.assistant.data.GeminiModels
 import com.daksh.assistant.data.PersonaConfig
 import com.daksh.assistant.data.PersonaRegistry
@@ -48,6 +49,47 @@ class GeminiBrainClient(
     private val client: OkHttpClient = defaultHttpClient(),
 ) {
 
+    @Volatile
+    var lastErrorSummary: String? = null
+        private set
+
+    @Volatile
+    var lastErrorHttpCode: Int? = null
+        private set
+
+    @Volatile
+    var lastErrorModel: String? = null
+        private set
+
+    @Volatile
+    var lastErrorSpokenHi: String? = null
+        private set
+
+    private fun clearLastError() {
+        lastErrorSummary = null
+        lastErrorHttpCode = null
+        lastErrorModel = null
+        lastErrorSpokenHi = null
+    }
+
+    private fun recordError(
+        contextLabel: String,
+        model: String,
+        httpCode: Int?,
+        detail: String,
+        latencyMs: Long = 0L,
+    ) {
+        val cleanDetail = detail.replace(Regex("\\s+"), " ").trim().take(240).ifBlank { "Unknown error" }
+        val codePart = httpCode?.let { "HTTP $it" } ?: "ERR"
+        val latencyPart = if (latencyMs > 0L) " (${latencyMs}ms)" else ""
+        val summary = "$model • $codePart$latencyPart: $cleanDetail"
+        lastErrorSummary = summary
+        lastErrorHttpCode = httpCode
+        lastErrorModel = model
+        lastErrorSpokenHi = buildSpokenErrorHi(httpCode, switchingModel = false)
+        ConnectionLogStore.append("$contextLabel FAIL [$summary]")
+    }
+
     fun hasApiKey(): Boolean = prefsManager.getApiKey().trim().isNotEmpty()
 
     suspend fun askDaksh(
@@ -57,6 +99,7 @@ class GeminiBrainClient(
         onStatus: (String) -> Unit,
         onStreamReply: ((String) -> Unit)? = null,
         onSentenceChunk: ((sentence: String, isFirstSentence: Boolean) -> Unit)? = null,
+        onErrorNotice: ((spokenHi: String, logDetail: String) -> Unit)? = null,
         onResult: (DakshAction) -> Unit,
     ) {
         val cleanedInput = userText.trim()
@@ -89,6 +132,7 @@ class GeminiBrainClient(
             return
         }
 
+        clearLastError()
         val promptWithContext = if (screenContextHint.isNotBlank()) {
             "Currently open screen UI elements:\n${screenContextHint.take(900)}\n\nUser command: $cleanedInput"
         } else {
@@ -109,6 +153,7 @@ class GeminiBrainClient(
             onStatus = onStatus,
             onStreamReply = onStreamReply,
             onSentenceChunk = onSentenceChunk,
+            onErrorNotice = onErrorNotice,
             onResult = onResult,
         )
     }
@@ -233,32 +278,67 @@ class GeminiBrainClient(
         val basePayload = buildCustomPayloadJson(systemInstructionText, userText).toString()
         emitStatus(onStatus, STATUS_THINKING)
 
+        clearLastError()
         var rawOutput: String? = null
         var usedModel = ""
+        var lastErrorText = ""
         for ((index, model) in models.withIndex()) {
             val hasNext = index < models.lastIndex
             when (val attempt = executeRawModelWithThinkingFallback(apiKey, model, basePayload)) {
                 is RawAttemptResult.Success -> {
                     rawOutput = attempt.text
                     usedModel = model
+                    clearLastError()
+                    ConnectionLogStore.append("TASK OK $model (${attempt.latencyMs}ms)")
                     break
                 }
 
-                is RawAttemptResult.RateLimited,
-                is RawAttemptResult.ServiceUnavailable,
-                is RawAttemptResult.Timeout,
-                is RawAttemptResult.FallbackableHttpError,
-                -> {
+                is RawAttemptResult.RateLimited -> {
+                    lastErrorText = formatErrorLine(model, attempt.errorCode, attempt.detail, attempt.latencyMs)
+                    recordError("TASK", model, attempt.errorCode, attempt.detail, attempt.latencyMs)
                     if (hasNext) {
+                        ConnectionLogStore.append("TASK switch $model -> ${models[index + 1]} (HTTP 429)")
+                        emitStatus(onStatus, STATUS_RETRYING)
+                    }
+                }
+
+                is RawAttemptResult.ServiceUnavailable -> {
+                    lastErrorText = formatErrorLine(model, attempt.errorCode, attempt.detail, attempt.latencyMs)
+                    recordError("TASK", model, attempt.errorCode, attempt.detail, attempt.latencyMs)
+                    if (hasNext) {
+                        ConnectionLogStore.append("TASK switch $model -> ${models[index + 1]} (HTTP ${attempt.errorCode ?: 503})")
+                        emitStatus(onStatus, STATUS_RETRYING)
+                    }
+                }
+
+                is RawAttemptResult.Timeout -> {
+                    lastErrorText = formatErrorLine(model, attempt.errorCode, attempt.detail, attempt.latencyMs)
+                    recordError("TASK", model, attempt.errorCode, attempt.detail, attempt.latencyMs)
+                    if (hasNext) {
+                        ConnectionLogStore.append("TASK switch $model -> ${models[index + 1]} (timeout)")
+                        emitStatus(onStatus, STATUS_RETRYING)
+                    }
+                }
+
+                is RawAttemptResult.FallbackableHttpError -> {
+                    lastErrorText = formatErrorLine(model, attempt.errorCode, attempt.detail, attempt.latencyMs)
+                    recordError("TASK", model, attempt.errorCode, attempt.detail, attempt.latencyMs)
+                    if (hasNext) {
+                        ConnectionLogStore.append("TASK switch $model -> ${models[index + 1]} (HTTP ${attempt.errorCode})")
                         emitStatus(onStatus, STATUS_RETRYING)
                     }
                 }
 
                 is RawAttemptResult.FatalError -> {
+                    lastErrorText = formatErrorLine(model, attempt.errorCode, attempt.detail, attempt.latencyMs)
+                    recordError("TASK", model, attempt.errorCode, attempt.detail, attempt.latencyMs)
                     rawOutput = null
                     break
                 }
             }
+        }
+        if (rawOutput == null && lastErrorText.isNotBlank()) {
+            ConnectionLogStore.append("TASK all models failed: $lastErrorText")
         }
         if (usedModel.isNotBlank()) {
             withContext(Dispatchers.Main) {
@@ -276,29 +356,49 @@ class GeminiBrainClient(
         onResult: (DakshAction) -> Unit,
     ) {
         emitStatus(onStatus, STATUS_THINKING)
+        clearLastError()
         var finalAction: DakshAction? = null
+        var lastErrorMsg: String? = null
 
         for ((index, model) in models.withIndex()) {
             val hasNext = index < models.lastIndex
             when (val attempt = executeModelRequestWithThinkingFallback(apiKey, model, payloadJson)) {
                 is AttemptResult.Success -> {
+                    clearLastError()
+                    ConnectionLogStore.append("VISION OK $model (${attempt.latencyMs}ms)")
                     finalAction = attempt.action
                     break
                 }
 
-                is AttemptResult.RateLimited,
-                is AttemptResult.ServiceUnavailable,
-                is AttemptResult.Timeout,
-                is AttemptResult.FallbackableHttpError,
-                -> {
-                    if (hasNext) {
-                        emitStatus(onStatus, STATUS_RETRYING)
-                    }
+                is AttemptResult.RateLimited -> {
+                    lastErrorMsg = formatErrorLine(model, attempt.errorCode, attempt.detail, attempt.latencyMs)
+                    recordError("VISION", model, attempt.errorCode, attempt.detail, attempt.latencyMs)
+                    if (hasNext) emitStatus(onStatus, STATUS_RETRYING)
+                }
+
+                is AttemptResult.ServiceUnavailable -> {
+                    lastErrorMsg = formatErrorLine(model, attempt.errorCode, attempt.detail, attempt.latencyMs)
+                    recordError("VISION", model, attempt.errorCode, attempt.detail, attempt.latencyMs)
+                    if (hasNext) emitStatus(onStatus, STATUS_RETRYING)
+                }
+
+                is AttemptResult.Timeout -> {
+                    lastErrorMsg = formatErrorLine(model, attempt.errorCode, attempt.detail, attempt.latencyMs)
+                    recordError("VISION", model, attempt.errorCode, attempt.detail, attempt.latencyMs)
+                    if (hasNext) emitStatus(onStatus, STATUS_RETRYING)
+                }
+
+                is AttemptResult.FallbackableHttpError -> {
+                    lastErrorMsg = formatErrorLine(model, attempt.errorCode, attempt.detail, attempt.latencyMs)
+                    recordError("VISION", model, attempt.errorCode, attempt.detail, attempt.latencyMs)
+                    if (hasNext) emitStatus(onStatus, STATUS_RETRYING)
                 }
 
                 is AttemptResult.FatalError -> {
+                    lastErrorMsg = formatErrorLine(model, attempt.errorCode, attempt.detail, attempt.latencyMs)
+                    recordError("VISION", model, attempt.errorCode, attempt.detail, attempt.latencyMs)
                     finalAction = DakshAction(
-                        replyHi = attempt.messageHi,
+                        replyHi = formatExactErrorHi(model, attempt.errorCode, attempt.detail),
                         action = ACTION_REPLY_ONLY,
                         target = "",
                         needsConfirm = false,
@@ -311,7 +411,11 @@ class GeminiBrainClient(
         emitResult(
             onResult,
             finalAction ?: DakshAction(
-                replyHi = OFFLINE_FRIENDLY_REPLY_HI,
+                replyHi = if (!lastErrorMsg.isNullOrBlank()) {
+                    "API एरर आया है:\n$lastErrorMsg"
+                } else {
+                    OFFLINE_FRIENDLY_REPLY_HI
+                },
                 action = ACTION_REPLY_ONLY,
                 target = "",
                 needsConfirm = false,
@@ -510,6 +614,7 @@ class GeminiBrainClient(
             )
         }.toString()
 
+        clearLastError()
         val models = SmartModelRouter.planTaskModels(
             savedModel = prefsManager.getSelectedModel(),
             kind = SmartModelRouter.RouteKind.QUERY_CLEAN,
@@ -517,7 +622,8 @@ class GeminiBrainClient(
             strictHighQuota = strictHighQuota,
         )
 
-        for (model in models) {
+        for ((index, model) in models.withIndex()) {
+            val hasNext = index < models.lastIndex
             val useThinking = shouldIncludeThinkingConfig(model)
             val payloadWithThinking = preparePayloadForModel(
                 basePayloadJson = basePayload,
@@ -527,20 +633,47 @@ class GeminiBrainClient(
             var attempt = executeHelperPost(apiKey, model, payloadWithThinking)
             if (useThinking && attempt.code == HTTP_BAD_REQUEST) {
                 markThinkingConfigUnsupported(model)
+                ConnectionLogStore.append("ROUTER $model HTTP 400 with thinkingConfig -> retrying plain")
                 attempt = executeHelperPost(apiKey, model, basePayload)
             }
             if (attempt.code in 200..299) {
+                val embeddedErr = extractApiError(attempt.body)
+                if (embeddedErr.isNotBlank()) {
+                    recordError("ROUTER", model, attempt.code, embeddedErr, attempt.latencyMs)
+                    if (hasNext) {
+                        ConnectionLogStore.append("ROUTER switch $model -> ${models[index + 1]} (embedded error)")
+                    }
+                    continue
+                }
                 val rawText = extractCandidateText(attempt.body).trim()
                 val parsed = parseOnlineCommandDecision(rawText)
                 if (parsed != null) {
+                    clearLastError()
+                    ConnectionLogStore.append("ROUTER OK $model HTTP ${attempt.code} (${attempt.latencyMs}ms) -> ${parsed.intent}")
                     withContext(Dispatchers.Main) {
                         onModelUsed?.invoke(SmartModelRouter.shortModelTag(model))
                     }
                     return@withContext parsed
                 }
+                recordError(
+                    contextLabel = "ROUTER",
+                    model = model,
+                    httpCode = attempt.code,
+                    detail = "Invalid/empty JSON: ${rawText.take(120)}",
+                    latencyMs = attempt.latencyMs,
+                )
+            } else {
+                val errDetail = extractApiError(attempt.body)
+                    .ifBlank { attempt.body.take(180) }
+                    .ifBlank { "HTTP ${attempt.code} failure" }
+                recordError("ROUTER", model, attempt.code.takeIf { it > 0 }, errDetail, attempt.latencyMs)
+                if (attempt.code == HTTP_UNAUTHORIZED || attempt.code == HTTP_FORBIDDEN) {
+                    return@withContext null
+                }
             }
-            if (attempt.code == HTTP_UNAUTHORIZED || attempt.code == HTTP_FORBIDDEN) {
-                return@withContext null
+            if (hasNext) {
+                val reason = attempt.code.takeIf { it > 0 }?.let { "HTTP $it" } ?: "ERR/Timeout"
+                ConnectionLogStore.append("ROUTER switch $model -> ${models[index + 1]} ($reason)")
             }
         }
         null
@@ -694,20 +827,35 @@ class GeminiBrainClient(
         model: String,
         payloadJson: String,
     ): HelperHttpResponse {
-        val url = "$BASE_URL/v1beta/models/$model:generateContent?key=$apiKey"
+        val startMs = System.currentTimeMillis()
+        val url = "$BASE_URL/v1beta/models/$model:generateContent"
         val request = Request.Builder()
             .url(url)
+            .addHeader("Content-Type", "application/json")
+            .addHeader("x-goog-api-key", apiKey)
             .post(payloadJson.toRequestBody(JSON_MEDIA_TYPE))
             .build()
         return try {
             client.newCall(request).execute().use { response ->
+                val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
                 HelperHttpResponse(
                     code = response.code,
                     body = response.body?.string().orEmpty(),
+                    latencyMs = latency,
                 )
             }
-        } catch (_: Exception) {
-            HelperHttpResponse(code = -1, body = "")
+        } catch (ste: SocketTimeoutException) {
+            val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            HelperHttpResponse(code = -1, body = "Timeout: ${ste.localizedMessage ?: "No response"}", latencyMs = latency)
+        } catch (iio: InterruptedIOException) {
+            val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            HelperHttpResponse(code = -1, body = "Timeout: ${iio.localizedMessage ?: "Interrupted"}", latencyMs = latency)
+        } catch (ioe: IOException) {
+            val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            HelperHttpResponse(code = -1, body = "IOError: ${ioe.localizedMessage ?: "Network error"}", latencyMs = latency)
+        } catch (e: Exception) {
+            val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            HelperHttpResponse(code = -1, body = "${e.javaClass.simpleName}: ${e.localizedMessage ?: "Error"}", latencyMs = latency)
         }
     }
 
@@ -733,6 +881,7 @@ class GeminiBrainClient(
     private data class HelperHttpResponse(
         val code: Int,
         val body: String,
+        val latencyMs: Long = 0L,
     )
 
     private suspend fun runStreamingWithFallback(
@@ -743,61 +892,145 @@ class GeminiBrainClient(
         onStatus: (String) -> Unit,
         onStreamReply: ((String) -> Unit)?,
         onSentenceChunk: ((sentence: String, isFirstSentence: Boolean) -> Unit)?,
+        onErrorNotice: ((spokenHi: String, logDetail: String) -> Unit)?,
         onResult: (DakshAction) -> Unit,
     ) {
         emitStatus(onStatus, STATUS_THINKING)
         var finalAction: DakshAction? = null
+        var lastErrorLine: String? = null
+        var lastErrorCode: Int? = null
+        var lastErrorModel: String? = null
+        var lastErrorDetail = ""
+        var spokeRateLimitNotice = false
 
         for ((index, model) in models.withIndex()) {
             val hasNext = index < models.lastIndex
-            val attempt = executeStreamingWithThinkingFallback(
+            val streamAttempt = executeStreamingWithThinkingFallback(
                 apiKey = apiKey,
                 model = model,
                 basePayloadJson = payloadJson,
                 onStreamReply = onStreamReply,
                 onSentenceChunk = onSentenceChunk,
             )
-            when (attempt) {
+
+            if (streamAttempt is AttemptResult.Success) {
+                clearLastError()
+                ConnectionLogStore.append("SSE OK $model (${streamAttempt.latencyMs}ms)")
+                finalAction = streamAttempt.action
+                break
+            }
+
+            if (streamAttempt is AttemptResult.FatalError) {
+                lastErrorCode = streamAttempt.errorCode
+                lastErrorModel = model
+                lastErrorDetail = streamAttempt.detail
+                lastErrorLine = formatErrorLine(model, streamAttempt.errorCode, streamAttempt.detail, streamAttempt.latencyMs)
+                recordError("SSE", model, streamAttempt.errorCode, streamAttempt.detail, streamAttempt.latencyMs)
+                finalAction = DakshAction(
+                    replyHi = formatExactErrorHi(model, streamAttempt.errorCode, streamAttempt.detail),
+                    action = ACTION_REPLY_ONLY,
+                    target = "",
+                    needsConfirm = false,
+                )
+                break
+            }
+
+            // Streaming failed/timed out/empty -> fall back to non-streaming generateContent on the SAME model first
+            val streamErrCode = streamAttempt.errorCodeOrNull()
+            val streamErrDetail = streamAttempt.detailOrEmpty()
+            val streamLatency = streamAttempt.latencyOrZero()
+            lastErrorCode = streamErrCode
+            lastErrorModel = model
+            lastErrorDetail = streamErrDetail
+            lastErrorLine = formatErrorLine(model, streamErrCode, streamErrDetail, streamLatency)
+            ConnectionLogStore.append(
+                "SSE FAIL $model (${streamErrCode?.let { "HTTP $it" } ?: "timeout"} ${streamLatency}ms): $streamErrDetail -> fallback generateContent",
+            )
+
+            if (streamErrCode == HTTP_TOO_MANY_REQUESTS) {
+                // Skip redundant non-streaming hit on same rate-limited model, move straight to next model
+                recordError("SSE", model, streamErrCode, streamErrDetail, streamLatency)
+                if (hasNext) {
+                    ConnectionLogStore.append("CHAT switch $model -> ${models[index + 1]} (HTTP 429)")
+                    if (!spokeRateLimitNotice) {
+                        spokeRateLimitNotice = true
+                        val spoken = buildSpokenErrorHi(HTTP_TOO_MANY_REQUESTS, switchingModel = true)
+                        withContext(Dispatchers.Main) {
+                            onErrorNotice?.invoke(spoken, lastErrorLine.orEmpty())
+                        }
+                    }
+                    emitStatus(onStatus, STATUS_RETRYING)
+                }
+                continue
+            }
+
+            val syncAttempt = executeModelRequestWithThinkingFallback(
+                apiKey = apiKey,
+                model = model,
+                basePayloadJson = payloadJson,
+            )
+            when (syncAttempt) {
                 is AttemptResult.Success -> {
-                    finalAction = attempt.action
+                    clearLastError()
+                    ConnectionLogStore.append("REST OK $model (${syncAttempt.latencyMs}ms) [stream fallback]")
+                    finalAction = syncAttempt.action
                     break
                 }
 
-                is AttemptResult.RateLimited,
-                is AttemptResult.ServiceUnavailable,
-                is AttemptResult.Timeout,
-                is AttemptResult.FallbackableHttpError,
-                -> {
-                    if (hasNext) {
-                        emitStatus(onStatus, STATUS_RETRYING)
-                    }
-                }
-
                 is AttemptResult.FatalError -> {
+                    lastErrorCode = syncAttempt.errorCode
+                    lastErrorModel = model
+                    lastErrorDetail = syncAttempt.detail
+                    lastErrorLine = formatErrorLine(model, syncAttempt.errorCode, syncAttempt.detail, syncAttempt.latencyMs)
+                    recordError("REST", model, syncAttempt.errorCode, syncAttempt.detail, syncAttempt.latencyMs)
                     finalAction = DakshAction(
-                        replyHi = if (fallbackReplyHi != OFFLINE_FRIENDLY_REPLY_HI) {
-                            fallbackReplyHi
-                        } else {
-                            attempt.messageHi
-                        },
+                        replyHi = formatExactErrorHi(model, syncAttempt.errorCode, syncAttempt.detail),
                         action = ACTION_REPLY_ONLY,
                         target = "",
                         needsConfirm = false,
                     )
                     break
                 }
+
+                else -> {
+                    val syncCode = syncAttempt.errorCodeOrNull()
+                    val syncDetail = syncAttempt.detailOrEmpty()
+                    val syncLatency = syncAttempt.latencyOrZero()
+                    lastErrorCode = syncCode
+                    lastErrorModel = model
+                    lastErrorDetail = syncDetail
+                    lastErrorLine = formatErrorLine(model, syncCode, syncDetail, syncLatency)
+                    recordError("REST", model, syncCode, syncDetail, syncLatency)
+                    if (hasNext) {
+                        val reason = syncCode?.let { "HTTP $it" } ?: "timeout/err"
+                        ConnectionLogStore.append("CHAT switch $model -> ${models[index + 1]} ($reason)")
+                        if (syncCode == HTTP_TOO_MANY_REQUESTS && !spokeRateLimitNotice) {
+                            spokeRateLimitNotice = true
+                            val spoken = buildSpokenErrorHi(HTTP_TOO_MANY_REQUESTS, switchingModel = true)
+                            withContext(Dispatchers.Main) {
+                                onErrorNotice?.invoke(spoken, lastErrorLine.orEmpty())
+                            }
+                        }
+                        emitStatus(onStatus, STATUS_RETRYING)
+                    }
+                }
             }
         }
 
-        emitResult(
-            onResult,
-            finalAction ?: DakshAction(
-                replyHi = fallbackReplyHi,
+        val resolvedAction = finalAction ?: run {
+            val errorReply = if (!lastErrorModel.isNullOrBlank()) {
+                formatExactErrorHi(lastErrorModel, lastErrorCode, lastErrorDetail)
+            } else {
+                fallbackReplyHi
+            }
+            DakshAction(
+                replyHi = errorReply,
                 action = ACTION_REPLY_ONLY,
                 target = "",
                 needsConfirm = false,
-            ),
-        )
+            )
+        }
+        emitResult(onResult, resolvedAction)
     }
 
     private suspend fun executeStreamingWithThinkingFallback(
@@ -825,6 +1058,7 @@ class GeminiBrainClient(
             firstAttempt.errorCode == HTTP_BAD_REQUEST
         ) {
             markThinkingConfigUnsupported(model)
+            ConnectionLogStore.append("SSE $model HTTP 400 with thinkingConfig -> retrying plain")
             val cleanPayload = preparePayloadForModel(
                 basePayloadJson = basePayloadJson,
                 model = model,
@@ -848,6 +1082,7 @@ class GeminiBrainClient(
         onStreamReply: ((String) -> Unit)?,
         onSentenceChunk: ((sentence: String, isFirstSentence: Boolean) -> Unit)?,
     ): AttemptResult = withContext(Dispatchers.IO) {
+        val startMs = System.currentTimeMillis()
         val url = "$BASE_URL/v1beta/models/$model:streamGenerateContent?alt=sse"
         val requestBody = payloadJson.toRequestBody(JSON_MEDIA_TYPE)
 
@@ -861,25 +1096,27 @@ class GeminiBrainClient(
 
         var anyTextReceived = false
         try {
-            client.newCall(request).execute().use { response ->
-                when {
-                    response.code == HTTP_TOO_MANY_REQUESTS -> return@withContext AttemptResult.RateLimited
-                    response.code == HTTP_SERVICE_UNAVAILABLE -> return@withContext AttemptResult.ServiceUnavailable
-                    response.code == HTTP_REQUEST_TIMEOUT || response.code == HTTP_GATEWAY_TIMEOUT ->
-                        return@withContext AttemptResult.Timeout
-                    response.code == HTTP_BAD_REQUEST || response.code == HTTP_NOT_FOUND ->
-                        return@withContext AttemptResult.FallbackableHttpError(response.code)
-                    response.code == HTTP_UNAUTHORIZED || response.code == HTTP_FORBIDDEN ->
-                        return@withContext AttemptResult.FatalError(
-                            errorCode = response.code,
-                            messageHi = OFFLINE_FRIENDLY_REPLY_HI,
-                        )
-                    !response.isSuccessful -> return@withContext AttemptResult.FallbackableHttpError(response.code)
+            streamingClient.newCall(request).execute().use { response ->
+                val latencySoFar = { (System.currentTimeMillis() - startMs).coerceAtLeast(0L) }
+                if (!response.isSuccessful) {
+                    val errBody = response.body?.string().orEmpty()
+                    val detail = extractApiError(errBody)
+                        .ifBlank { errBody.replace(Regex("\\s+"), " ").trim().take(220) }
+                        .ifBlank { response.message.ifBlank { "HTTP ${response.code}" } }
+                    val elapsed = latencySoFar()
+                    return@withContext when (response.code) {
+                        HTTP_TOO_MANY_REQUESTS -> AttemptResult.RateLimited(response.code, detail, elapsed)
+                        HTTP_SERVICE_UNAVAILABLE -> AttemptResult.ServiceUnavailable(response.code, detail, elapsed)
+                        HTTP_REQUEST_TIMEOUT, HTTP_GATEWAY_TIMEOUT -> AttemptResult.Timeout(response.code, detail, elapsed)
+                        HTTP_UNAUTHORIZED, HTTP_FORBIDDEN -> AttemptResult.FatalError(response.code, detail, elapsed)
+                        else -> AttemptResult.FallbackableHttpError(response.code, detail, elapsed)
+                    }
                 }
 
                 val source = response.body?.source()
-                    ?: return@withContext AttemptResult.Timeout
+                    ?: return@withContext AttemptResult.Timeout(response.code, "Empty response stream body", latencySoFar())
                 val rawAccumulated = StringBuilder()
+                val nonSseBuffer = StringBuilder()
                 var lastStreamedReply = ""
                 var emittedSentenceOffset = 0
                 var emittedSentenceCount = 0
@@ -888,9 +1125,27 @@ class GeminiBrainClient(
                     currentCoroutineContext().ensureActive()
                     val line = source.readUtf8Line() ?: break
                     val trimmedLine = line.trim()
-                    if (!trimmedLine.startsWith("data:")) continue
+                    if (trimmedLine.isEmpty()) continue
+                    if (!trimmedLine.startsWith("data:")) {
+                        if (nonSseBuffer.length < 1500) {
+                            nonSseBuffer.append(trimmedLine).append('\n')
+                        }
+                        continue
+                    }
                     val eventJson = trimmedLine.removePrefix("data:").trim()
                     if (eventJson.isEmpty() || eventJson == "[DONE]") continue
+
+                    val eventError = extractApiError(eventJson)
+                    if (eventError.isNotBlank()) {
+                        val eventErrCode = extractApiErrorCode(eventJson) ?: response.code
+                        val elapsed = latencySoFar()
+                        return@withContext when (eventErrCode) {
+                            HTTP_TOO_MANY_REQUESTS -> AttemptResult.RateLimited(eventErrCode, eventError, elapsed)
+                            HTTP_SERVICE_UNAVAILABLE -> AttemptResult.ServiceUnavailable(eventErrCode, eventError, elapsed)
+                            HTTP_UNAUTHORIZED, HTTP_FORBIDDEN -> AttemptResult.FatalError(eventErrCode, eventError, elapsed)
+                            else -> AttemptResult.FallbackableHttpError(eventErrCode, eventError, elapsed)
+                        }
+                    }
 
                     val delta = extractCandidateTextRaw(eventJson)
                     if (delta.isEmpty()) continue
@@ -930,12 +1185,47 @@ class GeminiBrainClient(
                     }
                 }
 
+                val elapsed = latencySoFar()
                 val fullRaw = rawAccumulated.toString()
                 if (fullRaw.isBlank()) {
-                    return@withContext AttemptResult.Timeout
+                    val nonSse = nonSseBuffer.toString().trim()
+                    if (nonSse.isNotEmpty()) {
+                        val embeddedError = extractApiError(nonSse)
+                        if (embeddedError.isNotBlank()) {
+                            val errCode = extractApiErrorCode(nonSse) ?: response.code
+                            return@withContext when (errCode) {
+                                HTTP_TOO_MANY_REQUESTS -> AttemptResult.RateLimited(errCode, embeddedError, elapsed)
+                                HTTP_SERVICE_UNAVAILABLE -> AttemptResult.ServiceUnavailable(errCode, embeddedError, elapsed)
+                                HTTP_UNAUTHORIZED, HTTP_FORBIDDEN -> AttemptResult.FatalError(errCode, embeddedError, elapsed)
+                                else -> AttemptResult.FallbackableHttpError(errCode, embeddedError, elapsed)
+                            }
+                        }
+                        // Non-SSE JSON response returned on HTTP 200
+                        val candidateFallback = extractCandidateText(nonSse)
+                        if (candidateFallback.isNotBlank()) {
+                            return@withContext AttemptResult.Success(parseDakshAction(candidateFallback), elapsed)
+                        }
+                        return@withContext AttemptResult.FallbackableHttpError(
+                            errorCode = response.code,
+                            detail = "Non-SSE body: ${nonSse.take(160)}",
+                            latencyMs = elapsed,
+                        )
+                    }
+                    return@withContext AttemptResult.FallbackableHttpError(
+                        errorCode = response.code,
+                        detail = "Empty SSE response from $model",
+                        latencyMs = elapsed,
+                    )
                 }
 
                 val parsedAction = parseDakshAction(fullRaw)
+                if (parsedAction.replyHi.isBlank()) {
+                    return@withContext AttemptResult.FallbackableHttpError(
+                        errorCode = response.code,
+                        detail = "Parsed empty reply from $model",
+                        latencyMs = elapsed,
+                    )
+                }
                 // Flush any remaining unspoken trailing slice for REPLY_ONLY streams (clean TTS only, UI keeps markdown)
                 if (onSentenceChunk != null &&
                     parsedAction.action == ACTION_REPLY_ONLY &&
@@ -949,18 +1239,27 @@ class GeminiBrainClient(
                         }
                     }
                 }
-                AttemptResult.Success(parsedAction)
+                AttemptResult.Success(parsedAction, elapsed)
             }
         } catch (ce: CancellationException) {
             throw ce
-        } catch (_: SocketTimeoutException) {
-            AttemptResult.Timeout
-        } catch (_: InterruptedIOException) {
-            AttemptResult.Timeout
-        } catch (_: IOException) {
-            AttemptResult.Timeout
-        } catch (_: Exception) {
-            if (anyTextReceived) AttemptResult.Timeout else AttemptResult.FallbackableHttpError(-1)
+        } catch (ste: SocketTimeoutException) {
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            AttemptResult.Timeout(null, "Timeout: ${ste.localizedMessage ?: "SSE read timeout (>6s)"}", elapsed)
+        } catch (iio: InterruptedIOException) {
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            AttemptResult.Timeout(null, "Timeout: ${iio.localizedMessage ?: "SSE interrupted/timed out"}", elapsed)
+        } catch (ioe: IOException) {
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            AttemptResult.Timeout(null, "IOError: ${ioe.localizedMessage ?: "Network error"}", elapsed)
+        } catch (e: Exception) {
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            val detail = "${e.javaClass.simpleName}: ${e.localizedMessage ?: "Stream parse error"}"
+            if (anyTextReceived) {
+                AttemptResult.Timeout(null, detail, elapsed)
+            } else {
+                AttemptResult.FallbackableHttpError(-1, detail, elapsed)
+            }
         }
     }
 
@@ -981,6 +1280,7 @@ class GeminiBrainClient(
             firstAttempt.errorCode == HTTP_BAD_REQUEST
         ) {
             markThinkingConfigUnsupported(model)
+            ConnectionLogStore.append("REST $model HTTP 400 with thinkingConfig -> retrying plain")
             val cleanPayload = preparePayloadForModel(
                 basePayloadJson = basePayloadJson,
                 model = model,
@@ -996,6 +1296,7 @@ class GeminiBrainClient(
         model: String,
         payloadJson: String,
     ): AttemptResult = withContext(Dispatchers.IO) {
+        val startMs = System.currentTimeMillis()
         val url = "$BASE_URL/v1beta/models/$model:generateContent"
         val requestBody = payloadJson.toRequestBody(JSON_MEDIA_TYPE)
 
@@ -1008,42 +1309,64 @@ class GeminiBrainClient(
 
         try {
             client.newCall(request).execute().use { response ->
+                val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
                 val rawBody = response.body?.string().orEmpty()
-                when {
-                    response.code == HTTP_TOO_MANY_REQUESTS -> AttemptResult.RateLimited
-                    response.code == HTTP_SERVICE_UNAVAILABLE -> AttemptResult.ServiceUnavailable
-                    response.code == HTTP_REQUEST_TIMEOUT || response.code == HTTP_GATEWAY_TIMEOUT ->
-                        AttemptResult.Timeout
-
-                    response.isSuccessful -> {
-                        val candidateText = extractCandidateText(rawBody)
-                        val action = parseDakshAction(candidateText)
-                        AttemptResult.Success(action)
+                if (!response.isSuccessful) {
+                    val detail = extractApiError(rawBody)
+                        .ifBlank { rawBody.replace(Regex("\\s+"), " ").trim().take(220) }
+                        .ifBlank { response.message.ifBlank { "HTTP ${response.code}" } }
+                    return@withContext when (response.code) {
+                        HTTP_TOO_MANY_REQUESTS -> AttemptResult.RateLimited(response.code, detail, elapsed)
+                        HTTP_SERVICE_UNAVAILABLE -> AttemptResult.ServiceUnavailable(response.code, detail, elapsed)
+                        HTTP_REQUEST_TIMEOUT, HTTP_GATEWAY_TIMEOUT -> AttemptResult.Timeout(response.code, detail, elapsed)
+                        HTTP_UNAUTHORIZED, HTTP_FORBIDDEN -> AttemptResult.FatalError(response.code, detail, elapsed)
+                        else -> AttemptResult.FallbackableHttpError(response.code, detail, elapsed)
                     }
-
-                    response.code == HTTP_BAD_REQUEST || response.code == HTTP_NOT_FOUND ->
-                        AttemptResult.FallbackableHttpError(response.code)
-
-                    response.code == HTTP_UNAUTHORIZED || response.code == HTTP_FORBIDDEN -> {
-                        AttemptResult.FatalError(
-                            errorCode = response.code,
-                            messageHi = OFFLINE_FRIENDLY_REPLY_HI,
-                        )
-                    }
-
-                    else -> AttemptResult.FallbackableHttpError(response.code)
                 }
+
+                val embeddedError = extractApiError(rawBody)
+                if (embeddedError.isNotBlank()) {
+                    val errCode = extractApiErrorCode(rawBody) ?: response.code
+                    return@withContext when (errCode) {
+                        HTTP_TOO_MANY_REQUESTS -> AttemptResult.RateLimited(errCode, embeddedError, elapsed)
+                        HTTP_SERVICE_UNAVAILABLE -> AttemptResult.ServiceUnavailable(errCode, embeddedError, elapsed)
+                        HTTP_UNAUTHORIZED, HTTP_FORBIDDEN -> AttemptResult.FatalError(errCode, embeddedError, elapsed)
+                        else -> AttemptResult.FallbackableHttpError(errCode, embeddedError, elapsed)
+                    }
+                }
+
+                val candidateText = extractCandidateText(rawBody)
+                if (candidateText.isBlank()) {
+                    return@withContext AttemptResult.FallbackableHttpError(
+                        errorCode = response.code,
+                        detail = "Empty candidate text from $model",
+                        latencyMs = elapsed,
+                    )
+                }
+                val action = parseDakshAction(candidateText)
+                if (action.replyHi.isBlank()) {
+                    return@withContext AttemptResult.FallbackableHttpError(
+                        errorCode = response.code,
+                        detail = "Parsed empty reply from $model",
+                        latencyMs = elapsed,
+                    )
+                }
+                AttemptResult.Success(action, elapsed)
             }
         } catch (ce: CancellationException) {
             throw ce
-        } catch (_: SocketTimeoutException) {
-            AttemptResult.Timeout
-        } catch (_: InterruptedIOException) {
-            AttemptResult.Timeout
-        } catch (_: IOException) {
-            AttemptResult.Timeout
-        } catch (_: Exception) {
-            AttemptResult.FallbackableHttpError(-1)
+        } catch (ste: SocketTimeoutException) {
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            AttemptResult.Timeout(null, "Timeout: ${ste.localizedMessage ?: "Request timed out"}", elapsed)
+        } catch (iio: InterruptedIOException) {
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            AttemptResult.Timeout(null, "Timeout: ${iio.localizedMessage ?: "Request interrupted"}", elapsed)
+        } catch (ioe: IOException) {
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            AttemptResult.Timeout(null, "IOError: ${ioe.localizedMessage ?: "Network error"}", elapsed)
+        } catch (e: Exception) {
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            AttemptResult.FallbackableHttpError(-1, "${e.javaClass.simpleName}: ${e.localizedMessage ?: "Error"}", elapsed)
         }
     }
 
@@ -1108,6 +1431,7 @@ class GeminiBrainClient(
         model: String,
         payloadJson: String,
     ): RawAttemptResult = withContext(Dispatchers.IO) {
+        val startMs = System.currentTimeMillis()
         val url = "$BASE_URL/v1beta/models/$model:generateContent"
         val requestBody = payloadJson.toRequestBody(JSON_MEDIA_TYPE)
 
@@ -1120,30 +1444,50 @@ class GeminiBrainClient(
 
         try {
             client.newCall(request).execute().use { response ->
+                val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
                 val rawBody = response.body?.string().orEmpty()
-                when {
-                    response.code == HTTP_TOO_MANY_REQUESTS -> RawAttemptResult.RateLimited
-                    response.code == HTTP_SERVICE_UNAVAILABLE -> RawAttemptResult.ServiceUnavailable
-                    response.code == HTTP_REQUEST_TIMEOUT || response.code == HTTP_GATEWAY_TIMEOUT ->
-                        RawAttemptResult.Timeout
-                    response.isSuccessful -> RawAttemptResult.Success(extractCandidateText(rawBody))
-                    response.code == HTTP_BAD_REQUEST || response.code == HTTP_NOT_FOUND ->
-                        RawAttemptResult.FallbackableHttpError(response.code)
-                    response.code == HTTP_UNAUTHORIZED || response.code == HTTP_FORBIDDEN ->
-                        RawAttemptResult.FatalError
-                    else -> RawAttemptResult.FallbackableHttpError(response.code)
+                if (!response.isSuccessful) {
+                    val detail = extractApiError(rawBody)
+                        .ifBlank { rawBody.replace(Regex("\\s+"), " ").trim().take(220) }
+                        .ifBlank { response.message.ifBlank { "HTTP ${response.code}" } }
+                    return@withContext when (response.code) {
+                        HTTP_TOO_MANY_REQUESTS -> RawAttemptResult.RateLimited(response.code, detail, elapsed)
+                        HTTP_SERVICE_UNAVAILABLE -> RawAttemptResult.ServiceUnavailable(response.code, detail, elapsed)
+                        HTTP_REQUEST_TIMEOUT, HTTP_GATEWAY_TIMEOUT -> RawAttemptResult.Timeout(response.code, detail, elapsed)
+                        HTTP_UNAUTHORIZED, HTTP_FORBIDDEN -> RawAttemptResult.FatalError(response.code, detail, elapsed)
+                        else -> RawAttemptResult.FallbackableHttpError(response.code, detail, elapsed)
+                    }
                 }
+                val embeddedError = extractApiError(rawBody)
+                if (embeddedError.isNotBlank()) {
+                    val errCode = extractApiErrorCode(rawBody) ?: response.code
+                    return@withContext when (errCode) {
+                        HTTP_TOO_MANY_REQUESTS -> RawAttemptResult.RateLimited(errCode, embeddedError, elapsed)
+                        HTTP_SERVICE_UNAVAILABLE -> RawAttemptResult.ServiceUnavailable(errCode, embeddedError, elapsed)
+                        HTTP_UNAUTHORIZED, HTTP_FORBIDDEN -> RawAttemptResult.FatalError(errCode, embeddedError, elapsed)
+                        else -> RawAttemptResult.FallbackableHttpError(errCode, embeddedError, elapsed)
+                    }
+                }
+                val extracted = extractCandidateText(rawBody)
+                if (extracted.isBlank()) {
+                    return@withContext RawAttemptResult.FallbackableHttpError(response.code, "Empty candidate text from $model", elapsed)
+                }
+                RawAttemptResult.Success(extracted, elapsed)
             }
         } catch (ce: CancellationException) {
             throw ce
-        } catch (_: SocketTimeoutException) {
-            RawAttemptResult.Timeout
-        } catch (_: InterruptedIOException) {
-            RawAttemptResult.Timeout
-        } catch (_: IOException) {
-            RawAttemptResult.Timeout
-        } catch (_: Exception) {
-            RawAttemptResult.FallbackableHttpError(-1)
+        } catch (ste: SocketTimeoutException) {
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            RawAttemptResult.Timeout(null, "Timeout: ${ste.localizedMessage ?: "Request timed out"}", elapsed)
+        } catch (iio: InterruptedIOException) {
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            RawAttemptResult.Timeout(null, "Timeout: ${iio.localizedMessage ?: "Request interrupted"}", elapsed)
+        } catch (ioe: IOException) {
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            RawAttemptResult.Timeout(null, "IOError: ${ioe.localizedMessage ?: "Network error"}", elapsed)
+        } catch (e: Exception) {
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            RawAttemptResult.FallbackableHttpError(-1, "${e.javaClass.simpleName}: ${e.localizedMessage ?: "Error"}", elapsed)
         }
     }
 
@@ -1206,12 +1550,12 @@ class GeminiBrainClient(
     }
 
     private sealed interface RawAttemptResult {
-        data class Success(val text: String) : RawAttemptResult
-        data object RateLimited : RawAttemptResult
-        data object ServiceUnavailable : RawAttemptResult
-        data object Timeout : RawAttemptResult
-        data class FallbackableHttpError(val errorCode: Int) : RawAttemptResult
-        data object FatalError : RawAttemptResult
+        data class Success(val text: String, val latencyMs: Long = 0L) : RawAttemptResult
+        data class RateLimited(val errorCode: Int? = HTTP_TOO_MANY_REQUESTS, val detail: String = "Rate limited", val latencyMs: Long = 0L) : RawAttemptResult
+        data class ServiceUnavailable(val errorCode: Int? = HTTP_SERVICE_UNAVAILABLE, val detail: String = "Service unavailable", val latencyMs: Long = 0L) : RawAttemptResult
+        data class Timeout(val errorCode: Int? = null, val detail: String = "Request timeout", val latencyMs: Long = 0L) : RawAttemptResult
+        data class FallbackableHttpError(val errorCode: Int, val detail: String = "", val latencyMs: Long = 0L) : RawAttemptResult
+        data class FatalError(val errorCode: Int? = null, val detail: String = "Unauthorized/Forbidden", val latencyMs: Long = 0L) : RawAttemptResult
     }
 
     private fun buildImagePayloadJson(prompt: String, jpegBytes: ByteArray): JSONObject {
@@ -1492,10 +1836,36 @@ class GeminiBrainClient(
     private fun extractApiError(rawJson: String): String {
         if (rawJson.isBlank()) return ""
         return try {
-            JSONObject(rawJson).optJSONObject("error")?.optString("message", "").orEmpty()
+            val root = JSONObject(rawJson)
+            val err = root.optJSONObject("error") ?: return ""
+            val status = err.optString("status", "").trim()
+            val message = err.optString("message", "").trim()
+            when {
+                status.isNotBlank() && message.isNotBlank() -> "$status: $message"
+                message.isNotBlank() -> message
+                status.isNotBlank() -> status
+                else -> err.toString().take(220)
+            }
         } catch (_: Exception) {
             ""
         }
+    }
+
+    private fun extractApiErrorCode(rawJson: String): Int? {
+        if (rawJson.isBlank()) return null
+        return try {
+            val code = JSONObject(rawJson).optJSONObject("error")?.optInt("code", -1) ?: -1
+            if (code > 0) code else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun formatErrorLine(model: String, httpCode: Int?, detail: String, latencyMs: Long): String {
+        val codeText = httpCode?.let { "HTTP $it" } ?: "Timeout/Network"
+        val latText = if (latencyMs > 0L) " (${latencyMs}ms)" else ""
+        val shortDetail = detail.replace(Regex("\\s+"), " ").trim().take(200).ifBlank { "Request failed" }
+        return "$model • $codeText$latText\n$shortDetail"
     }
 
     private suspend fun emitStatus(onStatus: (String) -> Unit, status: String) {
@@ -1511,12 +1881,39 @@ class GeminiBrainClient(
     }
 
     private sealed interface AttemptResult {
-        data class Success(val action: DakshAction) : AttemptResult
-        data object RateLimited : AttemptResult
-        data object ServiceUnavailable : AttemptResult
-        data object Timeout : AttemptResult
-        data class FallbackableHttpError(val errorCode: Int) : AttemptResult
-        data class FatalError(val errorCode: Int?, val messageHi: String) : AttemptResult
+        data class Success(val action: DakshAction, val latencyMs: Long = 0L) : AttemptResult
+        data class RateLimited(val errorCode: Int? = HTTP_TOO_MANY_REQUESTS, val detail: String = "Rate limited", val latencyMs: Long = 0L) : AttemptResult
+        data class ServiceUnavailable(val errorCode: Int? = HTTP_SERVICE_UNAVAILABLE, val detail: String = "Service unavailable", val latencyMs: Long = 0L) : AttemptResult
+        data class Timeout(val errorCode: Int? = null, val detail: String = "Request timeout", val latencyMs: Long = 0L) : AttemptResult
+        data class FallbackableHttpError(val errorCode: Int, val detail: String = "", val latencyMs: Long = 0L) : AttemptResult
+        data class FatalError(val errorCode: Int?, val detail: String = "Unauthorized/Forbidden", val latencyMs: Long = 0L) : AttemptResult
+
+        fun errorCodeOrNull(): Int? = when (this) {
+            is RateLimited -> errorCode
+            is ServiceUnavailable -> errorCode
+            is Timeout -> errorCode
+            is FallbackableHttpError -> errorCode
+            is FatalError -> errorCode
+            is Success -> null
+        }
+
+        fun detailOrEmpty(): String = when (this) {
+            is RateLimited -> detail
+            is ServiceUnavailable -> detail
+            is Timeout -> detail
+            is FallbackableHttpError -> detail
+            is FatalError -> detail
+            is Success -> ""
+        }
+
+        fun latencyOrZero(): Long = when (this) {
+            is Success -> latencyMs
+            is RateLimited -> latencyMs
+            is ServiceUnavailable -> latencyMs
+            is Timeout -> latencyMs
+            is FallbackableHttpError -> latencyMs
+            is FatalError -> latencyMs
+        }
     }
 
     companion object {
@@ -1715,10 +2112,42 @@ class GeminiBrainClient(
                 "{\"reply_hi\":\"...\",\"action\":\"REPLY_ONLY|CALL|MAPS|CHROME|CAMERA_VISION|APP_TASK|ASK_CONFIRM\",\"target\":\"...\",\"needs_confirm\":false}"
         }
 
+        fun formatExactErrorHi(model: String?, httpCode: Int?, detail: String): String {
+            val safeModel = model?.ifBlank { "Gemini" } ?: "Gemini"
+            val codeLabel = httpCode?.let { "HTTP $it" } ?: "Timeout/Network"
+            val cleanDetail = detail.replace(Regex("\\s+"), " ").trim().take(200).ifBlank { "No details" }
+            val shortHi = buildSpokenErrorHi(httpCode, switchingModel = false)
+            return "$shortHi\n[$safeModel • $codeLabel]\n$cleanDetail"
+        }
+
+        fun buildSpokenErrorHi(httpCode: Int?, switchingModel: Boolean): String = when (httpCode) {
+            HTTP_TOO_MANY_REQUESTS -> if (switchingModel) {
+                "API लिमिट पूरी हो गई है (429), दूसरा मॉडल ट्राय कर रहा हूँ।"
+            } else {
+                "API लिमिट पूरी हो गई है (429), कृपया थोड़ी देर बाद ट्राय करें।"
+            }
+            HTTP_UNAUTHORIZED, HTTP_FORBIDDEN ->
+                "API की गलत या ब्लॉक है ($httpCode), सेटिंग्स में जाँचिए।"
+            HTTP_NOT_FOUND, HTTP_BAD_REQUEST, 500, HTTP_SERVICE_UNAVAILABLE, HTTP_GATEWAY_TIMEOUT ->
+                "सर्वर एरर $httpCode आया है, चैट पेज में देखिए।"
+            HTTP_REQUEST_TIMEOUT, null ->
+                "नेटवर्क टाइमआउट हुआ है, चैट पेज में देखिए।"
+            else ->
+                "सर्वर एरर $httpCode आया है, चैट पेज में देखिए।"
+        }
+
+        private val streamingClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(6, TimeUnit.SECONDS)
+                .readTimeout(6, TimeUnit.SECONDS)
+                .writeTimeout(6, TimeUnit.SECONDS)
+                .build()
+        }
+
         private fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(5, TimeUnit.SECONDS)
-            .writeTimeout(5, TimeUnit.SECONDS)
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .writeTimeout(6, TimeUnit.SECONDS)
             .build()
     }
 }

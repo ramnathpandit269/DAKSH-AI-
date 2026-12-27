@@ -75,11 +75,14 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -102,6 +105,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.daksh.assistant.brain.DakshAction
 import com.daksh.assistant.brain.GeminiBrainClient
+import com.daksh.assistant.data.ConnectionLogStore
 import com.daksh.assistant.data.ConnectionResult
 import com.daksh.assistant.data.GeminiModels
 import com.daksh.assistant.data.PersonaConfig
@@ -936,6 +940,76 @@ private fun ConnectionLogPanel(
                         style = MaterialTheme.typography.bodySmall,
                         color = TextMuted,
                         modifier = Modifier.testTag("empty_response_hint"),
+                    )
+                }
+            }
+        }
+
+        if (connectionResult != null && connectionResult.details.isNotBlank() && !isTesting && connectionResult is ConnectionResult.Success) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = connectionResult.details,
+                fontFamily = JetBrainsMonoFontFamily,
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                color = TextSecondary,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(InputSurface)
+                    .padding(10.dp)
+                    .testTag("connection_chain_details"),
+            )
+        }
+
+        val liveLogs by ConnectionLogStore.entries.collectAsStateWithLifecycle()
+        if (liveLogs.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(12.dp))
+            HorizontalDivider(color = EmeraldSubtleBorder)
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "LIVE API TRACE (${liveLogs.size})",
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextSecondary,
+                )
+                TextButton(
+                    onClick = { ConnectionLogStore.clear() },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("clear_connection_log_button"),
+                ) {
+                    Text(
+                        text = "Clear",
+                        fontSize = 11.sp,
+                        color = SignalDanger,
+                    )
+                }
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(InputSurface)
+                    .border(1.dp, EmeraldSubtleBorder, RoundedCornerShape(8.dp))
+                    .padding(10.dp)
+                    .testTag("live_connection_log_list"),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                liveLogs.take(12).forEach { entry ->
+                    val isErr = entry.contains("FAIL") || entry.contains("✗") || entry.contains("ERROR")
+                    Text(
+                        text = entry,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 10.sp,
+                        lineHeight = 14.sp,
+                        color = if (isErr) SignalDanger else TextSecondary,
                     )
                 }
             }

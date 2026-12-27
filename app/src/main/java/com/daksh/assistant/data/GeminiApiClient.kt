@@ -1,5 +1,6 @@
 package com.daksh.assistant.data
 
+import com.daksh.assistant.brain.SmartModelRouter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -10,6 +11,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 
 class GeminiApiClient(
@@ -19,77 +22,162 @@ class GeminiApiClient(
     suspend fun testConnection(apiKey: String, model: String): ConnectionResult =
         withContext(Dispatchers.IO) {
             val trimmedKey = apiKey.trim()
-            val safeModel = when {
-                model == GeminiModels.AUTO -> GeminiModels.FLASH_LITE
-                model in GeminiModels.supported -> model
-                else -> GeminiModels.FLASH_LITE
+            val isAuto = model == GeminiModels.AUTO || model.isBlank()
+            val modelsToTest: List<String> = when {
+                isAuto -> SmartModelRouter.AUTO_PRIORITY_CHAIN
+                model in GeminiModels.supported -> listOf(model)
+                else -> listOf(model)
             }
-            val startMs = System.currentTimeMillis()
 
             if (trimmedKey.isEmpty()) {
+                val msg = "API key is empty."
+                ConnectionLogStore.append("TEST FAIL: $msg")
                 return@withContext ConnectionResult.Failure(
-                    message = "API key is empty.",
+                    message = msg,
                     httpCode = null,
-                    model = safeModel,
+                    model = modelsToTest.firstOrNull() ?: GeminiModels.FLASH_LITE,
                     latencyMs = 0L,
+                    details = msg,
                 )
             }
 
-            val url = "$BASE_URL/v1beta/models/$safeModel:generateContent"
-            val payload = buildTestRequestJson().toString()
-            val requestBody = payload.toRequestBody(JSON_MEDIA_TYPE)
+            ConnectionLogStore.append(
+                if (isAuto) {
+                    "TEST AUTO chain: ${modelsToTest.joinToString(" -> ")}"
+                } else {
+                    "TEST model: ${modelsToTest.first()}"
+                },
+            )
 
-            val request = Request.Builder()
-                .url(url)
-                .addHeader("Content-Type", "application/json")
-                .addHeader("x-goog-api-key", trimmedKey)
-                .post(requestBody)
-                .build()
+            val traceLines = mutableListOf<String>()
+            var lastFailure: ConnectionResult.Failure? = null
 
-            try {
-                client.newCall(request).execute().use { response ->
-                    val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
-                    val bodyString = response.body?.string().orEmpty()
-
-                    if (response.isSuccessful) {
-                        val reply = extractReplyText(bodyString)
-                        ConnectionResult.Success(
-                            reply = reply.ifBlank { "Connected (empty text response)." },
-                            httpCode = response.code,
-                            model = safeModel,
-                            latencyMs = latency,
+            for (candidateModel in modelsToTest) {
+                val single = testSingleModel(trimmedKey, candidateModel)
+                when (single) {
+                    is ConnectionResult.Success -> {
+                        val line = "✓ ${single.model} -> HTTP ${single.httpCode} (${single.latencyMs}ms)"
+                        traceLines.add(line)
+                        ConnectionLogStore.append("TEST $line")
+                        return@withContext single.copy(
+                            details = traceLines.joinToString("\n"),
                         )
-                    } else {
-                        val errorDetail = extractErrorMessage(bodyString)
-                            .ifBlank { response.message.ifBlank { "Request failed." } }
-                        ConnectionResult.Failure(
-                            message = errorDetail,
+                    }
+
+                    is ConnectionResult.Failure -> {
+                        val codeText = single.httpCode?.let { "HTTP $it" } ?: "ERR"
+                        val line = "✗ ${single.model} -> $codeText (${single.latencyMs}ms): ${single.message}"
+                        traceLines.add(line)
+                        ConnectionLogStore.append("TEST $line")
+                        lastFailure = single
+                        // Stop early only on invalid/unauthorized API key for single-model or auth failures
+                        if (single.httpCode == 401 || single.httpCode == 403) {
+                            break
+                        }
+                    }
+                }
+            }
+
+            val finalFailure = lastFailure ?: ConnectionResult.Failure(
+                message = "No models available to test.",
+                httpCode = null,
+                model = modelsToTest.firstOrNull() ?: GeminiModels.FLASH_LITE,
+                latencyMs = 0L,
+            )
+            finalFailure.copy(
+                message = if (isAuto) {
+                    traceLines.joinToString("\n")
+                } else {
+                    val codeText = finalFailure.httpCode?.let { "HTTP $it" } ?: "Network/Timeout"
+                    "${finalFailure.model} • $codeText (${finalFailure.latencyMs}ms)\n${finalFailure.message}"
+                },
+                details = traceLines.joinToString("\n"),
+            )
+        }
+
+    private fun testSingleModel(apiKey: String, targetModel: String): ConnectionResult {
+        val startMs = System.currentTimeMillis()
+        val url = "$BASE_URL/v1beta/models/$targetModel:generateContent"
+        val payload = buildTestRequestJson().toString()
+        val requestBody = payload.toRequestBody(JSON_MEDIA_TYPE)
+
+        val request = Request.Builder()
+            .url(url)
+            .addHeader("Content-Type", "application/json")
+            .addHeader("x-goog-api-key", apiKey)
+            .post(requestBody)
+            .build()
+
+        return try {
+            client.newCall(request).execute().use { response ->
+                val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                val bodyString = response.body?.string().orEmpty()
+
+                if (response.isSuccessful) {
+                    val embeddedError = extractErrorMessage(bodyString)
+                    if (embeddedError.isNotBlank()) {
+                        return ConnectionResult.Failure(
+                            message = embeddedError,
                             httpCode = response.code,
-                            model = safeModel,
+                            model = targetModel,
                             latencyMs = latency,
                         )
                     }
+                    val reply = extractReplyText(bodyString)
+                    ConnectionResult.Success(
+                        reply = reply.ifBlank { "Connected (empty text response)." },
+                        httpCode = response.code,
+                        model = targetModel,
+                        latencyMs = latency,
+                    )
+                } else {
+                    val errorDetail = extractErrorMessage(bodyString)
+                        .ifBlank { bodyString.replace(Regex("\\s+"), " ").trim().take(240) }
+                        .ifBlank { response.message.ifBlank { "Request failed." } }
+                    ConnectionResult.Failure(
+                        message = errorDetail,
+                        httpCode = response.code,
+                        model = targetModel,
+                        latencyMs = latency,
+                    )
                 }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (ioe: IOException) {
-                val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
-                ConnectionResult.Failure(
-                    message = ioe.localizedMessage ?: "Network error while contacting Gemini API.",
-                    httpCode = null,
-                    model = safeModel,
-                    latencyMs = latency,
-                )
-            } catch (e: Exception) {
-                val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
-                ConnectionResult.Failure(
-                    message = e.localizedMessage ?: "Unexpected error.",
-                    httpCode = null,
-                    model = safeModel,
-                    latencyMs = latency,
-                )
             }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (ste: SocketTimeoutException) {
+            val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            ConnectionResult.Failure(
+                message = "Timeout: ${ste.localizedMessage ?: "No response within 7s"}",
+                httpCode = null,
+                model = targetModel,
+                latencyMs = latency,
+            )
+        } catch (iio: InterruptedIOException) {
+            val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            ConnectionResult.Failure(
+                message = "Timeout: ${iio.localizedMessage ?: "Request interrupted/timed out"}",
+                httpCode = null,
+                model = targetModel,
+                latencyMs = latency,
+            )
+        } catch (ioe: IOException) {
+            val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            ConnectionResult.Failure(
+                message = "IOError: ${ioe.localizedMessage ?: "Network error contacting Gemini API."}",
+                httpCode = null,
+                model = targetModel,
+                latencyMs = latency,
+            )
+        } catch (e: Exception) {
+            val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            ConnectionResult.Failure(
+                message = "${e.javaClass.simpleName}: ${e.localizedMessage ?: "Unexpected error."}",
+                httpCode = null,
+                model = targetModel,
+                latencyMs = latency,
+            )
         }
+    }
 
     private fun buildTestRequestJson(): JSONObject {
         val part = JSONObject().put("text", TEST_PROMPT)
@@ -129,9 +217,17 @@ class GeminiApiClient(
         if (rawJson.isBlank()) return ""
         return try {
             val root = JSONObject(rawJson)
-            root.optJSONObject("error")?.optString("message", "").orEmpty()
+            val err = root.optJSONObject("error") ?: return ""
+            val status = err.optString("status", "").trim()
+            val message = err.optString("message", "").trim()
+            when {
+                status.isNotBlank() && message.isNotBlank() -> "$status: $message"
+                message.isNotBlank() -> message
+                status.isNotBlank() -> status
+                else -> err.toString().take(240)
+            }
         } catch (_: Exception) {
-            rawJson.take(240)
+            ""
         }
     }
 
@@ -141,9 +237,9 @@ class GeminiApiClient(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         private fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(5, TimeUnit.SECONDS)
-            .writeTimeout(5, TimeUnit.SECONDS)
+            .connectTimeout(7, TimeUnit.SECONDS)
+            .readTimeout(7, TimeUnit.SECONDS)
+            .writeTimeout(7, TimeUnit.SECONDS)
             .build()
     }
 }

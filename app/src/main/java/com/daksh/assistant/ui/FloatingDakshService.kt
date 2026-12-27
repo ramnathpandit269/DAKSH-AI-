@@ -44,6 +44,7 @@ import com.daksh.assistant.brain.DakshAction
 import com.daksh.assistant.brain.GeminiBrainClient
 import com.daksh.assistant.brain.NetworkUtils
 import com.daksh.assistant.brain.SmartModelRouter
+import com.daksh.assistant.data.ConnectionLogStore
 import com.daksh.assistant.data.PersonaConfig
 import com.daksh.assistant.data.PersonaRegistry
 import com.daksh.assistant.data.SecurePrefsManager
@@ -960,6 +961,9 @@ class FloatingDakshService : Service() {
             return
         }
 
+        if (isFollowUp && activeAskJob?.isActive == true) {
+            return
+        }
         activeAskJob?.cancel()
         activeAskJob = null
         voiceEngine.stopAll()
@@ -1052,7 +1056,11 @@ class FloatingDakshService : Service() {
                             screenContextHint = screenHint,
                         )
                         if (decision == null) {
-                            handleOverlayOfflineCommand(transcript)
+                            handleOverlayOfflineCommand(
+                                transcript = transcript,
+                                apiErrorSummary = brainClient.lastErrorSummary,
+                                apiErrorSpokenHi = brainClient.lastErrorSpokenHi,
+                            )
                             return@launch
                         }
 
@@ -1267,13 +1275,11 @@ class FloatingDakshService : Service() {
                         }
                     } catch (ce: CancellationException) {
                         throw ce
-                    } catch (_: Exception) {
-                        mainHandler.post {
-                            isFollowUpSessionActive = false
-                            voiceEngine.stopAll()
-                            collapseToBubble(keepGlow = false)
-                            forceHideEdgeGlow()
-                        }
+                    } catch (e: Exception) {
+                        val errDetail = "${e.javaClass.simpleName}: ${e.localizedMessage ?: "Unexpected error"}"
+                        val spoken = "सर्वर या ऐप एरर आया है, चैट पेज में देखिए।"
+                        val fullMsg = "$spoken\n[$errDetail]"
+                        logOverlayApiError("Overlay Runtime Error", fullMsg, spoken, keepFollowUp = false)
                     } finally {
                         if (!taskLoop.isRunning() &&
                             !isFollowUpSessionActive &&
@@ -1303,7 +1309,34 @@ class FloatingDakshService : Service() {
         )
     }
 
-    private fun handleOverlayOfflineCommand(transcript: String) {
+    private fun logOverlayApiError(
+        label: String,
+        detail: String,
+        spokenHi: String,
+        keepFollowUp: Boolean,
+    ) {
+        ConnectionLogStore.append("$label: $detail")
+        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, detail)
+        val id = taskMemoryStore.startTask(label)
+        if (id > 0L) {
+            taskMemoryStore.updateStep(
+                id = id,
+                step = 1,
+                lastAction = detail.replace(Regex("\\s+"), " ").take(240),
+                status = TaskMemoryStore.STATUS_STOPPED,
+            )
+        }
+        mainHandler.post {
+            if (isOrbExpanded) orbView?.setMode(OrbMode.ERROR)
+        }
+        finishOverlayActionSpeech(spokenHi, keepFollowUp = keepFollowUp)
+    }
+
+    private fun handleOverlayOfflineCommand(
+        transcript: String,
+        apiErrorSummary: String? = null,
+        apiErrorSpokenHi: String? = null,
+    ) {
         val pendingResult = IntentActionRouter.tryHandlePendingFollowUp(
             context = this@FloatingDakshService,
             rawTranscript = transcript,
@@ -1388,6 +1421,13 @@ class FloatingDakshService : Service() {
             return
         }
 
+        if (!apiErrorSummary.isNullOrBlank()) {
+            val spoken = apiErrorSpokenHi ?: "सर्वर एरर आया है, चैट पेज में देखिए।"
+            val fullMsg = "$spoken\n[$apiErrorSummary]"
+            logOverlayApiError("Overlay API Error", fullMsg, spoken, keepFollowUp = false)
+            return
+        }
+
         mainHandler.post { if (isOrbExpanded) orbView?.setMode(OrbMode.SPEAKING) }
         taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, GeminiBrainClient.OFFLINE_FRIENDLY_REPLY_HI)
         finishOverlayActionSpeech(GeminiBrainClient.OFFLINE_FRIENDLY_REPLY_HI, keepFollowUp = false)
@@ -1435,7 +1475,19 @@ class FloatingDakshService : Service() {
                     useSummaryTts = true
                 }
             },
+            onErrorNotice = { spokenHi, logDetail ->
+                ConnectionLogStore.append("OVERLAY CHAT notice: $logDetail")
+                voiceEngine.speakNarration(spokenHi)
+            },
             onResult = { action ->
+                val finalErr = brainClient.lastErrorSummary
+                if (!finalErr.isNullOrBlank()) {
+                    val id = taskMemoryStore.startTask("Overlay Chat API Error")
+                    if (id > 0L) {
+                        taskMemoryStore.updateStep(id, 1, finalErr.take(240), TaskMemoryStore.STATUS_STOPPED)
+                    }
+                    mainHandler.post { if (isOrbExpanded) orbView?.setMode(OrbMode.ERROR) }
+                }
                 val cleanAction = action.copy(replyHi = GeminiBrainClient.cleanLatexToUnicode(action.replyHi))
                 if (cleanAction.action == GeminiBrainClient.ACTION_APP_TASK && !cleanAction.needsConfirm) {
                     val taskGoal = transcript.ifBlank { cleanAction.target }

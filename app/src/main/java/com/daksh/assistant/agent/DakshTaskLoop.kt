@@ -6,6 +6,7 @@ import com.daksh.assistant.actions.LocalCommandParser
 import com.daksh.assistant.automation.DakshAccessibilityService
 import com.daksh.assistant.brain.DakshAction
 import com.daksh.assistant.brain.GeminiBrainClient
+import com.daksh.assistant.data.ConnectionLogStore
 import com.daksh.assistant.data.PersonaConfig
 import com.daksh.assistant.data.PersonaRegistry
 import com.daksh.assistant.data.UserPrefs
@@ -993,8 +994,11 @@ class DakshTaskLoop(
         } catch (_: CancellationException) {
             markStopped(taskId, currentStepNumber, "Cancelled")
         } catch (e: Exception) {
-            val errMsg = "${UserPrefs.getUserTitle(appContext)}, टास्क लूप में त्रुटि आई: ${e.localizedMessage ?: "error"}"
-            updateMemory(taskId, currentStepNumber, "Error: ${e.localizedMessage.orEmpty()}", TaskMemoryStore.STATUS_STOPPED)
+            val detail = "${e.javaClass.simpleName}: ${e.localizedMessage ?: "error"}"
+            val errMsg = "${UserPrefs.getUserTitle(appContext)}, टास्क लूप में त्रुटि आई: $detail"
+            ConnectionLogStore.append("TASK_LOOP FAIL [$detail]")
+            memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, errMsg)
+            updateMemory(taskId, currentStepNumber, "Error: $detail", TaskMemoryStore.STATUS_STOPPED)
             activeTaskId = -1L
             setStatus(TaskStatus.IDLE)
             if (reportToAgentTimeline) {

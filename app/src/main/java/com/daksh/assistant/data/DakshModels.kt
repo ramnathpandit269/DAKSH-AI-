@@ -27,12 +27,14 @@ object GeminiModels {
 sealed interface ConnectionResult {
     val latencyMs: Long
     val httpCode: Int?
+    val details: String
 
     data class Success(
         val reply: String,
         override val httpCode: Int,
         val model: String,
         override val latencyMs: Long,
+        override val details: String = "",
     ) : ConnectionResult
 
     data class Failure(
@@ -40,5 +42,6 @@ sealed interface ConnectionResult {
         override val httpCode: Int? = null,
         val model: String,
         override val latencyMs: Long,
+        override val details: String = "",
     ) : ConnectionResult
 }

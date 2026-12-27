@@ -19,6 +19,7 @@ import com.daksh.assistant.brain.DakshAction
 import com.daksh.assistant.brain.GeminiBrainClient
 import com.daksh.assistant.brain.NetworkUtils
 import com.daksh.assistant.brain.SmartModelRouter
+import com.daksh.assistant.data.ConnectionLogStore
 import com.daksh.assistant.data.ConnectionResult
 import com.daksh.assistant.data.GeminiApiClient
 import com.daksh.assistant.data.GeminiModels
@@ -110,6 +111,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
 
     private var liveLoopRestartJob: Job? = null
     private var wakeBurstJob: Job? = null
+    private var brainAskJob: Job? = null
     private var agentRunnerJob: Job? = null
     private var consecutiveLiveErrors = 0
     private var keepTtsOnStopUntilMs = 0L
@@ -524,8 +526,11 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
             return
         }
-        if (_uiState.value.isAskingBrain) {
+        if (_uiState.value.isAskingBrain || brainAskJob?.isActive == true) {
+            brainAskJob?.cancel()
+            brainAskJob = null
             voiceEngine.stopAll()
+            _uiState.update { it.copy(isAskingBrain = false, brainStatus = null) }
         }
         _uiState.update { it.copy(brainInput = "", voiceError = null) }
         FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.16f)
@@ -772,6 +777,23 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                     onModelUsed = { tag -> routerBadge = tag },
                 )
                 if (decision == null) {
+                    val routerErr = brainClient.lastErrorSummary
+                    if (!routerErr.isNullOrBlank()) {
+                        ConnectionLogStore.append("AGENT ROUTER fallback: $routerErr")
+                    }
+                    val handledLocal = LocalCommandParser.parse(prompt) != null
+                    if (!handledLocal && !routerErr.isNullOrBlank()) {
+                        val spoken = brainClient.lastErrorSpokenHi
+                            ?: GeminiBrainClient.buildSpokenErrorHi(brainClient.lastErrorHttpCode, switchingModel = false)
+                        val detailMsg = "$spoken\n[$routerErr]"
+                        logErrorToHistory("Agent API Error", detailMsg)
+                        AgentTimelineStore.upsertStep(1, AgentStepStatus.BLOCKED, routerBadge, detailMsg)
+                        AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = detailMsg, modelBadge = routerBadge)
+                        _uiState.update { it.copy(voiceError = detailMsg, brainStatus = null, brainAction = DakshAction(detailMsg, GeminiBrainClient.ACTION_REPLY_ONLY, "", false)) }
+                        keepTtsOnStopUntilMs = System.currentTimeMillis() + 6000L
+                        voiceEngine.speakFinal(spoken) { FloatingDakshService.forceHideEdgeGlow() }
+                        return@launch
+                    }
                     runAgentOfflineFallback(prompt)
                     handedOffToAsync = taskLoop.isRunning()
                     return@launch
@@ -941,9 +963,13 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
-                val errReply = "${UserPrefs.getUserTitle(getApplication())}, काम में त्रुटि आई: ${e.localizedMessage ?: "error"}"
+                val errDetail = "${e.javaClass.simpleName}: ${e.localizedMessage ?: "error"}"
+                val errReply = "${UserPrefs.getUserTitle(getApplication())}, काम में त्रुटि आई: $errDetail"
+                logErrorToHistory("Agent Error", errReply)
                 AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = errReply, modelBadge = "Flash-3.5")
-                FloatingDakshService.forceHideEdgeGlow()
+                _uiState.update { it.copy(voiceError = errReply, brainStatus = null) }
+                keepTtsOnStopUntilMs = System.currentTimeMillis() + 6000L
+                voiceEngine.speakFinal(errReply) { FloatingDakshService.forceHideEdgeGlow() }
             } finally {
                 if (!handedOffToAsync && !taskLoop.isRunning()) {
                     FloatingDakshService.forceHideEdgeGlow()
@@ -1251,7 +1277,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         fromLiveLoop: Boolean,
     ) {
         val current = _uiState.value
-        if (current.isAskingBrain) return
+        if (current.isAskingBrain || brainAskJob?.isActive == true) return
 
         val prompt = userText.trim()
         if (prompt.isNotEmpty()) {
@@ -1287,7 +1313,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val screenHint = captureExternalScreenHint()
-        viewModelScope.launch {
+        brainAskJob = viewModelScope.launch {
             var handedOffToLoopOrAsync = false
             try {
             val pendingHint = PendingTaskManager.getActive()
@@ -1297,7 +1323,16 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 screenContextHint = screenHint,
             )
             if (decision == null) {
-                runOfflineOrFallbackCommand(prompt, speakResponses, fromLiveLoop)
+                val errSummary = brainClient.lastErrorSummary
+                val errSpoken = brainClient.lastErrorSpokenHi
+                    ?: GeminiBrainClient.buildSpokenErrorHi(brainClient.lastErrorHttpCode, switchingModel = false)
+                runOfflineOrFallbackCommand(
+                    prompt = prompt,
+                    speakResponses = speakResponses,
+                    fromLiveLoop = fromLiveLoop,
+                    apiErrorSummary = errSummary,
+                    apiErrorSpokenHi = errSpoken,
+                )
                 handedOffToLoopOrAsync = taskLoop.isRunning()
                 return@launch
             }
@@ -1666,14 +1701,52 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             }
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (_: Exception) {
-                _uiState.update { it.copy(isAskingBrain = false, brainStatus = null) }
-                FloatingDakshService.forceHideEdgeGlow()
+            } catch (e: Exception) {
+                val errDetail = "${e.javaClass.simpleName}: ${e.localizedMessage ?: "Unexpected error"}"
+                val spoken = "सर्वर या ऐप एरर आया है, चैट पेज में देखिए।"
+                val fullMessage = "$spoken\n[$errDetail]"
+                logErrorToHistory("Brain Runtime Error", fullMessage)
+                _uiState.update {
+                    it.copy(
+                        isAskingBrain = false,
+                        brainStatus = null,
+                        voiceError = fullMessage,
+                        brainAction = DakshAction(
+                            replyHi = fullMessage,
+                            action = GeminiBrainClient.ACTION_REPLY_ONLY,
+                            target = "",
+                            needsConfirm = false,
+                        ),
+                    )
+                }
+                if (speakResponses) {
+                    keepTtsOnStopUntilMs = System.currentTimeMillis() + 6000L
+                    voiceEngine.speakFinal(spoken) {
+                        finishViewModelFollowUp(fromLiveLoop = fromLiveLoop, handOffToFloatingBubble = false)
+                    }
+                } else {
+                    FloatingDakshService.forceHideEdgeGlow()
+                }
             } finally {
+                brainAskJob = null
                 if (!handedOffToLoopOrAsync && !taskLoop.isRunning()) {
                     FloatingDakshService.forceHideEdgeGlow()
                 }
             }
+        }
+    }
+
+    private fun logErrorToHistory(label: String, detail: String) {
+        ConnectionLogStore.append("$label: $detail")
+        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, detail)
+        val id = taskMemoryStore.startTask(label)
+        if (id > 0L) {
+            taskMemoryStore.updateStep(
+                id = id,
+                step = 1,
+                lastAction = detail.replace(Regex("\\s+"), " ").take(240),
+                status = TaskMemoryStore.STATUS_STOPPED,
+            )
         }
     }
 
@@ -1712,6 +1785,8 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         prompt: String,
         speakResponses: Boolean,
         fromLiveLoop: Boolean,
+        apiErrorSummary: String? = null,
+        apiErrorSpokenHi: String? = null,
     ) {
         val pendingFollowUpResult = IntentActionRouter.tryHandlePendingFollowUp(
             context = getApplication(),
@@ -1782,7 +1857,33 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
 
         val localCmd = LocalCommandParser.parse(prompt)
         if (localCmd != null) {
+            if (!apiErrorSummary.isNullOrBlank()) {
+                ConnectionLogStore.append("API fallback -> local command [$apiErrorSummary]")
+            }
             executeLocalCommandResult(localCmd, prompt, speakResponses, fromLiveLoop)
+            return
+        }
+
+        if (!apiErrorSummary.isNullOrBlank()) {
+            val spoken = apiErrorSpokenHi ?: "सर्वर एरर आया है, चैट पेज में देखिए।"
+            val fullError = "$spoken\n[$apiErrorSummary]"
+            logErrorToHistory("API Error", fullError)
+            _uiState.update {
+                it.copy(
+                    isAskingBrain = false,
+                    brainStatus = null,
+                    voiceError = fullError,
+                    brainAction = DakshAction(fullError, GeminiBrainClient.ACTION_REPLY_ONLY, "", false),
+                )
+            }
+            if (speakResponses) {
+                keepTtsOnStopUntilMs = System.currentTimeMillis() + 6000L
+                voiceEngine.speakFinal(spoken) {
+                    finishViewModelFollowUp(fromLiveLoop = fromLiveLoop, handOffToFloatingBubble = false)
+                }
+            } else {
+                finishViewModelFollowUp(fromLiveLoop = fromLiveLoop, handOffToFloatingBubble = false)
+            }
             return
         }
 
@@ -1966,7 +2067,22 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                     useSummaryTts = true
                 }
             },
+            onErrorNotice = { spokenHi, logDetail ->
+                ConnectionLogStore.append("CHAT notice: $logDetail")
+                if (speakResponses) {
+                    keepTtsOnStopUntilMs = System.currentTimeMillis() + 6000L
+                    voiceEngine.speakNarration(spokenHi)
+                }
+            },
             onResult = { action ->
+                val finalErr = brainClient.lastErrorSummary
+                if (!finalErr.isNullOrBlank()) {
+                    val id = taskMemoryStore.startTask("Chat API Error")
+                    if (id > 0L) {
+                        taskMemoryStore.updateStep(id, 1, finalErr.take(240), TaskMemoryStore.STATUS_STOPPED)
+                    }
+                    _uiState.update { it.copy(voiceError = action.replyHi) }
+                }
                 val shouldMinimizeForExternalApp = !action.needsConfirm && action.action in EXTERNAL_LAUNCH_ACTIONS
 
                 if (action.action == GeminiBrainClient.ACTION_APP_TASK && !action.needsConfirm) {
@@ -2321,6 +2437,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         DakshNotificationListener.removeListener(personalMessageListener)
         notificationAnnouncer.cancel()
         liveLoopRestartJob?.cancel()
+        brainAskJob?.cancel()
         taskLoop.stopTask()
         FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
         voiceEngine.release()
