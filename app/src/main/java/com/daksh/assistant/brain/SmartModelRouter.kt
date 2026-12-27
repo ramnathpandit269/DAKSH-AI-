@@ -20,12 +20,12 @@ object SmartModelRouter {
     }
 
     /**
-     * Ordered fast model fallback chain for tasks, button picking, query cleaning,
-     * and notification auto-reply:
-     * 0 (Primary) -> gemini-3.5-flash-lite
-     * 1 (Escalate) -> gemini-3.1-flash-lite
-     * 2 (Smart Escalate) -> gemini-3.8-flash
-     * Backup: gemini-helium (only falls back to Gemma if all 4 Gemini models fail)
+     * Ordered dual-brain model chain:
+     * - Layer 2 (Gemma 14,400 RPD for tiny text ONLY): QUERY_CLEAN & NOTIFICATION_REPLY
+     *   try Gemma first -> fallback to Gemini Fast Chain.
+     * - Layer 3 (Gemini Fast Chain): TASK_STEP & BUTTON_PICK use strictly
+     *   gemini-3.5-flash-lite -> gemini-3.1-flash-lite -> gemini-3.8-flash -> gemini-helium
+     *   (NEVER sends screenshots or complex planning to Gemma).
      */
     fun planTaskModels(
         savedModel: String,
@@ -37,7 +37,14 @@ object SmartModelRouter {
         val trimmed = savedModel.trim()
         val isAuto = strictHighQuota || trimmed.isEmpty() || trimmed == GeminiModels.AUTO
 
-        if (!isAuto && trimmed in GeminiModels.supported) {
+        val isTinyTextOnly = kind == RouteKind.QUERY_CLEAN || kind == RouteKind.NOTIFICATION_REPLY
+        if (isTinyTextOnly && isAuto) {
+            ordered.addAll(GEMMA_BACKUP_TAIL)
+            ordered.addAll(AUTO_PRIORITY_CHAIN)
+            return ordered.toList()
+        }
+
+        if (!isAuto && trimmed in GeminiModels.supported && trimmed !in GEMMA_BACKUP_TAIL) {
             ordered.add(trimmed)
         } else {
             when {
@@ -62,48 +69,85 @@ object SmartModelRouter {
             }
         }
 
-        // Immediate fallback across Gemini priority chain first, Gemma only as last resort
-        ordered.addAll(FALLBACK_CHAIN_429_503)
+        // Layer 3 Gemini Fast Chain ONLY (never send complex planning or screenshots to Gemma)
+        ordered.addAll(AUTO_PRIORITY_CHAIN)
         return ordered.toList()
     }
 
     /**
-     * Routes Q&A / chat questions by complexity when AUTO is selected:
-     * - Image or heavy math/reasoning/code -> gemini-3.8-flash
-     * - All other chat/Q&A -> gemini-3.5-flash-lite (fastest + SSE streaming)
-     * Priority fallback chain: 3.5-flash-lite -> 3.1-flash-lite -> 3.8-flash -> gemini-helium
+     * Layer 2 tiny-text-only chain for simple intent classification & quick 1-line banter.
+     * NEVER use when screenshots, long chat history, coding, study formulas, or complex planning are involved.
+     */
+    fun planTinyIntentModels(
+        savedModel: String,
+        hasScreenHint: Boolean,
+        userText: String,
+    ): List<String> {
+        val lower = userText.trim().lowercase()
+        val needsGemini = hasScreenHint ||
+            userText.length > 140 ||
+            HEAVY_KEYWORDS.any { lower.contains(it) } ||
+            STUDY_OR_SEARCH_KEYWORDS.any { lower.contains(it) }
+        if (needsGemini) {
+            return planTaskModels(savedModel = savedModel, kind = RouteKind.TASK_STEP, escalationLevel = 0)
+        }
+        val ordered = LinkedHashSet<String>()
+        ordered.addAll(GEMMA_BACKUP_TAIL)
+        ordered.addAll(AUTO_PRIORITY_CHAIN)
+        return ordered.toList()
+    }
+
+    /**
+     * Layer 3 chat routing:
+     * - Image, coding, study formulas, live search (google_search), or detailed chat ->
+     *   strictly Gemini Fast Chain (3.5-flash-lite -> 3.1-flash-lite -> 3.8-flash -> gemini-helium),
+     *   NEVER Gemma.
+     * - Casual short banter only -> may fall back to Gemma if all 4 Gemini models hit 429.
      */
     fun planChatModels(
         savedModel: String,
         userText: String,
         hasImage: Boolean = false,
         forceDetailedChat: Boolean = false,
+        enableGoogleSearch: Boolean = false,
     ): List<String> {
         val ordered = LinkedHashSet<String>()
         val trimmed = savedModel.trim()
         val isAuto = trimmed.isEmpty() || trimmed == GeminiModels.AUTO
+        val lower = userText.trim().lowercase()
+        val isHeavyOrStudy = hasImage ||
+            enableGoogleSearch ||
+            HEAVY_KEYWORDS.any { lower.contains(it) } ||
+            STUDY_OR_SEARCH_KEYWORDS.any { lower.contains(it) }
 
-        if (!isAuto && trimmed in GeminiModels.supported) {
+        if (!isAuto && trimmed in GeminiModels.supported && !(isHeavyOrStudy && trimmed in GEMMA_BACKUP_TAIL)) {
             ordered.add(trimmed)
         } else {
             val primary = classifyChatPrimaryModel(userText, hasImage, forceDetailedChat)
             ordered.add(primary)
         }
 
-        ordered.addAll(FALLBACK_CHAIN_429_503)
+        ordered.addAll(AUTO_PRIORITY_CHAIN)
+        // Last-resort Gemma fallback ONLY for tiny non-study/non-coding/non-search/non-image chat
+        if (!isHeavyOrStudy && !forceDetailedChat && userText.length <= 160) {
+            ordered.addAll(GEMMA_BACKUP_TAIL)
+        }
         return ordered.toList()
     }
 
+    /**
+     * Vision / screenshots ALWAYS use Layer 3 Gemini Fast Chain (NEVER Gemma).
+     */
     fun planVisionModels(savedModel: String): List<String> {
         val ordered = LinkedHashSet<String>()
         val trimmed = savedModel.trim()
         val isAuto = trimmed.isEmpty() || trimmed == GeminiModels.AUTO
-        if (!isAuto && trimmed in GeminiModels.supported) {
+        if (!isAuto && trimmed in GeminiModels.supported && trimmed !in GEMMA_BACKUP_TAIL) {
             ordered.add(trimmed)
         } else {
             ordered.add(GeminiModels.FLASH_38)
         }
-        ordered.addAll(FALLBACK_CHAIN_429_503)
+        ordered.addAll(AUTO_PRIORITY_CHAIN)
         return ordered.toList()
     }
 
@@ -184,6 +228,37 @@ object SmartModelRouter {
         "प्रमेय",
         "प्रोग्राम",
         "कोड",
+    )
+
+    private val STUDY_OR_SEARCH_KEYWORDS = listOf(
+        "formula",
+        "formulas",
+        "सूत्र",
+        "trigonometry",
+        "त्रिकोणमिति",
+        "algebra",
+        "geometry",
+        "science",
+        "physics",
+        "chemistry",
+        "python",
+        "kotlin",
+        "java",
+        "html",
+        "css",
+        "javascript",
+        "sql",
+        "error",
+        "crash",
+        "bug",
+        "gold rate",
+        "weather",
+        "news",
+        "score",
+        "सोना",
+        "भाव",
+        "मौसम",
+        "खबर",
     )
 
     private val DETAIL_QUESTION_KEYWORDS = listOf(

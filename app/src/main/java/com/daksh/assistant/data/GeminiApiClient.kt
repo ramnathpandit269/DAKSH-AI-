@@ -16,7 +16,7 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 
 class GeminiApiClient(
-    private val client: OkHttpClient = defaultHttpClient(),
+    private val client: OkHttpClient = SharedHttpClient.apiClient,
 ) {
 
     suspend fun testConnection(apiKey: String, model: String): ConnectionResult =
@@ -147,7 +147,7 @@ class GeminiApiClient(
         } catch (ste: SocketTimeoutException) {
             val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
             ConnectionResult.Failure(
-                message = "Timeout: ${ste.localizedMessage ?: "No response within 7s"}",
+                message = "Timeout: ${ste.localizedMessage ?: "No response within 15s"}",
                 httpCode = null,
                 model = targetModel,
                 latencyMs = latency,
@@ -235,11 +235,5 @@ class GeminiApiClient(
         private const val BASE_URL = "https://generativelanguage.googleapis.com"
         private const val TEST_PROMPT = "Reply with DAKSH ONLINE in one short line."
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-
-        private fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(7, TimeUnit.SECONDS)
-            .readTimeout(7, TimeUnit.SECONDS)
-            .writeTimeout(7, TimeUnit.SECONDS)
-            .build()
     }
 }

@@ -343,6 +343,10 @@ private fun parseFormattedLines(rawText: String): List<FormattedLine> {
     cleanedRaw.lines().forEach { rawLine ->
         val trimmed = rawLine.trim()
         if (trimmed.isEmpty()) return@forEach
+        // Skip pure Markdown table divider rows like |---|---| while keeping all data rows
+        if (trimmed.startsWith("|") && trimmed.all { it == '|' || it == '-' || it == ':' || it == ' ' }) {
+            return@forEach
+        }
         when {
             trimmed.startsWith("#") -> {
                 val heading = trimmed.trimStart('#').trim().replace("*", "")

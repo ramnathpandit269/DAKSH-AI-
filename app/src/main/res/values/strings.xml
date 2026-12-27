@@ -158,4 +158,9 @@
     <string name="chat_copy_button">कॉपी</string>
     <string name="chat_copied_toast">कॉपी हो गया</string>
     <string name="chat_cleared_toast">चैट साफ़ हो गई</string>
+    <string name="chat_input_placeholder">दक्ष से कुछ भी पूछें…</string>
+    <string name="chat_send_desc">संदेश भेजें</string>
+    <string name="chat_mic_desc">चैट में बोलकर पूछें</string>
+    <string name="section_tools_extensions">टूल्स और कनेक्टेड ऐप्स</string>
+    <string name="section_tools_subtitle">जो टूल चालू होंगे, दक्ष केवल उन्हीं का उपयोग करेगा</string>
 </resources>

@@ -4,6 +4,7 @@ import com.daksh.assistant.brain.DakshAction
 import com.daksh.assistant.brain.GeminiBrainClient
 import com.daksh.assistant.data.PersonaRegistry
 import com.daksh.assistant.data.UserPrefs
+import com.daksh.assistant.memory.WorkflowMemoryStore
 
 data class LocalCommand(
     val action: DakshAction,
@@ -39,6 +40,8 @@ object LocalCommandParser {
     const val ACTION_IN_APP_SEARCH = "IN_APP_SEARCH"
     const val ACTION_IN_APP_CLICK_FIRST = "IN_APP_CLICK_FIRST"
     const val ACTION_READ_NOTIFICATIONS = "READ_NOTIFICATIONS"
+    const val ACTION_TAKE_SELFIE = "TAKE_SELFIE"
+    const val ACTION_TAKE_PHOTO = "TAKE_PHOTO"
     const val REMINDER_SEPARATOR = "||"
     const val WHATSAPP_TARGET_SEPARATOR = "||"
     const val YOUTUBE_AUTOPLAY_MARKER = "||AUTOPLAY"
@@ -126,6 +129,28 @@ object LocalCommandParser {
             return LocalCommand(
                 action = DakshAction("जी $title, पर्सनल मैसेज चेक कर रहा हूँ।", ACTION_READ_NOTIFICATIONS, "", false),
                 shouldMinimize = false,
+            )
+        }
+        if (matchesTakeSelfie(lower, latin)) {
+            return LocalCommand(
+                action = DakshAction(
+                    "अच्छा सा पोज़ दे दीजिए, $title—अभी खींच रहा हूँ!",
+                    ACTION_TAKE_SELFIE,
+                    "FRONT",
+                    false,
+                ),
+                shouldMinimize = true,
+            )
+        }
+        if (matchesTakePhoto(lower, latin)) {
+            return LocalCommand(
+                action = DakshAction(
+                    "अच्छा सा पोज़ दे दीजिए, $title—अभी खींच रहा हूँ!",
+                    ACTION_TAKE_PHOTO,
+                    "BACK",
+                    false,
+                ),
+                shouldMinimize = true,
             )
         }
         detectGlobalAction(lower, latin)?.let { globalKey ->
@@ -259,6 +284,30 @@ object LocalCommandParser {
                     needsConfirm = false,
                 ),
                 shouldMinimize = false,
+            )
+        }
+
+        // 1b. Camera Selfie / Photo Capture
+        if (matchesTakeSelfie(lower, latin)) {
+            return LocalCommand(
+                action = DakshAction(
+                    "अच्छा सा पोज़ दे दीजिए, $title—अभी खींच रहा हूँ!",
+                    ACTION_TAKE_SELFIE,
+                    "FRONT",
+                    false,
+                ),
+                shouldMinimize = true,
+            )
+        }
+        if (matchesTakePhoto(lower, latin)) {
+            return LocalCommand(
+                action = DakshAction(
+                    "अच्छा सा पोज़ दे दीजिए, $title—अभी खींच रहा हूँ!",
+                    ACTION_TAKE_PHOTO,
+                    "BACK",
+                    false,
+                ),
+                shouldMinimize = true,
             )
         }
 
@@ -663,6 +712,35 @@ object LocalCommandParser {
             ),
             shouldMinimize = true,
         )
+    }
+
+    /**
+     * Layer 1 (0 API calls): Parses ONLY simple, unambiguous app-launch commands
+     * (never hijacks multi-step tasks, Q&A, searches, messaging, calling, or sensitive apps).
+     */
+    fun parseLocalAppLaunchOnly(rawInput: String): LocalCommand? {
+        val input = rawInput.trim()
+        if (input.isEmpty()) return null
+        if (!WorkflowMemoryStore.isSimpleLaunchUtterance(input)) return null
+        val normalizedInput = normalizeHindiSttTypos(input)
+        val lower = normalizedInput.lowercase()
+        val latin = transliterateDevanagariToLatin(lower)
+        if (containsInAppActionKeywords(lower, latin)) return null
+        val title = UserPrefs.getUserTitle()
+
+        parseOpenAppTarget(normalizedInput, lower)?.let { appName ->
+            return LocalCommand(
+                action = DakshAction(
+                    replyHi = "खोल रहा हूँ $title: $appName",
+                    action = ACTION_OPEN_APP,
+                    target = appName,
+                    needsConfirm = false,
+                ),
+                shouldMinimize = true,
+            )
+        }
+
+        return parseKnownAppAliasOrFuzzy(normalizedInput)
     }
 
     fun levenshteinDistance(a: String, b: String): Int {
@@ -1946,4 +2024,34 @@ object LocalCommandParser {
         '०' to "0", '१' to "1", '२' to "2", '३' to "3", '४' to "4",
         '५' to "5", '६' to "6", '७' to "7", '८' to "8", '९' to "9",
     )
+
+    fun matchesTakeSelfie(lower: String, latin: String): Boolean {
+        val isVisionAsk = lower.contains("क्या दिख") || lower.contains("देखकर बता") ||
+            lower.contains("ये क्या है") || lower.contains("पढ़ो") || latin.contains("kya dikh")
+        if (isVisionAsk) return false
+        return lower.contains("सेल्फी") ||
+            lower.contains("selfie") ||
+            lower.contains("फ्रंट कैमरा") ||
+            lower.contains("front camera") ||
+            lower.contains("आगे वाला कैमरा") ||
+            latin.contains("selfi")
+    }
+
+    fun matchesTakePhoto(lower: String, latin: String): Boolean {
+        val isVisionAsk = lower.contains("क्या दिख") || lower.contains("देखकर बता") ||
+            lower.contains("ये क्या है") || lower.contains("पढ़ो") || latin.contains("kya dikh") ||
+            lower.contains("बनाओ") || lower.contains("एडिट") || lower.contains("edit")
+        if (isVisionAsk) return false
+        val hasPhotoWord = lower.contains("फोटो") || lower.contains("फ़ोटो") ||
+            lower.contains("तस्वीर") || lower.contains("photo") ||
+            lower.contains("picture") || latin.contains("foto") ||
+            latin.contains("photo") || latin.contains("tasveer")
+        val hasCaptureVerb = lower.contains("खींच") || lower.contains("क्लिक") ||
+            lower.contains("कैप्चर") || lower.contains("ले लो") ||
+            lower.contains("लो") || lower.contains("take") ||
+            lower.contains("click") || lower.contains("capture") ||
+            lower.contains("snap") || latin.contains("khich") ||
+            latin.contains("kheech") || latin.contains("le lo")
+        return hasPhotoWord && hasCaptureVerb
+    }
 }

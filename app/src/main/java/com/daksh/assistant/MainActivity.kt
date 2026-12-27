@@ -104,6 +104,7 @@ class MainActivity : ComponentActivity() {
                 var startTaskModeAfterMicGrant by remember { mutableStateOf(false) }
                 var startAgentPromptMicAfterGrant by remember { mutableStateOf(false) }
                 var startAgentReplyMicAfterGrant by remember { mutableStateOf(false) }
+                var startChatMicAfterGrant by remember { mutableStateOf(false) }
                 var launchVisionAfterCameraGrant by remember { mutableStateOf(false) }
 
                 LaunchedEffect(Unit) {
@@ -195,6 +196,10 @@ class MainActivity : ComponentActivity() {
                                 startAgentReplyMicAfterGrant = false
                                 viewModel.onAgentInlineReplyMicClicked()
                             }
+                            startChatMicAfterGrant -> {
+                                startChatMicAfterGrant = false
+                                viewModel.onChatMicClicked()
+                            }
                             else -> {
                                 viewModel.onSpeakButtonClicked()
                             }
@@ -205,6 +210,7 @@ class MainActivity : ComponentActivity() {
                         startLiveAfterMicGrant = false
                         startAgentPromptMicAfterGrant = false
                         startAgentReplyMicAfterGrant = false
+                        startChatMicAfterGrant = false
                         viewModel.onMicPermissionDenied()
                     }
                 }
@@ -415,6 +421,22 @@ class MainActivity : ComponentActivity() {
                     },
                     onAgentInlineReplySubmitted = viewModel::onAgentInlineReplySubmitted,
                     onAgentQuickConfirmBlocked = viewModel::onAgentQuickConfirmBlocked,
+                    onChatInputChanged = viewModel::onChatInputChanged,
+                    onChatMicClicked = {
+                        if (hasMicPermission() || uiState.isChatListening) {
+                            viewModel.onChatMicClicked()
+                        } else {
+                            startServiceAfterMicGrant = false
+                            startLiveAfterMicGrant = false
+                            startTaskModeAfterMicGrant = false
+                            startAgentPromptMicAfterGrant = false
+                            startAgentReplyMicAfterGrant = false
+                            startChatMicAfterGrant = true
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    },
+                    onChatSendClicked = viewModel::onChatSendClicked,
+                    onToggleTool = viewModel::onToggleTool,
                 )
             }
         }

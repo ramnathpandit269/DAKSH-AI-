@@ -15,7 +15,15 @@ object ActiveSessionContext {
     const val ACTION_LOCK_GOAL_TOOL = "GOAL_TOOL"
 
     private const val MAX_RECENT_STEPS = 5
-    private const val MAX_SCREEN_SUMMARY_CHARS = 280
+    private const val MAX_SCREEN_SUMMARY_CHARS = 180
+
+    data class ActionAttempt(
+        val action: String,
+        val targetLabel: String,
+        val screenBefore: String,
+        val screenAfter: String,
+        val changedScreen: Boolean,
+    )
 
     data class Snapshot(
         val originalGoal: String = "",
@@ -23,6 +31,7 @@ object ActiveSessionContext {
         val currentAppOrSite: String = "",
         val reasonOpened: String = "",
         val recentSteps: List<String> = emptyList(),
+        val recentAttempts: List<ActionAttempt> = emptyList(),
         val lastScreenSummary: String = "",
     ) {
         val isActive: Boolean get() = originalGoal.isNotBlank()
@@ -34,6 +43,7 @@ object ActiveSessionContext {
     private var currentAppOrSite: String = ""
     private var reasonOpened: String = ""
     private val recentSteps = ArrayDeque<String>()
+    private val recentAttempts = ArrayDeque<ActionAttempt>()
     private var lastScreenSummary: String = ""
 
     fun startSession(
@@ -43,11 +53,12 @@ object ActiveSessionContext {
         reason: String = "",
     ) {
         synchronized(lock) {
-            originalGoal = goal.trim().take(280)
+            originalGoal = goal.trim().take(240)
             lockedActionType = lockedAction.trim().uppercase()
-            currentAppOrSite = appOrSite.trim().take(80)
-            reasonOpened = reason.trim().take(180)
+            currentAppOrSite = appOrSite.trim().take(60)
+            reasonOpened = reason.trim().take(140)
             recentSteps.clear()
+            recentAttempts.clear()
             lastScreenSummary = ""
         }
     }
@@ -55,22 +66,66 @@ object ActiveSessionContext {
     fun updateAppOrSite(appOrSite: String, reason: String = "") {
         synchronized(lock) {
             if (appOrSite.isNotBlank()) {
-                currentAppOrSite = appOrSite.trim().take(80)
+                currentAppOrSite = appOrSite.trim().take(60)
             }
             if (reason.isNotBlank()) {
-                reasonOpened = reason.trim().take(180)
+                reasonOpened = reason.trim().take(140)
             }
         }
     }
 
     fun recordStep(stepSummary: String) {
-        val clean = stepSummary.replace(Regex("\\s+"), " ").trim().take(120)
+        val clean = stepSummary.replace(Regex("\\s+"), " ").trim().take(100)
         if (clean.isEmpty()) return
         synchronized(lock) {
             if (recentSteps.lastOrNull() == clean) return
             recentSteps.addLast(clean)
             while (recentSteps.size > MAX_RECENT_STEPS) {
                 recentSteps.removeFirst()
+            }
+        }
+    }
+
+    fun recordActionAttempt(
+        action: String,
+        targetLabel: String,
+        screenBefore: String,
+        screenAfter: String,
+    ) {
+        val cleanAction = action.trim().uppercase().take(20)
+        val cleanTarget = targetLabel.replace(Regex("\\s+"), " ").trim().take(36)
+        val beforeShort = shortSig(screenBefore)
+        val afterShort = shortSig(screenAfter)
+        val changed = screenBefore != screenAfter
+        val attempt = ActionAttempt(
+            action = cleanAction,
+            targetLabel = cleanTarget,
+            screenBefore = beforeShort,
+            screenAfter = afterShort,
+            changedScreen = changed,
+        )
+        synchronized(lock) {
+            recentAttempts.addLast(attempt)
+            while (recentAttempts.size > MAX_RECENT_STEPS) {
+                recentAttempts.removeFirst()
+            }
+        }
+    }
+
+    fun hasFailedOnCurrentScreen(
+        action: String,
+        targetLabel: String,
+        currentScreenSig: String,
+    ): Boolean {
+        val cleanAction = action.trim().uppercase()
+        val cleanTarget = targetLabel.replace(Regex("\\s+"), " ").trim().lowercase()
+        val currentShort = shortSig(currentScreenSig)
+        return synchronized(lock) {
+            recentAttempts.any { attempt ->
+                !attempt.changedScreen &&
+                    attempt.action == cleanAction &&
+                    attempt.screenBefore == currentShort &&
+                    attempt.targetLabel.lowercase() == cleanTarget
             }
         }
     }
@@ -89,6 +144,7 @@ object ActiveSessionContext {
             currentAppOrSite = currentAppOrSite,
             reasonOpened = reasonOpened,
             recentSteps = recentSteps.toList(),
+            recentAttempts = recentAttempts.toList(),
             lastScreenSummary = lastScreenSummary,
         )
     }
@@ -100,30 +156,41 @@ object ActiveSessionContext {
             currentAppOrSite = ""
             reasonOpened = ""
             recentSteps.clear()
+            recentAttempts.clear()
             lastScreenSummary = ""
         }
     }
+
+    private fun shortSig(raw: String): String =
+        raw.substringAfterLast(':').take(6).ifBlank { raw.take(6) }
 
     fun formatForPrompt(): String {
         val snap = snapshot()
         if (!snap.isActive) return ""
         return buildString {
-            appendLine("ACTIVE SESSION MEMORY:")
-            appendLine("- Original goal: ${snap.originalGoal}")
+            appendLine("SESSION:")
+            appendLine("goal: ${snap.originalGoal}")
             if (snap.lockedActionType.isNotBlank()) {
-                appendLine("- Locked action type: ${snap.lockedActionType}")
+                appendLine("lock: ${snap.lockedActionType}")
             }
             if (snap.currentAppOrSite.isNotBlank()) {
-                appendLine("- Current app/site: ${snap.currentAppOrSite}")
+                appendLine("app: ${snap.currentAppOrSite}")
             }
             if (snap.reasonOpened.isNotBlank()) {
-                appendLine("- Why opened: ${snap.reasonOpened}")
+                appendLine("why: ${snap.reasonOpened}")
             }
-            if (snap.recentSteps.isNotEmpty()) {
-                appendLine("- Recent completed steps: ${snap.recentSteps.joinToString(" -> ")}")
+            if (snap.recentAttempts.isNotEmpty()) {
+                val formatted = snap.recentAttempts.joinToString(" | ") { a ->
+                    val tgt = if (a.targetLabel.isNotBlank()) " '${a.targetLabel}'" else ""
+                    val outcome = if (a.changedScreen) "OK" else "FAILED(no change-DO NOT REPEAT)"
+                    "${a.action}$tgt [${a.screenBefore}->${a.screenAfter} $outcome]"
+                }
+                appendLine("last5: $formatted")
+            } else if (snap.recentSteps.isNotEmpty()) {
+                appendLine("last5: ${snap.recentSteps.joinToString(" -> ")}")
             }
             if (snap.lastScreenSummary.isNotBlank()) {
-                append("- Current screen summary: ${snap.lastScreenSummary}")
+                append("screen: ${snap.lastScreenSummary}")
             }
         }.trim()
     }

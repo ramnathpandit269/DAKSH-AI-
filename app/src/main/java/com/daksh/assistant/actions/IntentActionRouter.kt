@@ -15,14 +15,19 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.AlarmClock
 import android.provider.CalendarContract
+import android.provider.MediaStore
 import android.provider.Settings
+import android.telecom.TelecomManager
+import android.telecom.VideoProfile
 import androidx.core.content.ContextCompat
 import com.daksh.assistant.automation.DakshAccessibilityService
 import com.daksh.assistant.brain.DakshAction
 import com.daksh.assistant.brain.GeminiBrainClient
 import com.daksh.assistant.data.SecurePrefsManager
 import com.daksh.assistant.data.UserPrefs
+import com.daksh.assistant.memory.CachedWorkflow
 import com.daksh.assistant.memory.TaskMemoryStore
+import com.daksh.assistant.memory.WorkflowMemoryStore
 import com.daksh.assistant.vision.CameraVisionHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -191,6 +196,8 @@ object IntentActionRouter {
             LocalCommandParser.ACTION_SET_REMINDER,
             LocalCommandParser.ACTION_YOUTUBE_SEARCH,
             LocalCommandParser.ACTION_WHATSAPP_MESSAGE,
+            LocalCommandParser.ACTION_TAKE_SELFIE,
+            LocalCommandParser.ACTION_TAKE_PHOTO,
             -> true
             else -> false
         }
@@ -280,6 +287,16 @@ object IntentActionRouter {
             LocalCommandParser.ACTION_DISMISS_TIMER -> handleDismissTimer(context)
             LocalCommandParser.ACTION_SET_REMINDER -> handleSetReminder(context, target)
             LocalCommandParser.ACTION_READ_NOTIFICATIONS -> handleReadNotifications(context)
+            LocalCommandParser.ACTION_TAKE_SELFIE -> return handleCameraCaptureAsync(
+                context = context,
+                useFrontCamera = true,
+                onAsyncReply = onAsyncReply,
+            )
+            LocalCommandParser.ACTION_TAKE_PHOTO -> return handleCameraCaptureAsync(
+                context = context,
+                useFrontCamera = false,
+                onAsyncReply = onAsyncReply,
+            )
             LocalCommandParser.ACTION_YOUTUBE_SEARCH -> return handleYouTubeSearch(
                 context = context,
                 rawTarget = target,
@@ -305,6 +322,61 @@ object IntentActionRouter {
             else -> action.replyHi
         }
         return ExecutionResult(reply)
+    }
+
+    fun handleCameraCaptureAsync(
+        context: Context,
+        useFrontCamera: Boolean,
+        onAsyncReply: ((String) -> Unit)? = null,
+    ): ExecutionResult {
+        val title = UserPrefs.getUserTitle(context)
+        val opened = openCameraIntent(context, useFrontCamera = useFrontCamera)
+        if (!opened) {
+            return ExecutionResult(
+                reply = "$title, कैमरा ऐप खुल नहीं सका। कृपया मैन्युअली कैमरा खोल लीजिए।",
+                awaitingAsyncReply = false,
+            )
+        }
+        val poseLine = "अच्छा सा पोज़ दे दीजिए, $title—अभी खींच रहा हूँ!"
+        if (onAsyncReply == null) {
+            return ExecutionResult(
+                reply = "$poseLine कैमरा खुल गया है — अगर ज़रूरत हो तो शटर बटन दबा दीजिए।",
+                awaitingAsyncReply = false,
+            )
+        }
+        helperScope.launch {
+            try {
+                kotlinx.coroutines.delay(2000L)
+                val svc = DakshAccessibilityService.instance
+                var clicked = false
+                if (svc != null) {
+                    repeat(3) {
+                        if (!clicked) {
+                            clicked = svc.tryClickCameraShutterButton()
+                            if (!clicked) kotlinx.coroutines.delay(350L)
+                        }
+                    }
+                }
+                val resultMsg = if (clicked) {
+                    if (useFrontCamera) {
+                        "बढ़िया सेल्फी खींच दी, $title!"
+                    } else {
+                        "फ़ोटो खींच दी, $title!"
+                    }
+                } else {
+                    "कैमरा खुल गया है, $title—इस कैमरा ऐप में शटर बटन अपने आप नहीं मिला, कृपया एक बार खुद टैप कर दीजिए।"
+                }
+                mainHandler.post { onAsyncReply(resultMsg) }
+            } catch (_: Exception) {
+                mainHandler.post {
+                    onAsyncReply("कैमरा खुल गया है, $title—कृपया शटर बटन खुद दबा दीजिए।")
+                }
+            }
+        }
+        return ExecutionResult(
+            reply = poseLine,
+            awaitingAsyncReply = true,
+        )
     }
 
     /**
@@ -441,6 +513,104 @@ object IntentActionRouter {
     fun executeCallFromAi(context: Context, target: String, dynamicSay: String): String =
         handleCall(context, target, dynamicSay)
 
+    /**
+     * Direct Contacts / Phone Dialer fallback supporting both audio and video calls
+     * (when supported by the device's default dialer).
+     */
+    fun executeVideoOrAudioDialerFallback(
+        context: Context,
+        target: String,
+        preferVideo: Boolean,
+        dynamicSay: String = "",
+    ): String {
+        val title = UserPrefs.getUserTitle(context)
+        if (target.isBlank()) {
+            return if (preferVideo) {
+                "$title, वीडियो कॉल के लिए कॉन्टैक्ट नाम या नंबर साफ़ नहीं मिला।"
+            } else {
+                "$title, कॉल करने के लिए नंबर या नाम नहीं मिला।"
+            }
+        }
+        val normalizedDigits = target.replace(Regex("[\\s\\-()]"), "")
+        val isPhoneNumber = normalizedDigits.matches(Regex("^\\+?\\d{3,}$"))
+        val phoneNumber = if (isPhoneNumber) {
+            normalizedDigits
+        } else {
+            val hasContactsPerm = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.READ_CONTACTS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasContactsPerm) {
+                return "$title, कॉन्टैक्ट खोजने के लिए READ_CONTACTS अनुमति चालू करें।"
+            }
+            lookupContactPhoneNumber(context, target)
+                ?: return "$title, \"$target\" नाम का कोई नंबर कॉन्टैक्ट्स में नहीं मिला।"
+        }
+
+        val telUri = Uri.parse("tel:${Uri.encode(phoneNumber)}")
+        val hasCallPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CALL_PHONE,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasCallPerm) {
+            val callIntent = Intent(Intent.ACTION_CALL, telUri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (preferVideo) {
+                    putExtra(TelecomManager.EXTRA_START_CALL_WITH_VIDEO_STATE, VideoProfile.STATE_BIDIRECTIONAL)
+                }
+            }
+            if (tryStartActivity(context, callIntent)) {
+                return dynamicSay.ifBlank {
+                    if (preferVideo) {
+                        "जी $title, डायरेक्ट डायलर से $target को वीडियो कॉल लगा रहा हूँ।"
+                    } else {
+                        "जी $title, डायरेक्ट डायलर से $target को कॉल लगा रहा हूँ।"
+                    }
+                }
+            }
+        }
+        val dialIntent = Intent(Intent.ACTION_DIAL, telUri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (preferVideo) {
+                putExtra(TelecomManager.EXTRA_START_CALL_WITH_VIDEO_STATE, VideoProfile.STATE_BIDIRECTIONAL)
+            }
+        }
+        return if (tryStartActivity(context, dialIntent)) {
+            if (preferVideo) {
+                "$title, $target का नंबर डायलर में खोल दिया है — वहाँ से वीडियो या ऑडियो कॉल दबा सकते हैं।"
+            } else {
+                "$title, $target का नंबर डायलर में खोल दिया है।"
+            }
+        } else {
+            "$title, इस डिवाइस पर कॉल ऐप उपलब्ध नहीं है।"
+        }
+    }
+
+    /**
+     * Launches the device camera app directly, preferring front camera for selfies.
+     */
+    fun openCameraIntent(context: Context, useFrontCamera: Boolean): Boolean {
+        val intent = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (useFrontCamera) {
+                putExtra("android.intent.extras.CAMERA_FACING", 1)
+                putExtra("android.intent.extras.LENS_FACING_FRONT", 1)
+                putExtra("android.intent.extra.USE_FRONT_CAMERA", true)
+                putExtra("camerafacing", "front")
+                putExtra("previous_mode", "front")
+            }
+        }
+        if (tryStartActivity(context, intent)) return true
+        val fallback = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (useFrontCamera) {
+                putExtra("android.intent.extras.CAMERA_FACING", 1)
+                putExtra("android.intent.extra.USE_FRONT_CAMERA", true)
+            }
+        }
+        return tryStartActivity(context, fallback)
+    }
+
     fun executeChromeFromAi(context: Context, query: String, dynamicSay: String): String {
         UserPrefs.init(context)
         return handleChrome(context, query, dynamicSay)
@@ -448,6 +618,50 @@ object IntentActionRouter {
 
     private fun handleDynamicAppLaunch(context: Context, rawTarget: String): String =
         launchAppOrPlayStore(context, rawTarget).reply
+
+    fun launchCachedWorkflow(context: Context, workflow: CachedWorkflow): AppLaunchResult {
+        val title = UserPrefs.getUserTitle(context)
+        if (workflow.actionType != WorkflowMemoryStore.ACTION_OPEN_PACKAGE) {
+            return AppLaunchResult("", false, false, false, "")
+        }
+        if (DakshAccessibilityService.isBlockedFinancialPackage(workflow.packageOrTarget) ||
+            DakshAccessibilityService.isBlockedFinancialAppName(workflow.appLabel)
+        ) {
+            return AppLaunchResult(
+                reply = "$title, सुरक्षा के लिए UPI या बैंकिंग ऐप (${workflow.appLabel}) में मैं ऑटोमेशन नहीं करता। कृपया इसे खुद खोलकर इस्तेमाल करें।",
+                openedInstalledApp = false,
+                openedPlayStoreSearch = false,
+                blockedSensitive = true,
+                targetName = workflow.appLabel,
+            )
+        }
+        val pm = context.packageManager
+        val launchIntent = pm.getLaunchIntentForPackage(workflow.packageOrTarget)?.apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return if (launchIntent != null && tryStartActivity(context, launchIntent)) {
+            AppLaunchResult(
+                reply = "${workflow.appLabel} खोल दिया $title!",
+                openedInstalledApp = true,
+                openedPlayStoreSearch = false,
+                blockedSensitive = false,
+                targetName = workflow.appLabel,
+            )
+        } else {
+            AppLaunchResult("", false, false, false, "")
+        }
+    }
+
+    fun recordWorkflowAlias(context: Context, userPhrase: String, appName: String) {
+        if (!WorkflowMemoryStore.isSimpleLaunchUtterance(userPhrase)) return
+        val resolved = findInstalledApp(context.packageManager, appName) ?: return
+        WorkflowMemoryStore.recordAppLaunch(
+            context = context,
+            userPhrase = userPhrase,
+            packageName = resolved.packageName,
+            appLabel = resolved.label,
+        )
+    }
 
     fun launchAppOrPlayStore(context: Context, rawTarget: String): AppLaunchResult {
         val title = UserPrefs.getUserTitle(context)
@@ -492,6 +706,12 @@ object IntentActionRouter {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             return if (launchIntent != null && tryStartActivity(context, launchIntent)) {
+                WorkflowMemoryStore.recordAppLaunch(
+                    context = context,
+                    userPhrase = rawTarget,
+                    packageName = resolved.packageName,
+                    appLabel = resolved.label,
+                )
                 AppLaunchResult(
                     reply = "${resolved.label} खोल दिया $title!",
                     openedInstalledApp = true,

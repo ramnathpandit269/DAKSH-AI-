@@ -2,7 +2,9 @@ package com.daksh.assistant.ui
 
 import android.Manifest
 import android.app.Application
+import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -22,14 +24,18 @@ import com.daksh.assistant.brain.NetworkUtils
 import com.daksh.assistant.brain.SmartModelRouter
 import com.daksh.assistant.data.ConnectionLogStore
 import com.daksh.assistant.data.ConnectionResult
+import com.daksh.assistant.data.DakshTool
 import com.daksh.assistant.data.GeminiApiClient
 import com.daksh.assistant.data.GeminiModels
 import com.daksh.assistant.data.PersonaConfig
 import com.daksh.assistant.data.PersonaRegistry
 import com.daksh.assistant.data.PersonaVoiceGender
 import com.daksh.assistant.data.SecurePrefsManager
+import com.daksh.assistant.data.ToolPreferences
+import com.daksh.assistant.data.ToolsConfig
 import com.daksh.assistant.data.UserPrefs
 import com.daksh.assistant.memory.TaskMemoryStore
+import com.daksh.assistant.memory.WorkflowMemoryStore
 import com.daksh.assistant.notifications.DakshNotificationListener
 import com.daksh.assistant.notifications.PersonalNotificationAnnouncer
 import com.daksh.assistant.vision.CameraVisionHelper
@@ -83,6 +89,9 @@ data class DakshUiState(
     val savedUserTitle: String = UserPrefs.DEFAULT_USER_TITLE,
     val whatsappConfirmBeforeSend: Boolean = UserPrefs.DEFAULT_WHATSAPP_CONFIRM,
     val voiceBoostEnabled: Boolean = UserPrefs.DEFAULT_VOICE_BOOST,
+    val chatInput: String = "",
+    val isChatListening: Boolean = false,
+    val toolsConfig: ToolsConfig = ToolsConfig(),
 )
 
 class DakshViewModel(application: Application) : AndroidViewModel(application) {
@@ -198,6 +207,12 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(voiceBoostEnabled = enabled) }
             }
         }
+        ToolPreferences.init(application)
+        viewModelScope.launch {
+            ToolPreferences.configFlow.collect { cfg ->
+                _uiState.update { it.copy(toolsConfig = cfg) }
+            }
+        }
         viewModelScope.launch {
             voiceEngine.isSpeaking.collect { speaking ->
                 FloatingDakshService.setExternalSpeaking(speaking)
@@ -292,6 +307,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             savedUserTitle = UserPrefs.getUserTitle(getApplication()),
             whatsappConfirmBeforeSend = UserPrefs.isWhatsAppConfirmBeforeSend(getApplication()),
             voiceBoostEnabled = UserPrefs.isVoiceBoostEnabled(getApplication()),
+            toolsConfig = ToolPreferences.getConfig(getApplication()),
         )
     }
 
@@ -466,7 +482,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             taskLoop.stopTask()
         }
         voiceEngine.stopAll()
-        FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+        FloatingDakshService.forceHideEdgeGlow()
         _uiState.update {
             it.copy(
                 isLiveMode = false,
@@ -591,6 +607,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         }
         _isAgentPromptListening.value = false
         _isAgentReplyListening.value = false
+        _uiState.update { it.copy(isChatListening = false) }
     }
 
     fun onAgentPromptChanged(newValue: String) {
@@ -748,6 +765,16 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
 
         val hwCmd = LocalCommandParser.parseHardwareOrSystemOnly(prompt)
         if (hwCmd != null) {
+            val reqTool = toolForLocalAction(hwCmd.action.action)
+            if (reqTool != null && !isToolEnabled(reqTool)) {
+                val msg = ToolPreferences.disabledMessageHi(reqTool, UserPrefs.getUserTitle(getApplication()))
+                taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, msg)
+                AgentTimelineStore.upsertStep(1, AgentStepStatus.BLOCKED, "Tool Off", msg)
+                AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = msg, modelBadge = "Tool Off")
+                keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                voiceEngine.speakFinal(msg) { FloatingDakshService.forceHideEdgeGlow() }
+                return
+            }
             val execReply = IntentActionRouter.execute(getApplication(), hwCmd.action, prompt)
             taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, execReply)
             AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, "Flash-3.5", execReply)
@@ -757,6 +784,42 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
             }
             return
+        }
+
+        if (isToolEnabled(DakshTool.UNIVERSAL_APPS_PLAY_STORE)) {
+            val cached = WorkflowMemoryStore.lookup(getApplication(), prompt)
+            if (cached != null) {
+                val launch = IntentActionRouter.launchCachedWorkflow(getApplication(), cached)
+                if (launch.openedInstalledApp || launch.blockedSensitive) {
+                    if (launch.openedInstalledApp) {
+                        _externalAppLaunchEvents.tryEmit(Unit)
+                    }
+                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, launch.reply)
+                    AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, "Cache", launch.reply)
+                    AgentTimelineStore.finishSession(completedCleanly = launch.openedInstalledApp, finalMessage = launch.reply, modelBadge = "Cache")
+                    keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                    voiceEngine.speakFinal(launch.reply) {
+                        FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                    }
+                    return
+                }
+            }
+            val localLaunch = LocalCommandParser.parseLocalAppLaunchOnly(prompt)
+            if (localLaunch != null) {
+                val launch = IntentActionRouter.launchAppOrPlayStore(getApplication(), localLaunch.action.target)
+                if (launch.openedInstalledApp) {
+                    IntentActionRouter.recordWorkflowAlias(getApplication(), prompt, localLaunch.action.target)
+                    _externalAppLaunchEvents.tryEmit(Unit)
+                }
+                taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, launch.reply)
+                AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, "Local", launch.reply)
+                AgentTimelineStore.finishSession(completedCleanly = launch.openedInstalledApp, finalMessage = launch.reply, modelBadge = "Local")
+                keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                voiceEngine.speakFinal(launch.reply) {
+                    FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                }
+                return
+            }
         }
 
         val isOnlineWithKey = NetworkUtils.isOnline(getApplication()) && brainClient.hasApiKey()
@@ -809,6 +872,15 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
 
             when (decision.intent) {
                 "whatsapp_send" -> {
+                    if (!isToolEnabled(DakshTool.WHATSAPP_TOOLS)) {
+                        val msg = ToolPreferences.disabledMessageHi(DakshTool.WHATSAPP_TOOLS, UserPrefs.getUserTitle(getApplication()))
+                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, msg)
+                        AgentTimelineStore.upsertStep(1, AgentStepStatus.BLOCKED, routerBadge, msg)
+                        AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = msg, modelBadge = routerBadge)
+                        keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                        voiceEngine.speakFinal(msg) { FloatingDakshService.forceHideEdgeGlow() }
+                        return@launch
+                    }
                     val step1Say = decision.say.ifBlank { "WhatsApp पर मैसेज भेजने की तैयारी कर रहा हूँ।" }
                     AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, routerBadge, step1Say)
                     executeAgentWhatsAppStep(
@@ -822,6 +894,15 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 "youtube_play" -> {
+                    if (!isToolEnabled(DakshTool.YOUTUBE_CONTROL)) {
+                        val msg = ToolPreferences.disabledMessageHi(DakshTool.YOUTUBE_CONTROL, UserPrefs.getUserTitle(getApplication()))
+                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, msg)
+                        AgentTimelineStore.upsertStep(1, AgentStepStatus.BLOCKED, routerBadge, msg)
+                        AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = msg, modelBadge = routerBadge)
+                        keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                        voiceEngine.speakFinal(msg) { FloatingDakshService.forceHideEdgeGlow() }
+                        return@launch
+                    }
                     val query = decision.query.ifBlank { prompt }
                     val step1Say = decision.say.ifBlank { "YouTube खोलकर प्ले कर रहा हूँ।" }
                     AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, routerBadge, step1Say)
@@ -863,6 +944,15 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 "open_app" -> {
+                    if (!isToolEnabled(DakshTool.UNIVERSAL_APPS_PLAY_STORE)) {
+                        val msg = ToolPreferences.disabledMessageHi(DakshTool.UNIVERSAL_APPS_PLAY_STORE, UserPrefs.getUserTitle(getApplication()))
+                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, msg)
+                        AgentTimelineStore.upsertStep(1, AgentStepStatus.BLOCKED, routerBadge, msg)
+                        AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = msg, modelBadge = routerBadge)
+                        keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                        voiceEngine.speakFinal(msg) { FloatingDakshService.forceHideEdgeGlow() }
+                        return@launch
+                    }
                     val targetApp = decision.app.ifBlank { decision.query.ifBlank { prompt } }
                     val reply = IntentActionRouter.executeOpenAppFromAi(getApplication(), targetApp, decision.say)
                     val launchedOk = !reply.contains("इंस्टॉल नहीं") &&
@@ -887,6 +977,15 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 "chrome_search" -> {
+                    if (!isToolEnabled(DakshTool.UNIVERSAL_APPS_PLAY_STORE)) {
+                        val msg = ToolPreferences.disabledMessageHi(DakshTool.UNIVERSAL_APPS_PLAY_STORE, UserPrefs.getUserTitle(getApplication()))
+                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, msg)
+                        AgentTimelineStore.upsertStep(1, AgentStepStatus.BLOCKED, routerBadge, msg)
+                        AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = msg, modelBadge = routerBadge)
+                        keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                        voiceEngine.speakFinal(msg) { FloatingDakshService.forceHideEdgeGlow() }
+                        return@launch
+                    }
                     handedOffToAsync = true
                     val chromeQuery = decision.query.ifBlank { decision.app.ifBlank { prompt } }
                     val planSay = decision.say.ifBlank { "${UserPrefs.getUserTitle(getApplication())}, Chrome खोल रहा हूँ।" }
@@ -907,6 +1006,15 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 "call" -> {
+                    if (!isToolEnabled(DakshTool.PHONE_CONTACTS_CALLING)) {
+                        val msg = ToolPreferences.disabledMessageHi(DakshTool.PHONE_CONTACTS_CALLING, UserPrefs.getUserTitle(getApplication()))
+                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, msg)
+                        AgentTimelineStore.upsertStep(1, AgentStepStatus.BLOCKED, routerBadge, msg)
+                        AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = msg, modelBadge = routerBadge)
+                        keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                        voiceEngine.speakFinal(msg) { FloatingDakshService.forceHideEdgeGlow() }
+                        return@launch
+                    }
                     val target = decision.phone.ifBlank { decision.contact }
                     val reply = IntentActionRouter.executeCallFromAi(getApplication(), target, decision.say)
                     ensureCompactFloatingOrbIfPossible()
@@ -921,6 +1029,15 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 "task" -> {
+                    if (!isToolEnabled(DakshTool.UNIVERSAL_APPS_PLAY_STORE)) {
+                        val msg = ToolPreferences.disabledMessageHi(DakshTool.UNIVERSAL_APPS_PLAY_STORE, UserPrefs.getUserTitle(getApplication()))
+                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, msg)
+                        AgentTimelineStore.upsertStep(1, AgentStepStatus.BLOCKED, routerBadge, msg)
+                        AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = msg, modelBadge = routerBadge)
+                        keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                        voiceEngine.speakFinal(msg) { FloatingDakshService.forceHideEdgeGlow() }
+                        return@launch
+                    }
                     handedOffToAsync = true
                     val planSay = decision.say.ifBlank { "${UserPrefs.getUserTitle(getApplication())}, टास्क प्लान तैयार है — शुरू कर रहा हूँ।" }
                     AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, routerBadge, planSay)
@@ -1262,6 +1379,122 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(voiceBoostEnabled = enabled) }
     }
 
+    fun onToggleTool(tool: DakshTool, enabled: Boolean) {
+        ToolPreferences.setEnabled(getApplication(), tool, enabled)
+    }
+
+    fun onChatInputChanged(newValue: String) {
+        _uiState.update { it.copy(chatInput = newValue, voiceError = null) }
+    }
+
+    fun onChatSendClicked() {
+        val text = _uiState.value.chatInput.trim()
+        if (text.isEmpty()) return
+        _uiState.update { it.copy(chatInput = "", isChatListening = false, voiceError = null) }
+        askBrain(
+            userText = text,
+            speakResponses = false,
+            fromLiveLoop = false,
+            directChatMode = true,
+        )
+    }
+
+    fun onChatMicClicked() {
+        if (_uiState.value.isChatListening) {
+            _uiState.update { it.copy(isChatListening = false) }
+            voiceEngine.stopListening()
+            FloatingDakshService.forceHideEdgeGlow()
+            return
+        }
+        if (_uiState.value.isLiveMode) {
+            stopLiveMode()
+        }
+        _isAgentPromptListening.value = false
+        _isAgentReplyListening.value = false
+        voiceEngine.stopAll()
+        _uiState.update { it.copy(isChatListening = true, voiceError = null) }
+        FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.16f)
+        voiceEngine.startListening(
+            onTranscript = { transcript ->
+                _uiState.update { it.copy(isChatListening = false) }
+                voiceEngine.stopListening()
+                FloatingDakshService.forceHideEdgeGlow()
+                val cleaned = transcript.trim()
+                if (cleaned.isNotEmpty()) {
+                    _uiState.update { it.copy(chatInput = "", voiceError = null) }
+                    askBrain(
+                        userText = cleaned,
+                        speakResponses = true,
+                        fromLiveLoop = false,
+                        directChatMode = true,
+                    )
+                }
+            },
+            onError = { errorMsg ->
+                _uiState.update { it.copy(isChatListening = false, voiceError = errorMsg) }
+                FloatingDakshService.forceHideEdgeGlow()
+            },
+            onAmplitude = { amp ->
+                FloatingDakshService.updateExternalGlowAmplitude(amp)
+                _uiState.update { it.copy(orbAmplitude = amp) }
+            },
+            onPartialResult = { partial ->
+                if (partial.isNotBlank()) {
+                    _uiState.update { it.copy(chatInput = partial) }
+                }
+            },
+        )
+    }
+
+    private fun isToolEnabled(tool: DakshTool): Boolean =
+        ToolPreferences.isEnabled(tool, getApplication())
+
+    private fun isDeviceMediaPlaying(): Boolean {
+        return runCatching {
+            val am = getApplication<Application>().getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            am?.isMusicActive == true
+        }.getOrDefault(false)
+    }
+
+    private fun toolForLocalAction(action: String): DakshTool? = when (action) {
+        LocalCommandParser.ACTION_SET_ALARM,
+        LocalCommandParser.ACTION_DISMISS_ALARM,
+        LocalCommandParser.ACTION_SET_TIMER,
+        LocalCommandParser.ACTION_DISMISS_TIMER,
+        LocalCommandParser.ACTION_SET_REMINDER,
+        -> DakshTool.ALARMS_TIMERS_CALENDAR
+
+        LocalCommandParser.ACTION_TAKE_SELFIE,
+        LocalCommandParser.ACTION_TAKE_PHOTO,
+        -> DakshTool.CAMERA_SELFIE
+
+        LocalCommandParser.ACTION_WHATSAPP_MESSAGE,
+        LocalCommandParser.ACTION_WHATSAPP_TYPE_SEND,
+        -> DakshTool.WHATSAPP_TOOLS
+
+        LocalCommandParser.ACTION_YOUTUBE_SEARCH,
+        -> DakshTool.YOUTUBE_CONTROL
+
+        LocalCommandParser.ACTION_OPEN_APP,
+        -> DakshTool.UNIVERSAL_APPS_PLAY_STORE
+
+        else -> null
+    }
+
+    private fun replyToolDisabled(
+        tool: DakshTool,
+        speakResponses: Boolean,
+        fromLiveLoop: Boolean,
+    ) {
+        val msg = ToolPreferences.disabledMessageHi(tool, UserPrefs.getUserTitle(getApplication()))
+        finishSimpleViewModelReply(
+            action = DakshAction(msg, GeminiBrainClient.ACTION_REPLY_ONLY, "", false),
+            speakResponses = speakResponses,
+            fromLiveLoop = fromLiveLoop,
+            handOffToFloatingBubble = false,
+        )
+    }
+
     private fun triggerWakeBurst(durationMs: Long = WAKE_BURST_DURATION_MS) {
         wakeBurstJob?.cancel()
         wakeBurstJob = null
@@ -1288,6 +1521,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         userText: String,
         speakResponses: Boolean,
         fromLiveLoop: Boolean,
+        directChatMode: Boolean = false,
     ) {
         val current = _uiState.value
         if (current.isAskingBrain || brainAskJob?.isActive == true) return
@@ -1306,6 +1540,38 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        // Layer 1 (0 API calls): handle obvious local hardware/system actions & cached workflows offline first
+        if (!directChatMode && prompt.isNotEmpty()) {
+            val hwCmd = LocalCommandParser.parseHardwareOrSystemOnly(prompt)
+            if (hwCmd != null) {
+                executeLocalCommandResult(hwCmd, prompt, speakResponses, fromLiveLoop)
+                return
+            }
+            if (isToolEnabled(DakshTool.UNIVERSAL_APPS_PLAY_STORE)) {
+                val cached = WorkflowMemoryStore.lookup(getApplication(), prompt)
+                if (cached != null) {
+                    val launch = IntentActionRouter.launchCachedWorkflow(getApplication(), cached)
+                    if (launch.openedInstalledApp || launch.blockedSensitive) {
+                        if (launch.openedInstalledApp) {
+                            _externalAppLaunchEvents.tryEmit(Unit)
+                        }
+                        finishSimpleViewModelReply(
+                            action = DakshAction(launch.reply, LocalCommandParser.ACTION_OPEN_APP, cached.appLabel, false),
+                            speakResponses = speakResponses,
+                            fromLiveLoop = fromLiveLoop,
+                            handOffToFloatingBubble = launch.openedInstalledApp && FloatingDakshService.isRunning.value,
+                        )
+                        return
+                    }
+                }
+                val localLaunch = LocalCommandParser.parseLocalAppLaunchOnly(prompt)
+                if (localLaunch != null) {
+                    executeLocalCommandResult(localLaunch, prompt, speakResponses, fromLiveLoop)
+                    return
+                }
+            }
+        }
+
         val isOnlineWithKey = NetworkUtils.isOnline(getApplication()) && brainClient.hasApiKey()
         if (!isOnlineWithKey) {
             runOfflineOrFallbackCommand(prompt, speakResponses, fromLiveLoop)
@@ -1320,15 +1586,46 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 voiceError = null,
             )
         }
-        if (prompt.isNotEmpty()) {
+        if (prompt.isNotEmpty() && !directChatMode) {
             triggerWakeBurst()
             voiceEngine.speakThinkingFillerNow()
         }
 
-        val screenHint = captureExternalScreenHint()
+        val screenHint = if (directChatMode) "" else captureExternalScreenHint()
         brainAskJob = viewModelScope.launch {
             var handedOffToLoopOrAsync = false
             try {
+            val isLiveInfo = GeminiBrainClient.isLiveInfoQuery(prompt)
+            if (directChatMode) {
+                if (isLiveInfo && !isToolEnabled(DakshTool.GOOGLE_LIVE_SEARCH)) {
+                    replyToolDisabled(DakshTool.GOOGLE_LIVE_SEARCH, speakResponses, fromLiveLoop = false)
+                    return@launch
+                }
+                streamDetailedChatResponse(
+                    prompt = prompt,
+                    screenHint = "",
+                    speakResponses = speakResponses,
+                    fromLiveLoop = false,
+                    enableGoogleSearch = isLiveInfo && isToolEnabled(DakshTool.GOOGLE_LIVE_SEARCH),
+                )
+                return@launch
+            }
+            if (isLiveInfo) {
+                if (isToolEnabled(DakshTool.GOOGLE_LIVE_SEARCH)) {
+                    streamDetailedChatResponse(
+                        prompt = prompt,
+                        screenHint = "",
+                        speakResponses = speakResponses,
+                        fromLiveLoop = fromLiveLoop,
+                        enableGoogleSearch = true,
+                    )
+                    return@launch
+                } else {
+                    replyToolDisabled(DakshTool.GOOGLE_LIVE_SEARCH, speakResponses, fromLiveLoop = false)
+                    return@launch
+                }
+            }
+
             val pendingHint = PendingTaskManager.getActive()
             val decision = brainClient.classifyOnlineCommand(
                 userText = prompt,
@@ -1352,6 +1649,10 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
 
             when (decision.intent) {
                 "whatsapp_send" -> {
+                    if (!isToolEnabled(DakshTool.WHATSAPP_TOOLS)) {
+                        replyToolDisabled(DakshTool.WHATSAPP_TOOLS, speakResponses, fromLiveLoop = false)
+                        return@launch
+                    }
                     val handOff = FloatingDakshService.isRunning.value
                     val previewAction = DakshAction(
                         replyHi = decision.say,
@@ -1435,6 +1736,14 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
 
                 "provide_number" -> {
                     val pending = PendingTaskManager.getActive()
+                    if (pending != null && !isToolEnabled(DakshTool.WHATSAPP_TOOLS)) {
+                        replyToolDisabled(DakshTool.WHATSAPP_TOOLS, speakResponses, fromLiveLoop = false)
+                        return@launch
+                    }
+                    if (pending == null && decision.phone.length >= 7 && !isToolEnabled(DakshTool.PHONE_CONTACTS_CALLING)) {
+                        replyToolDisabled(DakshTool.PHONE_CONTACTS_CALLING, speakResponses, fromLiveLoop = false)
+                        return@launch
+                    }
                     val handOff = FloatingDakshService.isRunning.value
                     val previewAction = DakshAction(
                         replyHi = decision.say,
@@ -1515,7 +1824,15 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
 
                 "youtube_play" -> {
                     PendingTaskManager.clear()
-                    val handOff = FloatingDakshService.isRunning.value
+                    if (!isToolEnabled(DakshTool.YOUTUBE_CONTROL)) {
+                        replyToolDisabled(DakshTool.YOUTUBE_CONTROL, speakResponses, fromLiveLoop = false)
+                        return@launch
+                    }
+                    // Immediately stop any auto-restarting mic loop when media/YouTube starts
+                    liveLoopRestartJob?.cancel()
+                    liveLoopRestartJob = null
+                    voiceEngine.stopListening()
+                    _uiState.update { it.copy(isLiveMode = false) }
                     val ytAction = DakshAction(
                         replyHi = decision.say,
                         action = LocalCommandParser.ACTION_YOUTUBE_SEARCH,
@@ -1540,19 +1857,13 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                             if (speakResponses) {
                                 keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
                                 voiceEngine.speakFinal(asyncReply) {
-                                    finishViewModelFollowUp(fromLiveLoop = fromLiveLoop, handOffToFloatingBubble = handOff)
+                                    FloatingDakshService.forceHideEdgeGlow()
                                 }
                             } else {
-                                finishViewModelFollowUp(fromLiveLoop = fromLiveLoop, handOffToFloatingBubble = handOff)
+                                FloatingDakshService.forceHideEdgeGlow()
                             }
                         },
                     )
-                    if (handOff) {
-                        liveLoopRestartJob?.cancel()
-                        liveLoopRestartJob = null
-                        FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.24f)
-                        _uiState.update { it.copy(isLiveMode = false) }
-                    }
                     _externalAppLaunchEvents.tryEmit(Unit)
                     if (execResult.awaitingAsyncReply) {
                         _uiState.update {
@@ -1568,7 +1879,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         return@launch
                     }
-                    finishSimpleViewModelReply(ytAction.copy(replyHi = execResult.reply), speakResponses, fromLiveLoop, handOff)
+                    finishSimpleViewModelReply(ytAction.copy(replyHi = execResult.reply), speakResponses, fromLiveLoop = false, handOffToFloatingBubble = false)
                 }
 
                 "open_app" -> {
@@ -1587,10 +1898,15 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                         _externalAppLaunchEvents.tryEmit(Unit)
                         finishSimpleViewModelReply(hwCmd.action.copy(replyHi = spoken), speakResponses, fromLiveLoop, handOff)
                     } else {
+                        if (!isToolEnabled(DakshTool.UNIVERSAL_APPS_PLAY_STORE)) {
+                            replyToolDisabled(DakshTool.UNIVERSAL_APPS_PLAY_STORE, speakResponses, fromLiveLoop = false)
+                            return@launch
+                        }
                         val targetApp = decision.app.ifBlank { decision.query.ifBlank { prompt } }
                         val reply = IntentActionRouter.executeOpenAppFromAi(getApplication(), targetApp, decision.say)
                         val launchedOk = !reply.contains("इंस्टॉल नहीं") && !reply.contains("खुल नहीं सका") && !reply.contains("साफ़ नहीं मिला")
                         if (launchedOk) {
+                            IntentActionRouter.recordWorkflowAlias(getApplication(), prompt, targetApp)
                             if (handOff) {
                                 liveLoopRestartJob?.cancel()
                                 liveLoopRestartJob = null
@@ -1610,34 +1926,68 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
 
                 "video_call" -> {
                     PendingTaskManager.clear()
-                    handedOffToLoopOrAsync = true
                     val targetApp = decision.app.ifBlank {
                         IntentActionRouter.pickBestAppForAction(getApplication(), ActiveSessionContext.ACTION_LOCK_VIDEO_CALL)
                     }
-                    val contactHint = decision.contact.ifBlank { decision.phone }.trim()
-                    val sayHi = decision.say.ifBlank {
-                        val title = UserPrefs.getUserTitle(getApplication())
-                        if (contactHint.isNotBlank()) {
-                            "$title, $targetApp पर $contactHint को वीडियो कॉल लगा रहा हूँ!"
-                        } else {
-                            "$title, $targetApp खोलकर वीडियो कॉल बटन ढूंढ रहा हूँ!"
-                        }
+                    val reqCallTool = if (targetApp.contains("whatsapp", ignoreCase = true)) {
+                        DakshTool.WHATSAPP_TOOLS
+                    } else {
+                        DakshTool.PHONE_CONTACTS_CALLING
                     }
-                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, sayHi)
-                    launchTaskLoopFromViewModel(
-                        goal = prompt,
-                        initialTargetApp = targetApp,
-                        actionPreview = DakshAction(sayHi, GeminiBrainClient.ACTION_APP_TASK, targetApp, false),
-                        initialDynamicSay = sayHi,
-                        fromLiveLoop = fromLiveLoop,
-                        lockedActionType = ActiveSessionContext.ACTION_LOCK_VIDEO_CALL,
-                        reasonOpened = "User requested VIDEO_CALL${if (contactHint.isNotBlank()) " to $contactHint" else ""}",
-                    )
+                    if (!isToolEnabled(reqCallTool)) {
+                        replyToolDisabled(reqCallTool, speakResponses, fromLiveLoop = false)
+                        return@launch
+                    }
+                    val contactHint = decision.contact.ifBlank { decision.phone }.trim()
+                    if (targetApp.isBlank() && contactHint.isNotBlank()) {
+                        val dialReply = IntentActionRouter.executeVideoOrAudioDialerFallback(
+                            context = getApplication(),
+                            target = contactHint,
+                            preferVideo = true,
+                            dynamicSay = decision.say,
+                        )
+                        _externalAppLaunchEvents.tryEmit(Unit)
+                        finishSimpleViewModelReply(
+                            DakshAction(dialReply, GeminiBrainClient.ACTION_CALL, contactHint, false),
+                            speakResponses,
+                            fromLiveLoop,
+                            false,
+                        )
+                    } else {
+                        handedOffToLoopOrAsync = true
+                        val sayHi = decision.say.ifBlank {
+                            val title = UserPrefs.getUserTitle(getApplication())
+                            if (contactHint.isNotBlank()) {
+                                "$title, $targetApp पर $contactHint को वीडियो कॉल लगा रहा हूँ!"
+                            } else {
+                                "$title, $targetApp खोलकर वीडियो कॉल बटन ढूंढ रहा हूँ!"
+                            }
+                        }
+                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, sayHi)
+                        launchTaskLoopFromViewModel(
+                            goal = prompt,
+                            initialTargetApp = targetApp,
+                            actionPreview = DakshAction(sayHi, GeminiBrainClient.ACTION_APP_TASK, targetApp, false),
+                            initialDynamicSay = sayHi,
+                            fromLiveLoop = fromLiveLoop,
+                            lockedActionType = ActiveSessionContext.ACTION_LOCK_VIDEO_CALL,
+                            reasonOpened = "User requested VIDEO_CALL${if (contactHint.isNotBlank()) " to $contactHint" else ""}",
+                        )
+                    }
                 }
 
                 "voice_call" -> {
                     PendingTaskManager.clear()
                     val explicitApp = decision.app.trim()
+                    val reqCallTool = if (explicitApp.contains("whatsapp", ignoreCase = true)) {
+                        DakshTool.WHATSAPP_TOOLS
+                    } else {
+                        DakshTool.PHONE_CONTACTS_CALLING
+                    }
+                    if (!isToolEnabled(reqCallTool)) {
+                        replyToolDisabled(reqCallTool, speakResponses, fromLiveLoop = false)
+                        return@launch
+                    }
                     if (explicitApp.isNotBlank() && !explicitApp.equals("phone", ignoreCase = true) && !explicitApp.equals("dialer", ignoreCase = true)) {
                         handedOffToLoopOrAsync = true
                         val contactHint = decision.contact.ifBlank { decision.phone }.trim()
@@ -1669,6 +2019,10 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
 
                 "read_message" -> {
                     PendingTaskManager.clear()
+                    if (!isToolEnabled(DakshTool.WHATSAPP_TOOLS)) {
+                        replyToolDisabled(DakshTool.WHATSAPP_TOOLS, speakResponses, fromLiveLoop = false)
+                        return@launch
+                    }
                     handedOffToLoopOrAsync = true
                     val targetApp = decision.app.ifBlank {
                         IntentActionRouter.pickBestAppForAction(getApplication(), ActiveSessionContext.ACTION_LOCK_READ_MESSAGE)
@@ -1688,8 +2042,29 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
 
+                "take_selfie", "take_photo" -> {
+                    PendingTaskManager.clear()
+                    if (!isToolEnabled(DakshTool.CAMERA_SELFIE)) {
+                        replyToolDisabled(DakshTool.CAMERA_SELFIE, speakResponses, fromLiveLoop = false)
+                        return@launch
+                    }
+                    val isSelfie = decision.intent == "take_selfie"
+                    val actionCode = if (isSelfie) LocalCommandParser.ACTION_TAKE_SELFIE else LocalCommandParser.ACTION_TAKE_PHOTO
+                    val previewAction = DakshAction(decision.say, actionCode, if (isSelfie) "FRONT" else "BACK", false)
+                    executeLocalCommandResult(
+                        localCmd = com.daksh.assistant.actions.LocalCommand(previewAction, shouldMinimize = true),
+                        prompt = prompt,
+                        speakResponses = speakResponses,
+                        fromLiveLoop = fromLiveLoop,
+                    )
+                }
+
                 "goal_tool" -> {
                     PendingTaskManager.clear()
+                    if (!isToolEnabled(DakshTool.UNIVERSAL_APPS_PLAY_STORE)) {
+                        replyToolDisabled(DakshTool.UNIVERSAL_APPS_PLAY_STORE, speakResponses, fromLiveLoop = false)
+                        return@launch
+                    }
                     handedOffToLoopOrAsync = true
                     val title = UserPrefs.getUserTitle(getApplication())
                     val installedApps = IntentActionRouter.listInstalledAppNames(getApplication())
@@ -1731,6 +2106,10 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
 
                 "call" -> {
                     PendingTaskManager.clear()
+                    if (!isToolEnabled(DakshTool.PHONE_CONTACTS_CALLING)) {
+                        replyToolDisabled(DakshTool.PHONE_CONTACTS_CALLING, speakResponses, fromLiveLoop = false)
+                        return@launch
+                    }
                     val target = decision.phone.ifBlank { decision.contact }
                     val reply = IntentActionRouter.executeCallFromAi(getApplication(), target, decision.say)
                     _externalAppLaunchEvents.tryEmit(Unit)
@@ -1744,6 +2123,10 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
 
                 "chrome_search" -> {
                     PendingTaskManager.clear()
+                    if (!isToolEnabled(DakshTool.UNIVERSAL_APPS_PLAY_STORE)) {
+                        replyToolDisabled(DakshTool.UNIVERSAL_APPS_PLAY_STORE, speakResponses, fromLiveLoop = false)
+                        return@launch
+                    }
                     handedOffToLoopOrAsync = true
                     val chromeQuery = decision.query.ifBlank { decision.app.ifBlank { prompt } }
                     val chromeGoal = if (IntentActionRouter.resolveKnownWebsiteUrl(chromeQuery) != null &&
@@ -1779,6 +2162,10 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                             hwCmd
                         }
                         executeLocalCommandResult(customized, prompt, speakResponses, fromLiveLoop)
+                        return@launch
+                    }
+                    if (!isToolEnabled(DakshTool.UNIVERSAL_APPS_PLAY_STORE)) {
+                        replyToolDisabled(DakshTool.UNIVERSAL_APPS_PLAY_STORE, speakResponses, fromLiveLoop = false)
                         return@launch
                     }
                     handedOffToLoopOrAsync = true
@@ -1822,6 +2209,42 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                             fromLiveLoop,
                             false,
                         )
+                        return@launch
+                    }
+
+                    // Single-call RPM-saving fast path ONLY when fullReply is genuinely complete (not a 1-line intro ending with ':')
+                    if (GeminiBrainClient.looksCompleteDetailedReply(decision.fullReply, prompt)) {
+                        wakeBurstJob?.cancel()
+                        wakeBurstJob = null
+                        val cleanFull = GeminiBrainClient.cleanLatexToUnicode(decision.fullReply)
+                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, cleanFull)
+                        _uiState.update {
+                            it.copy(
+                                isWakeBurst = false,
+                                isAskingBrain = false,
+                                brainStatus = null,
+                                brainAction = DakshAction(cleanFull, GeminiBrainClient.ACTION_REPLY_ONLY, "", false),
+                                voiceError = null,
+                            )
+                        }
+                        if (speakResponses) {
+                            val spoken = if (GeminiBrainClient.shouldUseTtsSummary(cleanFull)) {
+                                decision.say.ifBlank {
+                                    GeminiBrainClient.buildSmartTtsSummary(
+                                        cleanFull,
+                                        UserPrefs.getUserTitle(getApplication()),
+                                    )
+                                }
+                            } else {
+                                cleanFull
+                            }
+                            keepTtsOnStopUntilMs = System.currentTimeMillis() + 45000L
+                            voiceEngine.speakFinal(spoken) {
+                                finishViewModelFollowUp(fromLiveLoop = fromLiveLoop, handOffToFloatingBubble = false)
+                            }
+                        } else {
+                            finishViewModelFollowUp(fromLiveLoop = fromLiveLoop, handOffToFloatingBubble = false)
+                        }
                         return@launch
                     }
 
@@ -2062,6 +2485,12 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        val reqTool = toolForLocalAction(localCmd.action.action)
+        if (reqTool != null && !isToolEnabled(reqTool)) {
+            replyToolDisabled(reqTool, speakResponses, fromLiveLoop = false)
+            return
+        }
+
         if (localCmd.action.action == GeminiBrainClient.ACTION_APP_TASK &&
             !localCmd.action.needsConfirm
         ) {
@@ -2156,6 +2585,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         screenHint: String,
         speakResponses: Boolean,
         fromLiveLoop: Boolean,
+        enableGoogleSearch: Boolean = false,
     ) {
         var streamedSentenceCount = 0
         var useSummaryTts = GeminiBrainClient.isFormulaOrLongStructuredQuery(prompt)
@@ -2168,6 +2598,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             userText = prompt,
             screenContextHint = screenHint,
             forceDetailedChat = true,
+            enableGoogleSearch = enableGoogleSearch,
             onStatus = { status ->
                 _uiState.update { it.copy(brainStatus = status) }
             },
@@ -2406,12 +2837,20 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         fromLiveLoop: Boolean,
         handOffToFloatingBubble: Boolean,
     ) {
+        if (isDeviceMediaPlaying()) {
+            liveLoopRestartJob?.cancel()
+            liveLoopRestartJob = null
+            voiceEngine.stopListening()
+            _uiState.update { it.copy(isLiveMode = false) }
+            FloatingDakshService.forceHideEdgeGlow()
+            return
+        }
         if (handOffToFloatingBubble && FloatingDakshService.isRunning.value) {
             FloatingDakshService.startFollowUpTurn()
         } else if (fromLiveLoop && _uiState.value.isLiveMode) {
             scheduleNextLiveListen(delayMs = 550L)
-        } else if (!_uiState.value.isLiveMode) {
-            FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+        } else {
+            FloatingDakshService.forceHideEdgeGlow()
         }
     }
 
@@ -2482,13 +2921,12 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                     actionPreview = actionPreview,
                 )
             },
-            onTaskFinished = { completedCleanly ->
-                _uiState.update { it.copy(brainStatus = null) }
-                if (fromLiveLoop && _uiState.value.isLiveMode && completedCleanly) {
-                    scheduleNextLiveListen(delayMs = 900L)
-                } else if (!_uiState.value.isLiveMode) {
-                    FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
-                }
+            onTaskFinished = { _ ->
+                liveLoopRestartJob?.cancel()
+                liveLoopRestartJob = null
+                voiceEngine.stopListening()
+                _uiState.update { it.copy(brainStatus = null, isLiveMode = false) }
+                FloatingDakshService.forceHideEdgeGlow()
             },
         )
     }
@@ -2539,6 +2977,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             },
             onError = { errorMsg ->
                 voiceEngine.stopListening()
+                FloatingDakshService.forceHideEdgeGlow()
                 val waitingInline = taskLoop.taskStatus.value == DakshTaskLoop.TaskStatus.BLOCKED_SENSITIVE ||
                     AgentTimelineStore.state.value.runStatus == AgentRunStatus.WAITING_FOR_YOU
                 if (waitingInline) {
@@ -2579,7 +3018,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         liveLoopRestartJob?.cancel()
         brainAskJob?.cancel()
         taskLoop.stopTask()
-        FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+        FloatingDakshService.forceHideEdgeGlow()
         voiceEngine.release()
         taskMemoryStore.close()
     }

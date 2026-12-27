@@ -53,6 +53,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.daksh.assistant.agent.AgentTimelineUiState
+import com.daksh.assistant.data.DakshTool
 import com.daksh.assistant.data.PersonaConfig
 import com.daksh.assistant.data.PersonaRegistry
 import com.daksh.assistant.data.PersonaVoiceGender
@@ -165,6 +166,10 @@ fun DakshScreen(
     onAgentInlineReplyMicClicked: () -> Unit = {},
     onAgentInlineReplySubmitted: () -> Unit = {},
     onAgentQuickConfirmBlocked: () -> Unit = {},
+    onChatInputChanged: (String) -> Unit = {},
+    onChatMicClicked: () -> Unit = {},
+    onChatSendClicked: () -> Unit = {},
+    onToggleTool: (DakshTool, Boolean) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     var selectedTab by rememberSaveable { mutableStateOf(DakshTab.HOME) }
@@ -263,8 +268,13 @@ fun DakshScreen(
                             chats = chats,
                             streamingReply = uiState.brainAction?.replyHi,
                             isStreaming = uiState.isAskingBrain,
+                            chatInput = uiState.chatInput,
+                            isChatListening = uiState.isChatListening,
                             activePersona = activePersona,
                             onClearChatsClicked = onClearChatsClicked,
+                            onChatInputChanged = onChatInputChanged,
+                            onChatMicClicked = onChatMicClicked,
+                            onChatSendClicked = onChatSendClicked,
                         )
 
                         DakshTab.AGENT -> AgentScreen(
@@ -329,6 +339,7 @@ fun DakshScreen(
                             onSaveUserTitleClicked = onSaveUserTitleClicked,
                             onToggleWhatsAppConfirmBeforeSend = onToggleWhatsAppConfirmBeforeSend,
                             onToggleVoiceBoost = onToggleVoiceBoost,
+                            onToggleTool = onToggleTool,
                         )
                     }
                 }

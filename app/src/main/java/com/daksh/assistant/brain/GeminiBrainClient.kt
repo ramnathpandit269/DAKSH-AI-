@@ -9,6 +9,7 @@ import com.daksh.assistant.data.GeminiModels
 import com.daksh.assistant.data.PersonaConfig
 import com.daksh.assistant.data.PersonaRegistry
 import com.daksh.assistant.data.SecurePrefsManager
+import com.daksh.assistant.data.SharedHttpClient
 import com.daksh.assistant.data.UserPrefs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -44,6 +45,7 @@ data class OnlineCommandDecision(
     val app: String,
     val say: String,
     val actionType: String = "",
+    val fullReply: String = "",
 )
 
 data class AutonomousToolPlan(
@@ -56,7 +58,7 @@ data class AutonomousToolPlan(
 
 class GeminiBrainClient(
     private val prefsManager: SecurePrefsManager,
-    private val client: OkHttpClient = defaultHttpClient(),
+    private val client: OkHttpClient = SharedHttpClient.apiClient,
 ) {
 
     @Volatile
@@ -106,6 +108,7 @@ class GeminiBrainClient(
         userText: String,
         screenContextHint: String = "",
         forceDetailedChat: Boolean = false,
+        enableGoogleSearch: Boolean = false,
         onStatus: (String) -> Unit,
         onStreamReply: ((String) -> Unit)? = null,
         onSentenceChunk: ((sentence: String, isFirstSentence: Boolean) -> Unit)? = null,
@@ -143,29 +146,44 @@ class GeminiBrainClient(
         }
 
         clearLastError()
-        val sessionCtx = ActiveSessionContext.formatForPrompt()
+        val usePlainTextMode = forceDetailedChat || enableGoogleSearch
+        val sessionCtx = if (enableGoogleSearch) "" else ActiveSessionContext.formatForPrompt()
         val promptWithContext = buildString {
             if (sessionCtx.isNotBlank()) {
                 appendLine(sessionCtx)
                 appendLine()
             }
-            if (screenContextHint.isNotBlank()) {
+            if (!enableGoogleSearch && screenContextHint.isNotBlank()) {
                 appendLine("Currently open screen UI elements:\n${screenContextHint.take(900)}")
                 appendLine()
             }
-            append("User command: $cleanedInput")
+            append(if (usePlainTextMode) cleanedInput else "User command: $cleanedInput")
         }
         val models = SmartModelRouter.planChatModels(
             savedModel = prefsManager.getSelectedModel(),
             userText = cleanedInput,
             hasImage = false,
-            forceDetailedChat = forceDetailedChat,
+            forceDetailedChat = usePlainTextMode,
+            enableGoogleSearch = enableGoogleSearch,
         )
-        val payload = buildPayloadJson(promptWithContext, maxOutputTokens = STREAM_MAX_OUTPUT_TOKENS).toString()
+        val payload = if (usePlainTextMode) {
+            buildPlainChatPayloadJson(
+                userText = promptWithContext,
+                maxOutputTokens = CHAT_MAX_OUTPUT_TOKENS,
+                enableGoogleSearch = enableGoogleSearch,
+            ).toString()
+        } else {
+            buildPayloadJson(
+                userText = promptWithContext,
+                maxOutputTokens = CHAT_MAX_OUTPUT_TOKENS,
+            ).toString()
+        }
         runStreamingWithFallback(
             apiKey = apiKey,
             models = models,
             payloadJson = payload,
+            isPlainText = usePlainTextMode,
+            hasGoogleSearchTool = enableGoogleSearch,
             fallbackReplyHi = offlineIdentityReply ?: OFFLINE_FRIENDLY_REPLY_HI,
             onStatus = onStatus,
             onStreamReply = onStreamReply,
@@ -482,6 +500,17 @@ class GeminiBrainClient(
         }
     }
 
+    private fun overrideMaxOutputTokens(basePayloadJson: String, maxTokens: Int): String = try {
+        val root = JSONObject(basePayloadJson)
+        val genConfig = root.optJSONObject("generationConfig") ?: JSONObject().also {
+            root.put("generationConfig", it)
+        }
+        genConfig.put("maxOutputTokens", maxTokens)
+        root.toString()
+    } catch (_: Exception) {
+        basePayloadJson
+    }
+
     /**
      * Lightweight Gemma 4 JSON helper (thinkingLevel="minimal") so main
      * gemini-3.5-flash-lite quota stays reserved for study/detailed answers.
@@ -685,23 +714,36 @@ class GeminiBrainClient(
                 "generationConfig",
                 JSONObject()
                     .put("temperature", 0.25)
-                    .put("maxOutputTokens", 220),
+                    .put("maxOutputTokens", 4096),
             )
         }.toString()
 
         clearLastError()
-        val models = SmartModelRouter.planTaskModels(
-            savedModel = prefsManager.getSelectedModel(),
-            kind = SmartModelRouter.RouteKind.QUERY_CLEAN,
-            escalationLevel = 0,
-            strictHighQuota = strictHighQuota,
-        )
+        val models = if (strictHighQuota) {
+            SmartModelRouter.planTaskModels(
+                savedModel = prefsManager.getSelectedModel(),
+                kind = SmartModelRouter.RouteKind.TASK_STEP,
+                escalationLevel = 0,
+                strictHighQuota = true,
+            )
+        } else {
+            SmartModelRouter.planTinyIntentModels(
+                savedModel = prefsManager.getSelectedModel(),
+                hasScreenHint = screenContextHint.isNotBlank(),
+                userText = cleanedInput,
+            )
+        }
 
         for ((index, model) in models.withIndex()) {
             val hasNext = index < models.lastIndex
+            val modelBasePayload = if (model.startsWith("gemma", ignoreCase = true)) {
+                overrideMaxOutputTokens(basePayload, 256)
+            } else {
+                basePayload
+            }
             val useThinking = shouldIncludeThinkingConfig(model)
             val payloadWithThinking = preparePayloadForModel(
-                basePayloadJson = basePayload,
+                basePayloadJson = modelBasePayload,
                 model = model,
                 includeThinkingConfig = useThinking,
             )
@@ -709,7 +751,7 @@ class GeminiBrainClient(
             if (useThinking && attempt.code == HTTP_BAD_REQUEST) {
                 markThinkingConfigUnsupported(model)
                 ConnectionLogStore.append("ROUTER $model HTTP 400 with thinkingConfig -> retrying plain")
-                attempt = executeHelperPost(apiKey, model, basePayload)
+                attempt = executeHelperPost(apiKey, model, modelBasePayload)
             }
             if (attempt.code in 200..299) {
                 val embeddedErr = extractApiError(attempt.body)
@@ -757,14 +799,15 @@ class GeminiBrainClient(
     private fun buildOnlineRouterSystemInstruction(persona: PersonaConfig): String {
         val userTitle = UserPrefs.getUserTitle()
         val nowTime = formatCurrentLocalTimeHint()
-        return "You are ${persona.hindiName} (${persona.codeName}), a warm, natural, human-like voice AI companion named दक्ष (Daksh) created by अक्षय कुमार (Akshay Kumar) to help with coding, studying, conversations, and mobile smart tasks. " +
+        return "You are ${persona.hindiName} (${persona.codeName}), a warm, witty, lightly funny Hindi/Hinglish buddy named दक्ष (Daksh) created by अक्षय कुमार (Akshay Kumar) to help with coding, studying, conversations, and mobile smart tasks. " +
             "Current local date & time: $nowTime. " +
-            "Personality: ${persona.styleBadge} (${persona.styleSubtitle}). Pace: ${persona.replyPaceHint} Address user respectfully and warmly as \"$userTitle\". " +
-            "TONE RULE: Match the user's exact language and vibe (Hindi, Hinglish, or Bhojpuri like 'का हाल बा' / 'फिल्म चलाव'). Sound genuinely warm, friendly, and human — NEVER give dry/robotic disclaimers like 'मैं एक डिजिटल प्राणी हूँ' or 'एक AI मॉडल के रूप में'. " +
+            "Personality: ${persona.styleBadge} (${persona.styleSubtitle}). Pace: ${persona.replyPaceHint} Address user warmly as \"$userTitle\". " +
+            "DUAL-TONE PERSONALITY: During casual chat, greetings, and daily phone tasks, talk like a cheerful, witty, lightly funny best friend (use subtle natural humor and match Hindi, Hinglish, or Bhojpuri vibe). Automatically switch to 100% clear, serious, accurate, zero-joke explanations for study, formulas, coding, and troubleshooting! NEVER give dry/robotic disclaimers like 'मैं एक डिजिटल प्राणी हूँ' or 'एक AI मॉडल के रूप में'. " +
+            "SAFETY RULE: NEVER automate, guess, or handle UPI, banking, payments, transfers, OTPs, PINs, or passwords. " +
             "Classify the user's utterance and extract structured intent parameters in STRICT RAW JSON (no markdown fences). " +
             "JSON schema (all keys required):\n" +
             "{\n" +
-            "  \"intent\": \"chat|whatsapp_send|video_call|voice_call|read_message|goal_tool|youtube_play|open_app|call|chrome_search|task|provide_number\",\n" +
+            "  \"intent\": \"chat|whatsapp_send|video_call|voice_call|read_message|take_selfie|take_photo|goal_tool|youtube_play|open_app|call|chrome_search|task|provide_number\",\n" +
             "  \"action_type\": \"VIDEO_CALL|VOICE_CALL|READ_MESSAGE|SEND_MESSAGE|GOAL_TOOL|\",\n" +
             "  \"contact\": \"extracted contact name or empty string\",\n" +
             "  \"phone\": \"digits only if user spoke a phone number, else empty string\",\n" +
@@ -772,21 +815,28 @@ class GeminiBrainClient(
             "  \"query\": \"clean search keywords or website name/URL ONLY (NO filler words like 'यूट्यूब खोलो', 'सर्च करो', 'चालू कर दो', 'चलाओ', 'चलाव', 'चैनल', 'लेटेस्ट', 'ओके', 'प्लीज')\",\n" +
             "  \"autoplay\": true,\n" +
             "  \"app\": \"target app name if user explicitly named one, else empty string\",\n" +
-            "  \"say\": \"ONE warm, lively, natural persona-appropriate line matching the user's language (Hindi/Hinglish/Bhojpuri) and addressing $userTitle\"\n" +
+            "  \"say\": \"ONE warm, lively, natural persona-appropriate spoken line matching the user's language (Hindi/Hinglish/Bhojpuri) and addressing $userTitle\",\n" +
+            "  \"full_reply\": \"ONLY for intent='chat' on study/knowledge/coding/project/creation queries (like 'लूडो गेम बनाओ', math formulas, code, essays): write the COMPLETE, detailed, well-structured Hindi answer using clean Markdown headings, bullets, steps, Unicode math (never raw LaTeX), and ready-to-use complete code if requested. Empty string for action intents or tiny greetings.\"\n" +
             "}\n" +
+            "SINGLE-CALL RICH ANSWER vs. REAL ACTION RULE (CRITICAL):\n" +
+            "- ACT FIRST (DON'T ASK UNNECESSARILY): For clear action goals (searching/selecting a product, opening a tool, starting a project, finding a video, setting an alarm), AUTOMATICALLY choose the best installed app or free website, announce the choice in 1 short Hindi sentence in \"say\", and route directly to execution (never ask 'which app/website should I use?').\n" +
+            "- Question / Study / Coding / Creation Request (e.g. '10th formulas', 'लूडो गेम बनाओ', 'HTML गेम का कोड दो', 'समझाओ'): set intent=\"chat\", write a COMPLETE, rich, thorough answer inside \"full_reply\" (NEVER a hollow 2-line teaser like 'बहुत मजेदार प्रोजेक्ट है!'), and put a short natural 1-line Hindi intro in \"say\".\n" +
+            "- Device/App Action: pick the REAL action intent so Daksh performs real Accessibility/Intent steps — NEVER answer with a generic Google search tutorial.\n" +
             "DIRECT ACTION LOCK RULES (never pick the wrong default even if no app name is spoken):\n" +
             "- video_call: User asks for a VIDEO CALL (e.g. 'वीडियो कॉल करो', 'video call lagao', 'is vyakti ko video call karo'). Set action_type=\"VIDEO_CALL\", leave \"message\" empty. Leave \"app\" empty if not named so Daksh picks the best installed video-call app automatically.\n" +
             "- voice_call: User asks for a VOICE/AUDIO call in an app (e.g. 'WhatsApp पर वॉइस कॉल करो', 'audio call lagao'). For plain phone calls use \"call\". Set action_type=\"VOICE_CALL\", leave \"message\" empty.\n" +
             "- read_message: User wants to READ latest messages/chats aloud (e.g. 'मैसेज पढ़ो', 'क्या मैसेज आया है', 'uska message sunao', 'read messages'). Set action_type=\"READ_MESSAGE\", leave \"message\" empty — NEVER type or reply!\n" +
+            "- take_selfie: User asks to take a selfie or front camera photo (e.g. 'सेल्फी खींचो', 'selfie lo').\n" +
+            "- take_photo: User asks to take/click a photo with the camera (e.g. 'फोटो खींचो', 'तस्वीर लो', 'take a photo').\n" +
             "- whatsapp_send: ONLY when user explicitly asks to send/write a message (e.g. 'पापा जी को बोलो खाना खा लीजिए', 'Mummy ko msg karo dawai le le'). Set action_type=\"SEND_MESSAGE\", compose a polite human message in \"message\".\n" +
-            "- goal_tool: User gives a high-level creation/editing/project goal WITHOUT naming a specific app or website (e.g. 'एक गेम बनाओ', 'पोस्टर बनाओ', 'पीडीएफ एडिट करो', 'वीडियो एडिट करना है', 'रिज़्यूमे बनाओ') and wants it done on-phone/online. Set action_type=\"GOAL_TOOL\". (If user only asks 'कैसे बनाएं' or for text/code/explanation, use \"chat\" instead!)\n" +
+            "- goal_tool: When user wants to open/use a live phone app or free website workflow to create/edit/build something without naming the app (e.g. 'पोस्टर बनाओ किसी ऐप में', 'पीडीएफ एडिट करो फोन में'). Pick the best app/free website automatically and route here. If user only asks for code/answers in chat (like 'HTML गेम का कोड दो'), prefer intent=\"chat\" with complete ready-to-use output inside \"full_reply\".\n" +
             "- provide_number: ONLY when ACTIVE PENDING CONTEXT exists AND user actually speaks a phone number or clarifies the missing contact name (or cancels). NEVER use provide_number for greetings or general questions — classify those as \"chat\"!\n" +
             "- youtube_play: Songs, videos, movies/films (including Bhojpuri commands), bhajans, YouTube channel latest video, YouTube search/play. Put ONLY clean keywords in \"query\", and set \"autoplay\": true if user wants to play/watch/listen.\n" +
             "- call: Plain phone dialer call to a contact name or number (set action_type=\"VOICE_CALL\").\n" +
             "- chrome_search: Web search OR opening a website directly in Chrome. Put clean site name/URL or query in \"query\" and set \"app\": \"chrome\".\n" +
             "- open_app: Opening a single installed app. Put app name in \"app\".\n" +
-            "- task: Multi-step UI automation, cross-app tasks, shopping, scrolling/clicking on screen, or hardware toggles (torch, volume, alarm, timer, notification reading).\n" +
-            "- chat: Greetings, casual conversation, personal chat, identity questions, knowledge/study/coding/project explanations where the user wants a COMPLETE structured written answer."
+            "- task: Multi-step UI automation, cross-app tasks, shopping (go up to selected item/cart/checkout screen then pause for manual payment), scrolling/clicking on screen, or hardware toggles (torch, volume, alarm, timer, notification reading).\n" +
+            "- chat: Greetings, casual conversation, personal chat, identity questions, knowledge/study/coding/project requests with COMPLETE structured answer in \"full_reply\"."
     }
 
     internal fun parseOnlineCommandDecision(rawText: String): OnlineCommandDecision? {
@@ -802,6 +852,8 @@ class GeminiBrainClient(
         val app = obj.optString("app", "").trim()
         val actionType = obj.optString("action_type", "").trim().uppercase()
         val say = sanitizeForTts(obj.optString("say", "").trim())
+        val rawFullReply = obj.optString("full_reply", "").trim()
+        val fullReply = if (rawFullReply.isNotEmpty()) cleanLatexToUnicode(rawFullReply) else ""
         return OnlineCommandDecision(
             intent = intent,
             contact = contact,
@@ -812,6 +864,7 @@ class GeminiBrainClient(
             app = app,
             say = say,
             actionType = actionType,
+            fullReply = fullReply,
         )
     }
 
@@ -970,6 +1023,8 @@ class GeminiBrainClient(
         apiKey: String,
         models: List<String>,
         payloadJson: String,
+        isPlainText: Boolean = false,
+        hasGoogleSearchTool: Boolean = false,
         fallbackReplyHi: String = OFFLINE_FRIENDLY_REPLY_HI,
         onStatus: (String) -> Unit,
         onStreamReply: ((String) -> Unit)?,
@@ -991,13 +1046,18 @@ class GeminiBrainClient(
                 apiKey = apiKey,
                 model = model,
                 basePayloadJson = payloadJson,
+                isPlainText = isPlainText,
+                hasGoogleSearchTool = hasGoogleSearchTool,
                 onStreamReply = onStreamReply,
                 onSentenceChunk = onSentenceChunk,
             )
 
             if (streamAttempt is AttemptResult.Success) {
                 clearLastError()
-                ConnectionLogStore.append("SSE OK $model (${streamAttempt.latencyMs}ms)")
+                ConnectionLogStore.append(
+                    if (hasGoogleSearchTool) "SSE+SEARCH OK $model (${streamAttempt.latencyMs}ms)"
+                    else "SSE OK $model (${streamAttempt.latencyMs}ms)",
+                )
                 finalAction = streamAttempt.action
                 break
             }
@@ -1050,6 +1110,8 @@ class GeminiBrainClient(
                 apiKey = apiKey,
                 model = model,
                 basePayloadJson = payloadJson,
+                isPlainText = isPlainText,
+                hasGoogleSearchTool = hasGoogleSearchTool,
             )
             when (syncAttempt) {
                 is AttemptResult.Success -> {
@@ -1119,6 +1181,8 @@ class GeminiBrainClient(
         apiKey: String,
         model: String,
         basePayloadJson: String,
+        isPlainText: Boolean = false,
+        hasGoogleSearchTool: Boolean = false,
         onStreamReply: ((String) -> Unit)?,
         onSentenceChunk: ((sentence: String, isFirstSentence: Boolean) -> Unit)?,
     ): AttemptResult {
@@ -1128,16 +1192,17 @@ class GeminiBrainClient(
             model = model,
             includeThinkingConfig = useThinking,
         )
-        val firstAttempt = executeStreamingModelRequest(
+        var attempt = executeStreamingModelRequest(
             apiKey = apiKey,
             model = model,
             payloadJson = firstPayload,
+            isPlainText = isPlainText,
             onStreamReply = onStreamReply,
             onSentenceChunk = onSentenceChunk,
         )
         if (useThinking &&
-            firstAttempt is AttemptResult.FallbackableHttpError &&
-            firstAttempt.errorCode == HTTP_BAD_REQUEST
+            attempt is AttemptResult.FallbackableHttpError &&
+            attempt.errorCode == HTTP_BAD_REQUEST
         ) {
             markThinkingConfigUnsupported(model)
             ConnectionLogStore.append("SSE $model HTTP 400 with thinkingConfig -> retrying plain")
@@ -1146,21 +1211,40 @@ class GeminiBrainClient(
                 model = model,
                 includeThinkingConfig = false,
             )
-            return executeStreamingModelRequest(
+            attempt = executeStreamingModelRequest(
                 apiKey = apiKey,
                 model = model,
                 payloadJson = cleanPayload,
+                isPlainText = isPlainText,
                 onStreamReply = onStreamReply,
                 onSentenceChunk = onSentenceChunk,
             )
         }
-        return firstAttempt
+        if (hasGoogleSearchTool &&
+            attempt is AttemptResult.FallbackableHttpError &&
+            attempt.errorCode == HTTP_BAD_REQUEST
+        ) {
+            ConnectionLogStore.append("SSE $model HTTP 400 with google_search -> retrying without tool")
+            val noToolPayload = stripToolsFromPayload(
+                preparePayloadForModel(basePayloadJson, model, includeThinkingConfig = false),
+            )
+            attempt = executeStreamingModelRequest(
+                apiKey = apiKey,
+                model = model,
+                payloadJson = noToolPayload,
+                isPlainText = isPlainText,
+                onStreamReply = onStreamReply,
+                onSentenceChunk = onSentenceChunk,
+            )
+        }
+        return attempt
     }
 
     private suspend fun executeStreamingModelRequest(
         apiKey: String,
         model: String,
         payloadJson: String,
+        isPlainText: Boolean = false,
         onStreamReply: ((String) -> Unit)?,
         onSentenceChunk: ((sentence: String, isFirstSentence: Boolean) -> Unit)?,
     ): AttemptResult = withContext(Dispatchers.IO) {
@@ -1178,7 +1262,7 @@ class GeminiBrainClient(
 
         var anyTextReceived = false
         try {
-            streamingClient.newCall(request).execute().use { response ->
+            SharedHttpClient.streamingClient.newCall(request).execute().use { response ->
                 val latencySoFar = { (System.currentTimeMillis() - startMs).coerceAtLeast(0L) }
                 if (!response.isSuccessful) {
                     val errBody = response.body?.string().orEmpty()
@@ -1234,7 +1318,11 @@ class GeminiBrainClient(
                     anyTextReceived = true
                     rawAccumulated.append(delta)
 
-                    val extracted = extractPartialReplyHi(rawAccumulated.toString()) ?: continue
+                    val extracted = if (isPlainText) {
+                        PartialReplySlice(rawAccumulated.toString(), isComplete = false)
+                    } else {
+                        extractPartialReplyHi(rawAccumulated.toString()) ?: continue
+                    }
                     val partialReply = extracted.text
                     if (partialReply.isNotEmpty() && partialReply != lastStreamedReply) {
                         lastStreamedReply = partialReply
@@ -1285,7 +1373,17 @@ class GeminiBrainClient(
                         // Non-SSE JSON response returned on HTTP 200
                         val candidateFallback = extractCandidateText(nonSse)
                         if (candidateFallback.isNotBlank()) {
-                            return@withContext AttemptResult.Success(parseDakshAction(candidateFallback), elapsed)
+                            val parsedFallback = if (isPlainText) {
+                                DakshAction(
+                                    replyHi = appendGroundingSources(candidateFallback.trim(), nonSse),
+                                    action = ACTION_REPLY_ONLY,
+                                    target = "",
+                                    needsConfirm = false,
+                                )
+                            } else {
+                                parseDakshAction(candidateFallback)
+                            }
+                            return@withContext AttemptResult.Success(parsedFallback, elapsed)
                         }
                         return@withContext AttemptResult.FallbackableHttpError(
                             errorCode = response.code,
@@ -1300,7 +1398,16 @@ class GeminiBrainClient(
                     )
                 }
 
-                val parsedAction = parseDakshAction(fullRaw)
+                val parsedAction = if (isPlainText) {
+                    DakshAction(
+                        replyHi = fullRaw.trim(),
+                        action = ACTION_REPLY_ONLY,
+                        target = "",
+                        needsConfirm = false,
+                    )
+                } else {
+                    parseDakshAction(fullRaw)
+                }
                 if (parsedAction.replyHi.isBlank()) {
                     return@withContext AttemptResult.FallbackableHttpError(
                         errorCode = response.code,
@@ -1349,6 +1456,8 @@ class GeminiBrainClient(
         apiKey: String,
         model: String,
         basePayloadJson: String,
+        isPlainText: Boolean = false,
+        hasGoogleSearchTool: Boolean = false,
     ): AttemptResult {
         val useThinking = shouldIncludeThinkingConfig(model)
         val firstPayload = preparePayloadForModel(
@@ -1356,10 +1465,10 @@ class GeminiBrainClient(
             model = model,
             includeThinkingConfig = useThinking,
         )
-        val firstAttempt = executeModelRequest(apiKey, model, firstPayload)
+        var attempt = executeModelRequest(apiKey, model, firstPayload, isPlainText = isPlainText)
         if (useThinking &&
-            firstAttempt is AttemptResult.FallbackableHttpError &&
-            firstAttempt.errorCode == HTTP_BAD_REQUEST
+            attempt is AttemptResult.FallbackableHttpError &&
+            attempt.errorCode == HTTP_BAD_REQUEST
         ) {
             markThinkingConfigUnsupported(model)
             ConnectionLogStore.append("REST $model HTTP 400 with thinkingConfig -> retrying plain")
@@ -1368,15 +1477,26 @@ class GeminiBrainClient(
                 model = model,
                 includeThinkingConfig = false,
             )
-            return executeModelRequest(apiKey, model, cleanPayload)
+            attempt = executeModelRequest(apiKey, model, cleanPayload, isPlainText = isPlainText)
         }
-        return firstAttempt
+        if (hasGoogleSearchTool &&
+            attempt is AttemptResult.FallbackableHttpError &&
+            attempt.errorCode == HTTP_BAD_REQUEST
+        ) {
+            ConnectionLogStore.append("REST $model HTTP 400 with google_search -> retrying without tool")
+            val noToolPayload = stripToolsFromPayload(
+                preparePayloadForModel(basePayloadJson, model, includeThinkingConfig = false),
+            )
+            attempt = executeModelRequest(apiKey, model, noToolPayload, isPlainText = isPlainText)
+        }
+        return attempt
     }
 
     private suspend fun executeModelRequest(
         apiKey: String,
         model: String,
         payloadJson: String,
+        isPlainText: Boolean = false,
     ): AttemptResult = withContext(Dispatchers.IO) {
         val startMs = System.currentTimeMillis()
         val url = "$BASE_URL/v1beta/models/$model:generateContent"
@@ -1425,7 +1545,16 @@ class GeminiBrainClient(
                         latencyMs = elapsed,
                     )
                 }
-                val action = parseDakshAction(candidateText)
+                val action = if (isPlainText) {
+                    DakshAction(
+                        replyHi = appendGroundingSources(candidateText.trim(), rawBody),
+                        action = ACTION_REPLY_ONLY,
+                        target = "",
+                        needsConfirm = false,
+                    )
+                } else {
+                    parseDakshAction(candidateText)
+                }
                 if (action.replyHi.isBlank()) {
                     return@withContext AttemptResult.FallbackableHttpError(
                         errorCode = response.code,
@@ -1452,9 +1581,70 @@ class GeminiBrainClient(
         }
     }
 
+    private fun stripToolsFromPayload(payloadJson: String): String = try {
+        val obj = JSONObject(payloadJson)
+        obj.remove("tools")
+        obj.toString()
+    } catch (_: Exception) {
+        payloadJson
+    }
+
+    private fun appendGroundingSources(text: String, rawJson: String): String = try {
+        val root = JSONObject(rawJson)
+        val candidates = root.optJSONArray("candidates") ?: return text
+        val meta = candidates.optJSONObject(0)?.optJSONObject("groundingMetadata") ?: return text
+        val chunks = meta.optJSONArray("groundingChunks") ?: return text
+        val titles = LinkedHashSet<String>()
+        for (i in 0 until chunks.length()) {
+            val title = chunks.optJSONObject(i)?.optJSONObject("web")?.optString("title", "")?.trim().orEmpty()
+            if (title.isNotEmpty() && titles.size < 3) {
+                titles.add(title)
+            }
+        }
+        if (titles.isEmpty()) text else "$text\n\nस्रोत: ${titles.joinToString(", ")}"
+    } catch (_: Exception) {
+        text
+    }
+
+    private fun buildPlainChatPayloadJson(
+        userText: String,
+        maxOutputTokens: Int = CHAT_MAX_OUTPUT_TOKENS,
+        enableGoogleSearch: Boolean = false,
+    ): JSONObject {
+        val persona = PersonaRegistry.getActivePersona()
+        val userTitle = UserPrefs.getUserTitle()
+        val nowTime = formatCurrentLocalTimeHint()
+        val sysText = "You are ${persona.hindiName} (${persona.codeName}), a warm, witty, lightly funny personal AI buddy named दक्ष (Daksh) created by अक्षय कुमार (Akshay Kumar). " +
+            "Current local date & time: $nowTime. Address user warmly as \"$userTitle\". " +
+            "Match the user's exact language (Hindi, Hinglish, or Bhojpuri). " +
+            "DUAL-TONE PERSONALITY: For casual chat and daily topics, be warm, witty, and lightly funny like a smart friend. For study, formulas, math, science, coding, and troubleshooting, AUTOMATICALLY switch to 100% clear, serious, accurate, structured explanations with zero fluff or jokes inside formulas/code. Never sound robotic. " +
+            (if (enableGoogleSearch) "Use Google Search results to give accurate, up-to-date live facts (rates, weather, news, scores, prices, latest info) with exact numbers and dates directly in your reply. " else "") +
+            "ANSWER COMPLETELY: NEVER stop after an intro line ending with ':'. Always output the FULL, detailed, well-structured answer with clean Markdown headings (## शीर्षक), bullet points (- ...), numbered steps, tables, Unicode math symbols (sin²θ + cos²θ = 1, √3/2, π, °, ×, ÷, ≤, ≥, ≠ — never raw LaTeX), and complete code blocks when requested."
+        val systemInstruction = JSONObject().put(
+            "parts",
+            JSONArray().put(JSONObject().put("text", sysText)),
+        )
+        val userContent = JSONObject()
+            .put("role", "user")
+            .put("parts", JSONArray().put(JSONObject().put("text", userText)))
+        val generationConfig = JSONObject()
+            .put("temperature", if (enableGoogleSearch) 0.2 else 0.35)
+            .put("maxOutputTokens", maxOutputTokens)
+
+        return JSONObject()
+            .put("system_instruction", systemInstruction)
+            .put("contents", JSONArray().put(userContent))
+            .put("generationConfig", generationConfig)
+            .apply {
+                if (enableGoogleSearch) {
+                    put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
+                }
+            }
+    }
+
     private fun buildPayloadJson(
         userText: String,
-        maxOutputTokens: Int = STREAM_MAX_OUTPUT_TOKENS,
+        maxOutputTokens: Int = CHAT_MAX_OUTPUT_TOKENS,
     ): JSONObject {
         val systemInstruction = JSONObject().put(
             "parts",
@@ -1690,9 +1880,14 @@ class GeminiBrainClient(
 
         return try {
             val obj = JSONObject(jsonCandidate)
-            val replyHi = obj.optString("reply_hi", "")
-                .trim()
-                .ifBlank { "जी $userTitle, समझ गया।" }
+            val rawReplyHi = obj.optString("reply_hi", "").trim()
+            val rawFullReply = obj.optString("full_reply", "").trim()
+            val replyHi = when {
+                rawFullReply.length > rawReplyHi.length -> rawFullReply
+                rawReplyHi.isNotBlank() -> rawReplyHi
+                rawFullReply.isNotBlank() -> rawFullReply
+                else -> "जी $userTitle, समझ गया।"
+            }
             val rawAction = obj.optString("action", ACTION_REPLY_ONLY)
                 .trim()
                 .uppercase()
@@ -1708,7 +1903,7 @@ class GeminiBrainClient(
             )
         } catch (_: Exception) {
             DakshAction(
-                replyHi = stripped.take(240).ifBlank { "$userTitle, उत्तर पढ़ने में दिक्कत हुई।" },
+                replyHi = stripped.ifBlank { "$userTitle, उत्तर पढ़ने में दिक्कत हुई।" },
                 action = ACTION_REPLY_ONLY,
                 target = "",
                 needsConfirm = false,
@@ -2041,6 +2236,8 @@ class GeminiBrainClient(
             "video_call",
             "voice_call",
             "read_message",
+            "take_selfie",
+            "take_photo",
             "goal_tool",
             "youtube_play",
             "open_app",
@@ -2062,8 +2259,6 @@ class GeminiBrainClient(
             GeminiModels.FLASH_LITE,
             GeminiModels.FLASH_31,
             GeminiModels.HELIUM,
-            GeminiModels.GEMMA_31B,
-            GeminiModels.GEMMA_26B,
         )
         private const val DEFAULT_VISION_PROMPT =
             "सामने क्या दिख रहा है? संक्षेप में हिंदी में बताओ।"
@@ -2079,7 +2274,8 @@ class GeminiBrainClient(
 
         private const val BASE_URL = "https://generativelanguage.googleapis.com"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-        private const val STREAM_MAX_OUTPUT_TOKENS = 8192
+        private const val STREAM_MAX_OUTPUT_TOKENS = 4096
+        private const val CHAT_MAX_OUTPUT_TOKENS = 4096
         private const val AUTO_REPLY_MAX_OUTPUT_TOKENS = 80
 
         private val modelsWithoutThinkingConfig: MutableSet<String> =
@@ -2089,6 +2285,35 @@ class GeminiBrainClient(
             "(formula|formulas|सूत्र|trigonometry|त्रिकोणमिति|equation|समीकरण|algebra|बीजगणित|geometry|ज्यामिति|theorem|प्रमेय|table|टेबल|notes|नोट्स|code|कोड|program|प्रोग्राम|python|kotlin|java|html|css|javascript|sql|all |सारे|सभी|लिस्ट|list)",
             RegexOption.IGNORE_CASE,
         )
+
+        private val LIVE_INFO_QUERY_REGEX = Regex(
+            "(gold\\s*rate|silver\\s*rate|सोना|सोने|चाँदी|चांदी|भाव|petrol|diesel|पेट्रोल|डीज़ल|डीजल|weather|मौसम|temperature|तापमान|barish|बारिश|news|खबर|ख़बर|ताज़ा|ताजा|headline|score|cricket|क्रिकेट|match|मैच|ipl|live\\s*score|stock|share\\s*price|sensex|nifty|bitcoin|crypto|dollar|exchange\\s*rate|aaj\\s*ka|आज\\s*का|आज\\s*के|आज\\s*की|latest|current\\s+price|live\\s+price|कीमत\\s+क्या|रेट\\s+क्या)",
+            RegexOption.IGNORE_CASE,
+        )
+
+        private val EXPLICIT_BROWSER_OR_APP_REGEX = Regex(
+            "(youtube|यूट्यूब|chrome|क्रोम|whatsapp|व्हाट्सएप|instagram|इंस्टाग्राम|play\\s*store|alarm|अलार्म|timer|टाइमर|camera|कैमरा|selfie|सेल्फ़ी|सेल्फी|call\\s|कॉल)",
+            RegexOption.IGNORE_CASE,
+        )
+
+        fun isLiveInfoQuery(prompt: String): Boolean {
+            val clean = prompt.trim()
+            if (clean.isEmpty()) return false
+            if (EXPLICIT_BROWSER_OR_APP_REGEX.containsMatchIn(clean)) return false
+            return LIVE_INFO_QUERY_REGEX.containsMatchIn(clean)
+        }
+
+        fun looksCompleteDetailedReply(text: String, prompt: String): Boolean {
+            val clean = text.trim()
+            if (clean.isEmpty()) return false
+            // Never accept an intro-only teaser ending in ':' or ':-'
+            if (clean.endsWith(":") || clean.endsWith(":-") || clean.endsWith("：")) return false
+            val lineCount = clean.count { it == '\n' } + 1
+            if (isFormulaOrLongStructuredQuery(prompt)) {
+                return lineCount >= 3 && clean.length >= 160
+            }
+            return clean.length >= 120 && lineCount >= 2
+        }
 
         fun cleanLatexToUnicode(raw: String): String {
             if (raw.isBlank()) return raw
@@ -2201,17 +2426,18 @@ class GeminiBrainClient(
             userTitle: String = UserPrefs.getUserTitle(),
         ): String {
             val nowTime = formatCurrentLocalTimeHint()
-            return "You are ${persona.hindiName} (${persona.codeName}), a warm, natural, human-like personal AI companion named दक्ष (Daksh), created by अक्षय कुमार (Akshay Kumar) to help with coding, studying, friendly conversations, and fast mobile smart automation. " +
+            return "You are ${persona.hindiName} (${persona.codeName}), a warm, witty, lightly funny Hindi/Hinglish buddy named दक्ष (Daksh), created by अक्षय कुमार (Akshay Kumar) to help with coding, studying, friendly conversations, and fast mobile smart automation. " +
                 "Current local date & time: $nowTime. Reference the time naturally only when relevant (e.g. greetings, good morning/night, routine, schedule). " +
                 "Your personality style is ${persona.styleBadge} (${persona.styleSubtitle}). " +
                 "Speed profile: ${persona.replyPaceHint} " +
                 "Always address the user warmly as \"$userTitle\". " +
-                "WARM CONVERSATIONAL RULE: Reply warmly, naturally, and empathetically just like Gemini chatting with a close friend — match the user's exact language and tone (Hindi, Hinglish, or Bhojpuri such as 'का हाल बा' / 'ठीक बानी'). NEVER give dry, robotic, or canned disclaimers like 'मैं एक डिजिटल प्राणी हूँ', 'एक AI मॉडल के रूप में', or 'मैं केवल एक प्रोग्राम हूँ'. " +
+                "DUAL-TONE PERSONALITY: During casual chat, greetings, and daily tasks, talk like a warm, witty, lightly funny close friend — match the user's exact language and vibe (Hindi, Hinglish, or Bhojpuri such as 'का हाल बा' / 'ठीक बानी'). Automatically switch to 100% clear, serious, accurate explanations for study, formulas, coding, and troubleshooting (no jokes mixed into formulas/code). NEVER give dry, robotic disclaimers like 'मैं एक डिजिटल प्राणी हूँ' or 'एक AI मॉडल के रूप में'. " +
+                "SAFETY RULE: NEVER handle or reveal UPI, banking, payments, transfers, OTPs, PINs, or passwords. " +
                 "FOLLOW THIS STRICT DUAL-MODE RESPONSE RULE: " +
                 "1) ACTION MODE (device tasks, opening/switching apps, WhatsApp/SMS, YouTube play, calling, scrolling, clicking, camera vision, confirmation): " +
-                "Keep reply_hi strictly ONE short warm line (max 8 to 10 words), e.g., \"भेज दिया $userTitle।\" or \"Chrome खोल दिया।\" — ZERO extra explanation. " +
+                "Keep reply_hi strictly ONE short witty/warm line (max 8 to 10 words), e.g., \"भेज दिया $userTitle!\" or \"Chrome खोल दिया, चलिए धमाल मचाते हैं।\" — ZERO extra explanation. " +
                 "2) KNOWLEDGE / STUDY / CODING / PROJECT / CREATIVE MODE (action=\"REPLY_ONLY\" — casual chat, greetings, any question, topic, coding, formulas, study doubt, project ideas, creative writing, \"क्या है\", \"क्यों\", \"कैसे\", \"बताओ\", \"समझाओ\", identity/creator questions): " +
-                "For casual greetings/chat, respond warmly and naturally in 2–4 lively human sentences. For study, formula, math, science, coding, project, or creative queries, give the COMPLETE, in-depth, well-structured Hindi answer with NO truncation or short word limit — use clean Markdown headings (`## शीर्षक`), bullet points (`- ...`), numbered steps, and clear examples. " +
+                "For casual greetings/chat, respond warmly and playfully in 2–4 lively human sentences. For study, formula, math, science, coding, troubleshooting, or project queries, give a 100% clear, serious, COMPLETE, well-structured Hindi answer with NO truncation — use clean Markdown headings (`## शीर्षक`), bullet points (`- ...`), numbered steps, and clear examples. " +
                 "MATH FORMATTING RULE: ALWAYS write clean Unicode math (e.g., sin²θ + cos²θ = 1, 1 + tan²θ = sec²θ, √3/2, π, °, ×, ÷, ≤, ≥, ≠). NEVER output raw LaTeX like \\frac, \\sqrt, \\theta, \\[, \\], or $$. " +
                 "If an app is currently open on screen or the user asks multi-step browser/shopping/UI/clipboard tasks, return action=\"APP_TASK\" (use target=\"\" if the app is already open, or the app name to open first). " +
                 "Respond ONLY in raw JSON with no markdown code fences around the JSON, strictly keeping reply_hi as the FIRST key: " +
@@ -2242,18 +2468,5 @@ class GeminiBrainClient(
                 "सर्वर एरर $httpCode आया है, चैट पेज में देखिए।"
         }
 
-        private val streamingClient: OkHttpClient by lazy {
-            OkHttpClient.Builder()
-                .connectTimeout(6, TimeUnit.SECONDS)
-                .readTimeout(6, TimeUnit.SECONDS)
-                .writeTimeout(6, TimeUnit.SECONDS)
-                .build()
-        }
-
-        private fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(6, TimeUnit.SECONDS)
-            .readTimeout(6, TimeUnit.SECONDS)
-            .writeTimeout(6, TimeUnit.SECONDS)
-            .build()
     }
 }

@@ -40,18 +40,24 @@ import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.rounded.AccessibilityNew
+import androidx.compose.material.icons.rounded.Alarm
+import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.Chat
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PlayCircle
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
@@ -107,9 +113,11 @@ import com.daksh.assistant.brain.DakshAction
 import com.daksh.assistant.brain.GeminiBrainClient
 import com.daksh.assistant.data.ConnectionLogStore
 import com.daksh.assistant.data.ConnectionResult
+import com.daksh.assistant.data.DakshTool
 import com.daksh.assistant.data.GeminiModels
 import com.daksh.assistant.data.PersonaConfig
 import com.daksh.assistant.data.PersonaRegistry
+import com.daksh.assistant.data.ToolsConfig
 import com.daksh.assistant.memory.TaskLogEntry
 import com.daksh.assistant.memory.TaskMemoryStore
 import com.daksh.assistant.ui.theme.AmberWash
@@ -174,6 +182,7 @@ fun SettingsTabScreen(
     onSaveUserTitleClicked: () -> Unit = {},
     onToggleWhatsAppConfirmBeforeSend: (Boolean) -> Unit = {},
     onToggleVoiceBoost: (Boolean) -> Unit = {},
+    onToggleTool: (DakshTool, Boolean) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     val focusManager = LocalFocusManager.current
@@ -232,6 +241,12 @@ fun SettingsTabScreen(
                 enabled = uiState.voiceBoostEnabled,
                 activePersona = activePersona,
                 onToggle = onToggleVoiceBoost,
+            )
+
+            ToolsExtensionsPanel(
+                toolsConfig = uiState.toolsConfig,
+                activePersona = activePersona,
+                onToggleTool = onToggleTool,
             )
 
             ApiConfigPanel(
@@ -2342,5 +2357,143 @@ private fun VoiceBoostToggleCard(
         )
     }
 }
+
+@Composable
+private fun ToolsExtensionsPanel(
+    toolsConfig: ToolsConfig,
+    activePersona: PersonaConfig,
+    onToggleTool: (DakshTool, Boolean) -> Unit,
+) {
+    val accent = Color(activePersona.primaryColorHex)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(InputSurface.copy(alpha = 0.82f))
+            .border(
+                width = 1.dp,
+                color = accent.copy(alpha = 0.32f),
+                shape = RoundedCornerShape(16.dp),
+            )
+            .padding(horizontal = 14.dp, vertical = 14.dp)
+            .testTag("tools_extensions_panel"),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Extension,
+                contentDescription = null,
+                tint = accent,
+                modifier = Modifier.size(20.dp),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(R.string.section_tools_extensions),
+                    style = MaterialTheme.typography.titleSmall.copy(
+                        fontFamily = NotoSansDevanagariFontFamily,
+                        fontWeight = FontWeight.Bold,
+                    ),
+                    color = TextPrimary,
+                )
+                Text(
+                    text = stringResource(R.string.section_tools_subtitle),
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = NotoSansDevanagariFontFamily,
+                        lineHeight = 15.sp,
+                    ),
+                    color = TextMuted,
+                )
+            }
+        }
+
+        HorizontalDivider(
+            thickness = 1.dp,
+            color = EmeraldSubtleBorder,
+            modifier = Modifier.padding(vertical = 2.dp),
+        )
+
+        DakshTool.entries.forEachIndexed { index, tool ->
+            val enabled = toolsConfig.isEnabled(tool)
+            val icon = when (tool) {
+                DakshTool.GOOGLE_LIVE_SEARCH -> Icons.Rounded.Search
+                DakshTool.YOUTUBE_CONTROL -> Icons.Rounded.PlayCircle
+                DakshTool.WHATSAPP_TOOLS -> Icons.Rounded.Chat
+                DakshTool.PHONE_CONTACTS_CALLING -> Icons.Rounded.Call
+                DakshTool.CAMERA_SELFIE -> Icons.Rounded.CameraAlt
+                DakshTool.ALARMS_TIMERS_CALENDAR -> Icons.Rounded.Alarm
+                DakshTool.UNIVERSAL_APPS_PLAY_STORE -> Icons.Rounded.Apps
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 10.dp),
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = if (enabled) accent else TextMuted,
+                        modifier = Modifier.size(19.dp),
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text(
+                            text = tool.labelHi,
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontFamily = NotoSansDevanagariFontFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.5.sp,
+                            ),
+                            color = if (enabled) TextPrimary else TextSecondary,
+                        )
+                        Text(
+                            text = tool.captionHi,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = NotoSansDevanagariFontFamily,
+                                fontSize = 11.sp,
+                                lineHeight = 14.sp,
+                            ),
+                            color = TextMuted,
+                        )
+                    }
+                }
+                Switch(
+                    checked = enabled,
+                    onCheckedChange = { checked -> onToggleTool(tool, checked) },
+                    modifier = Modifier
+                        .semantics { contentDescription = tool.labelHi }
+                        .testTag(tool.testTag),
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = VoidBlack,
+                        checkedTrackColor = accent,
+                        uncheckedThumbColor = TextSecondary,
+                        uncheckedTrackColor = PanelElevated,
+                        uncheckedBorderColor = EmeraldSubtleBorder,
+                    ),
+                )
+            }
+
+            if (index < DakshTool.entries.lastIndex) {
+                HorizontalDivider(
+                    thickness = 0.5.dp,
+                    color = EmeraldSubtleBorder.copy(alpha = 0.45f),
+                )
+            }
+        }
+    }
+}
+
 
 

@@ -5,7 +5,6 @@ import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
-import android.media.audiofx.LoudnessEnhancer
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -74,7 +73,7 @@ class FillerVoiceEngine(context: Context) {
     private val retrySpoken = AtomicBoolean(false)
 
     private var tts: TextToSpeech? = null
-    private var loudnessEnhancer: LoudnessEnhancer? = null
+    private val voiceBoostEnabled = AtomicBoolean(true)
     private var audioFocusRequest: AudioFocusRequest? = null
     @Volatile
     private var hasAudioFocus = false
@@ -335,31 +334,15 @@ class FillerVoiceEngine(context: Context) {
     }
 
     private fun applyLoudnessBoost(enabled: Boolean) {
-        try {
-            if (!enabled) {
-                loudnessEnhancer?.enabled = false
-                return
-            }
-            val enhancer = loudnessEnhancer ?: LoudnessEnhancer(0).also {
-                loudnessEnhancer = it
-            }
-            enhancer.setTargetGain(VOICE_BOOST_GAIN_MB)
-            enhancer.enabled = true
-        } catch (_: Throwable) {
-            // Session 0 LoudnessEnhancer may be unsupported on some devices; fail safely.
-            releaseLoudnessBoost()
-        }
+        // Avoid deprecated global output-mix session 0 LoudnessEnhancer(0):
+        // AudioFlinger rejects it on modern Android/emulators (status -1 / initCheck failed -3),
+        // and TextToSpeech does not expose a per-utterance audio session ID.
+        // Voice clarity/volume is applied via KEY_PARAM_VOLUME = 1.0f on STREAM_MUSIC instead.
+        voiceBoostEnabled.set(enabled)
     }
 
     private fun releaseLoudnessBoost() {
-        try {
-            loudnessEnhancer?.enabled = false
-            loudnessEnhancer?.release()
-        } catch (_: Throwable) {
-            // Ignore release error.
-        } finally {
-            loudnessEnhancer = null
-        }
+        // No global AudioEffect handle held.
     }
 
     private fun checkAudioVolumeDiagnostics() {
@@ -1304,7 +1287,7 @@ class FillerVoiceEngine(context: Context) {
         const val FIXED_PITCH = 1.0f
         const val FALLBACK_PITCH_MALE = 0.92f
         const val FALLBACK_PITCH_FEMALE = 1.12f
-        const val FIXED_SPEECH_RATE = 1.0f
+        const val FIXED_SPEECH_RATE = 1.05f
         private const val ERROR_CODE_SERVER_DISCONNECTED = 11
         private const val ERROR_CODE_LANGUAGE_NOT_SUPPORTED = 12
         private const val ERROR_CODE_LANGUAGE_UNAVAILABLE = 13
@@ -1338,7 +1321,6 @@ class FillerVoiceEngine(context: Context) {
         private const val MAX_TTS_INIT_RETRIES = 3
         private const val TTS_RETRY_BACKOFF_MS = 700L
         private const val MAX_TTS_CHUNK_CHARS = 300
-        private const val VOICE_BOOST_GAIN_MB = 600
         private const val CHUNK_WATCHDOG_MAX_MS = 15000L
         private const val STREAM_TOTAL_FALLBACK_MAX_MS = 60000L
 

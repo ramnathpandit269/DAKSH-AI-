@@ -61,10 +61,11 @@ class DakshAccessibilityService : AccessibilityService() {
         val pkg = root.packageName?.toString().orEmpty().ifBlank { "unknown" }
         val lines = mutableListOf<String>()
         val infoSnippets = LinkedHashSet<String>()
+        val seenKeys = HashSet<String>()
         lines.add("[0] pkg=$pkg")
 
         var nextIndex = 1
-        traverseForDump(root, lines, infoSnippets) { node ->
+        traverseForDump(root, lines, infoSnippets, seenKeys) { node ->
             if (nextIndex > MAX_DUMP_NODES) {
                 false
             } else {
@@ -77,7 +78,7 @@ class DakshAccessibilityService : AccessibilityService() {
         }
 
         if (infoSnippets.isNotEmpty()) {
-            val compactInfo = infoSnippets.joinToString(" | ").take(360)
+            val compactInfo = infoSnippets.joinToString(" | ").take(240)
             lines.add("INFO: $compactInfo")
         }
 
@@ -184,6 +185,93 @@ class DakshAccessibilityService : AccessibilityService() {
             }
         }
         return bestIdx
+    }
+
+    /**
+     * Checks whether the current foreground window looks like an active phone/VoIP calling screen.
+     */
+    fun isInActiveCallScreen(): Boolean {
+        val pkg = getForegroundPackage().lowercase()
+        if (pkg.contains("incallui") || pkg.contains("telecom") || pkg.contains("server.telecom")) {
+            return true
+        }
+        val root = rootInActiveWindow ?: return false
+        var inspected = 0
+        var hasCallIndicator = false
+        fun walk(node: AccessibilityNodeInfo?) {
+            if (node == null || hasCallIndicator || inspected >= 90) return
+            inspected += 1
+            val desc = try { node.contentDescription?.toString()?.lowercase().orEmpty() } catch (_: Exception) { "" }
+            val text = try { node.text?.toString()?.lowercase().orEmpty() } catch (_: Exception) { "" }
+            val combined = "$text $desc"
+            if (combined.contains("end call") ||
+                combined.contains("hang up") ||
+                combined.contains("calling") ||
+                combined.contains("ringing") ||
+                combined.contains("कॉल काटें") ||
+                combined.contains("कॉल बंद") ||
+                combined.contains("रिंगिंग") ||
+                combined.contains("end_call")
+            ) {
+                hasCallIndicator = true
+                return
+            }
+            val count = try { node.childCount } catch (_: Exception) { 0 }
+            for (i in 0 until count) {
+                val child = try { node.getChild(i) } catch (_: Exception) { null }
+                walk(child)
+            }
+        }
+        walk(root)
+        return hasCallIndicator
+    }
+
+    /**
+     * Locates the camera shutter/capture button on the active camera app screen and clicks it.
+     */
+    fun tryClickCameraShutterButton(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestScore = 0
+        var inspected = 0
+
+        fun walk(node: AccessibilityNodeInfo?) {
+            if (node == null || inspected >= 200) return
+            inspected += 1
+            val visible = try { node.isVisibleToUser && node.isEnabled } catch (_: Exception) { false }
+            if (visible && !node.isEditable && !isEditTextClass(node)) {
+                val desc = try { node.contentDescription?.toString()?.trim()?.lowercase().orEmpty() } catch (_: Exception) { "" }
+                val text = try { node.text?.toString()?.trim()?.lowercase().orEmpty() } catch (_: Exception) { "" }
+                val id = try { extractShortId(node).lowercase() } catch (_: Exception) { "" }
+                val combined = "$text $desc $id"
+                val isVideoRecord = combined.contains("video") && !combined.contains("photo")
+                if (!isVideoRecord) {
+                    var score = 0
+                    when {
+                        id.contains("shutter_button") || id.contains("camera_shutter") || id == "shutter" -> score = 100
+                        desc == "shutter" || desc == "take photo" || desc == "capture" || desc == "take picture" -> score = 95
+                        desc.contains("shutter") || desc.contains("take photo") || desc.contains("capture photo") ||
+                            desc.contains("फ़ोटो खींच") || desc.contains("फोटो खींच") || desc.contains("फोटो लें") ||
+                            desc.contains("फ़ोटो लें") || desc.contains("take picture") -> score = 88
+                        id.contains("shutter") || id.contains("capture_btn") || id.contains("photo_btn") -> score = 82
+                        text == "capture" || text == "shutter" || text == "take photo" -> score = 75
+                    }
+                    if (score > 0 && node.isClickable) score += 10
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestNode = node
+                    }
+                }
+            }
+            val count = try { node.childCount } catch (_: Exception) { 0 }
+            for (i in 0 until count) {
+                val child = try { node.getChild(i) } catch (_: Exception) { null }
+                walk(child)
+            }
+        }
+        walk(root)
+        val target = bestNode ?: return false
+        return clickNodeHierarchy(target) == RESULT_CLICKED
     }
 
     /**
@@ -1505,11 +1593,12 @@ class DakshAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun dumpClickableNodesCompact(maxNodes: Int = 35): Pair<String, List<AccessibilityNodeInfo>> {
+    fun dumpClickableNodesCompact(maxNodes: Int = 32): Pair<String, List<AccessibilityNodeInfo>> {
         val root = rootInActiveWindow ?: return "" to emptyList()
         val nodes = mutableListOf<AccessibilityNodeInfo>()
         val lines = mutableListOf<String>()
-        collectClickableCompact(root, nodes, lines, maxNodes)
+        val seenKeys = HashSet<String>()
+        collectClickableCompact(root, nodes, lines, seenKeys, maxNodes)
         return lines.joinToString("\n") to nodes
     }
 
@@ -1517,6 +1606,7 @@ class DakshAccessibilityService : AccessibilityService() {
         node: AccessibilityNodeInfo?,
         nodes: MutableList<AccessibilityNodeInfo>,
         lines: MutableList<String>,
+        seenKeys: MutableSet<String>,
         maxNodes: Int,
     ) {
         if (node == null || nodes.size >= maxNodes) return
@@ -1526,21 +1616,27 @@ class DakshAccessibilityService : AccessibilityService() {
             false
         }
         if (visible && (node.isClickable || node.isEditable || isEditTextClass(node))) {
+            val isEditable = node.isEditable || isEditTextClass(node)
             val label = extractLabel(node)
             val desc = node.contentDescription?.toString()?.trim()?.replace(Regex("\\s+"), " ").orEmpty()
             val id = extractShortId(node)
-            if (label.isNotBlank() || desc.isNotBlank() || id.isNotBlank()) {
-                val idx = nodes.size
-                nodes.add(node)
-                val shortClass = node.className?.toString()?.substringAfterLast('.').orEmpty()
-                val parts = mutableListOf("$idx:")
-                if (shortClass.isNotBlank()) parts.add("cls=$shortClass")
-                if (label.isNotBlank()) parts.add("text='${label.take(40)}'")
-                if (desc.isNotBlank() && !desc.equals(label, ignoreCase = true)) parts.add("desc='${desc.take(40)}'")
-                if (id.isNotBlank()) parts.add("id=$id")
-                parts.add("en=${if (node.isEnabled) 1 else 0}")
-                parts.add("clk=${if (node.isClickable) 1 else 0}")
-                lines.add(parts.joinToString(" "))
+            if ((isEditable || label.isNotBlank() || desc.isNotBlank() || id.isNotBlank()) &&
+                (isEditable || !isNoiseOrAdNode(label, desc, id))
+            ) {
+                val dedupKey = "${if (isEditable) "E" else "C"}|${label.lowercase()}|${desc.lowercase()}"
+                if (isEditable || dedupKey.length <= 2 || seenKeys.add(dedupKey)) {
+                    val idx = nodes.size
+                    nodes.add(node)
+                    val shortClass = node.className?.toString()?.substringAfterLast('.').orEmpty()
+                    val parts = mutableListOf("$idx:")
+                    if (shortClass.isNotBlank()) parts.add("cls=$shortClass")
+                    if (label.isNotBlank()) parts.add("text='${label.take(36)}'")
+                    if (desc.isNotBlank() && !desc.equals(label, ignoreCase = true)) parts.add("desc='${desc.take(36)}'")
+                    if (id.isNotBlank()) parts.add("id=$id")
+                    parts.add("en=${if (node.isEnabled) 1 else 0}")
+                    parts.add("clk=${if (node.isClickable) 1 else 0}")
+                    lines.add(parts.joinToString(" "))
+                }
             }
         }
         val count = try {
@@ -1555,7 +1651,7 @@ class DakshAccessibilityService : AccessibilityService() {
             } catch (_: Exception) {
                 null
             }
-            collectClickableCompact(child, nodes, lines, maxNodes)
+            collectClickableCompact(child, nodes, lines, seenKeys, maxNodes)
         }
     }
 
@@ -1687,6 +1783,7 @@ class DakshAccessibilityService : AccessibilityService() {
         node: AccessibilityNodeInfo?,
         lines: MutableList<String>,
         infoSnippets: LinkedHashSet<String>,
+        seenKeys: MutableSet<String>,
         recordNode: (AccessibilityNodeInfo) -> Boolean,
     ) {
         if (node == null || lines.size > MAX_DUMP_NODES) return
@@ -1698,12 +1795,12 @@ class DakshAccessibilityService : AccessibilityService() {
         }
 
         if (visible) {
-            if (shouldIncludeInDump(node)) {
+            if (shouldIncludeInDump(node, seenKeys)) {
                 val keepGoing = recordNode(node)
                 if (!keepGoing) return
             } else if (infoSnippets.size < MAX_INFO_SNIPPETS && !node.isClickable && !isEditTextClass(node)) {
                 val txt = node.text?.toString()?.trim()?.replace(Regex("\\s+"), " ").orEmpty()
-                if (txt.length in 2..70) {
+                if (txt.length in 2..60 && !isNoiseOrAdNode(txt, "", "")) {
                     infoSnippets.add(txt)
                 }
             }
@@ -1721,18 +1818,62 @@ class DakshAccessibilityService : AccessibilityService() {
             } catch (_: Exception) {
                 null
             }
-            traverseForDump(child, lines, infoSnippets, recordNode)
+            traverseForDump(child, lines, infoSnippets, seenKeys, recordNode)
         }
     }
 
-    private fun shouldIncludeInDump(node: AccessibilityNodeInfo): Boolean {
+    private fun shouldIncludeInDump(
+        node: AccessibilityNodeInfo,
+        seenKeys: MutableSet<String>,
+    ): Boolean {
         val isEditable = node.isEditable || isEditTextClass(node)
         val isClickable = node.isClickable
         if (!isEditable && !isClickable) return false
 
         val label = extractLabel(node)
+        val desc = node.contentDescription?.toString()?.trim()?.replace(Regex("\\s+"), " ").orEmpty()
         val shortId = extractShortId(node)
-        return isEditable || label.isNotBlank() || shortId.isNotBlank()
+        if (!isEditable && label.isBlank() && desc.isBlank() && shortId.isBlank()) return false
+        if (!isEditable && isNoiseOrAdNode(label, desc, shortId)) return false
+
+        // Always keep editable fields; deduplicate repeated clickable labels/descriptions
+        if (isEditable) return true
+        val dedupKey = "${label.lowercase()}|${desc.lowercase()}|${shortId.lowercase()}"
+        if (dedupKey == "||") return false
+        return seenKeys.add(dedupKey)
+    }
+
+    /**
+     * Filters empty layout noise and sponsored/ad/banner nodes while explicitly keeping
+     * popup dismiss controls ("Close", "Skip", "Not now", "X", etc.).
+     */
+    private fun isNoiseOrAdNode(label: String, desc: String, id: String): Boolean {
+        val l = label.lowercase().trim()
+        val d = desc.lowercase().trim()
+        val i = id.lowercase().trim()
+        val combined = "$l $d $i"
+
+        // Never drop popup dismiss controls even if inside an ad/promo container
+        val isDismissControl = l == "x" || l == "×" || d == "x" ||
+            combined.contains("close") || combined.contains("skip") ||
+            combined.contains("not now") || combined.contains("dismiss") ||
+            combined.contains("no thanks") || combined.contains("maybe later") ||
+            combined.contains("बंद करें") || combined.contains("छोड़ें") ||
+            combined.contains("अभी नहीं")
+        if (isDismissControl) return false
+
+        // Skip clear ad/sponsored/promotional banner chrome
+        val isAdOrBanner = l == "ad" || l == "ads" ||
+            combined.contains("sponsored") ||
+            combined.contains("advertisement") ||
+            combined.contains("ad_badge") ||
+            combined.contains("ad_banner") ||
+            combined.contains("ad_choice") ||
+            combined.contains("ad_container") ||
+            combined.contains("promo_banner") ||
+            combined.contains("प्रायोजित") ||
+            combined.contains("विज्ञापन")
+        return isAdOrBanner
     }
 
     private fun formatNodeLine(index: Int, node: AccessibilityNodeInfo): String {
@@ -1822,7 +1963,7 @@ class DakshAccessibilityService : AccessibilityService() {
         const val RESULT_NOT_FOUND = "NOT_FOUND"
         const val RESULT_FAILED = "FAILED"
 
-        private const val MAX_DUMP_NODES = 40
+        private const val MAX_DUMP_NODES = 36
         private const val MAX_INFO_SNIPPETS = 12
         private const val WEB_INPUT_SETTLE_MS = 150L
         private const val SUBMIT_ENABLE_WAIT_MS = 180L

@@ -15,20 +15,29 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Forum
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -41,6 +50,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -55,9 +65,11 @@ import com.daksh.assistant.ui.theme.EmeraldSubtleBorder
 import com.daksh.assistant.ui.theme.InputSurface
 import com.daksh.assistant.ui.theme.NeonMint
 import com.daksh.assistant.ui.theme.NotoSansDevanagariFontFamily
+import com.daksh.assistant.ui.theme.SignalDanger
 import com.daksh.assistant.ui.theme.TextMuted
 import com.daksh.assistant.ui.theme.TextPrimary
 import com.daksh.assistant.ui.theme.TextSecondary
+import com.daksh.assistant.ui.theme.VoidBlack
 import com.example.R
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -68,8 +80,13 @@ fun ChatScreen(
     chats: List<ChatHistoryEntry>,
     streamingReply: String?,
     isStreaming: Boolean,
+    chatInput: String = "",
+    isChatListening: Boolean = false,
     activePersona: PersonaConfig = PersonaRegistry.getActivePersona(),
     onClearChatsClicked: () -> Unit,
+    onChatInputChanged: (String) -> Unit = {},
+    onChatMicClicked: () -> Unit = {},
+    onChatSendClicked: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -95,6 +112,7 @@ fun ChatScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
+            .imePadding()
             .padding(horizontal = 16.dp),
     ) {
         // Top Header Bar with Clear Chat action
@@ -240,6 +258,122 @@ fun ChatScreen(
                     }
                 }
             }
+        }
+
+        ChatBottomInputBar(
+            input = chatInput,
+            isListening = isChatListening,
+            isSending = isStreaming,
+            accentColor = accentColor,
+            onInputChanged = onChatInputChanged,
+            onMicClicked = onChatMicClicked,
+            onSendClicked = onChatSendClicked,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 6.dp, bottom = 10.dp),
+        )
+    }
+}
+
+@Composable
+private fun ChatBottomInputBar(
+    input: String,
+    isListening: Boolean,
+    isSending: Boolean,
+    accentColor: Color,
+    onInputChanged: (String) -> Unit,
+    onMicClicked: () -> Unit,
+    onSendClicked: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val canSend = input.isNotBlank() && !isSending
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(22.dp))
+            .background(InputSurface.copy(alpha = 0.96f))
+            .border(
+                width = 1.dp,
+                color = if (isListening) SignalDanger.copy(alpha = 0.65f) else accentColor.copy(alpha = 0.35f),
+                shape = RoundedCornerShape(22.dp),
+            )
+            .padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        OutlinedTextField(
+            value = input,
+            onValueChange = onInputChanged,
+            placeholder = {
+                Text(
+                    text = stringResource(R.string.chat_input_placeholder),
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontFamily = NotoSansDevanagariFontFamily,
+                        fontSize = 14.sp,
+                    ),
+                    color = TextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            maxLines = 4,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+            keyboardActions = KeyboardActions(
+                onSend = {
+                    if (canSend) onSendClicked()
+                },
+            ),
+            textStyle = MaterialTheme.typography.bodyMedium.copy(
+                fontFamily = NotoSansDevanagariFontFamily,
+                fontSize = 14.5.sp,
+                color = TextPrimary,
+            ),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = Color.Transparent,
+                unfocusedBorderColor = Color.Transparent,
+                cursorColor = accentColor,
+                focusedContainerColor = Color.Transparent,
+                unfocusedContainerColor = Color.Transparent,
+            ),
+            modifier = Modifier
+                .weight(1f)
+                .testTag("chat_input_field"),
+        )
+
+        IconButton(
+            onClick = onMicClicked,
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(
+                    if (isListening) SignalDanger.copy(alpha = 0.22f) else accentColor.copy(alpha = 0.14f),
+                )
+                .testTag("chat_mic_button"),
+        ) {
+            Icon(
+                imageVector = if (isListening) Icons.Rounded.Stop else Icons.Rounded.Mic,
+                contentDescription = stringResource(R.string.chat_mic_desc),
+                tint = if (isListening) SignalDanger else accentColor,
+                modifier = Modifier.size(22.dp),
+            )
+        }
+
+        IconButton(
+            onClick = {
+                if (canSend) onSendClicked()
+            },
+            enabled = canSend,
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(
+                    if (canSend) accentColor else TextMuted.copy(alpha = 0.18f),
+                )
+                .testTag("chat_send_button"),
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.Send,
+                contentDescription = stringResource(R.string.chat_send_desc),
+                tint = if (canSend) VoidBlack else TextMuted.copy(alpha = 0.6f),
+                modifier = Modifier.size(20.dp),
+            )
         }
     }
 }
