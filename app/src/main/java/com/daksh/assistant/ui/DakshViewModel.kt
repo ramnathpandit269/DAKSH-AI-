@@ -580,6 +580,75 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             taskMemoryStore.logChat(TaskMemoryStore.ROLE_USER, prompt)
         }
 
+        // PENDING FOLLOW-UP FIRST: handle spoken phone numbers or clarified contact names
+        // after "सही नाम या नंबर बता दीजिए" — NEVER route to App Launcher / Play Store!
+        val pendingFollowUpResult = IntentActionRouter.tryHandlePendingFollowUp(
+            context = getApplication(),
+            rawTranscript = prompt,
+            onAsyncReply = { asyncReply ->
+                taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, asyncReply)
+                _uiState.update {
+                    it.copy(
+                        isAskingBrain = false,
+                        brainStatus = null,
+                        brainAction = DakshAction(
+                            replyHi = asyncReply,
+                            action = LocalCommandParser.ACTION_WHATSAPP_MESSAGE,
+                            target = "",
+                            needsConfirm = false,
+                        ),
+                        voiceError = null,
+                    )
+                }
+                if (speakResponses) {
+                    keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                    voiceEngine.speakFinal(asyncReply) {
+                        finishViewModelFollowUp(
+                            fromLiveLoop = fromLiveLoop,
+                            handOffToFloatingBubble = FloatingDakshService.isRunning.value,
+                        )
+                    }
+                }
+            },
+        )
+        if (pendingFollowUpResult != null) {
+            val handOff = FloatingDakshService.isRunning.value && pendingFollowUpResult.awaitingAsyncReply
+            if (handOff) {
+                liveLoopRestartJob?.cancel()
+                liveLoopRestartJob = null
+                FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.24f)
+                _uiState.update { it.copy(isLiveMode = false) }
+                _externalAppLaunchEvents.tryEmit(Unit)
+            }
+            _uiState.update {
+                it.copy(
+                    isAskingBrain = false,
+                    brainStatus = if (pendingFollowUpResult.awaitingAsyncReply) GeminiBrainClient.STATUS_THINKING else null,
+                    brainAction = DakshAction(
+                        replyHi = pendingFollowUpResult.reply,
+                        action = LocalCommandParser.ACTION_WHATSAPP_MESSAGE,
+                        target = "",
+                        needsConfirm = false,
+                    ),
+                    voiceError = null,
+                )
+            }
+            if (pendingFollowUpResult.awaitingAsyncReply) {
+                return
+            }
+            taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, pendingFollowUpResult.reply)
+            if (speakResponses) {
+                keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                voiceEngine.speakFinal(pendingFollowUpResult.reply) {
+                    finishViewModelFollowUp(
+                        fromLiveLoop = fromLiveLoop,
+                        handOffToFloatingBubble = false,
+                    )
+                }
+            }
+            return
+        }
+
         // 0-API FIRST: execute instant device/system/greeting commands BEFORE checking Gemini API key
         val localCmd = LocalCommandParser.parse(prompt)
         if (localCmd != null) {
@@ -748,7 +817,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                         wakeBurstJob?.cancel()
                         wakeBurstJob = null
                         _uiState.update { it.copy(isWakeBurst = false) }
-                        keepTtsOnStopUntilMs = System.currentTimeMillis() + 15000L
+                        keepTtsOnStopUntilMs = System.currentTimeMillis() + 45000L
                         voiceEngine.speakStreamSentence(sentence)
                     }
                 },
@@ -851,7 +920,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         if (speakResponses && action.action != GeminiBrainClient.ACTION_CAMERA_VISION) {
                             if (streamedSentenceCount > 0 && finalReply == action.replyHi) {
-                                keepTtsOnStopUntilMs = System.currentTimeMillis() + 15000L
+                                keepTtsOnStopUntilMs = System.currentTimeMillis() + 45000L
                                 voiceEngine.finishStreamingSpeech {
                                     finishViewModelFollowUp(
                                         fromLiveLoop = fromLiveLoop,
@@ -884,7 +953,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         if (speakResponses) {
                             if (streamedSentenceCount > 0) {
-                                keepTtsOnStopUntilMs = System.currentTimeMillis() + 15000L
+                                keepTtsOnStopUntilMs = System.currentTimeMillis() + 45000L
                                 voiceEngine.finishStreamingSpeech {
                                     finishViewModelFollowUp(
                                         fromLiveLoop = fromLiveLoop,

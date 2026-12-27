@@ -796,6 +796,27 @@ class FloatingDakshService : Service() {
                     taskMemoryStore.logChat(TaskMemoryStore.ROLE_USER, transcript)
                 }
 
+                // PENDING FOLLOW-UP FIRST: handle spoken phone numbers or clarified contact names
+                // after "सही नाम या नंबर बता दीजिए" — NEVER route to App Launcher / Play Store!
+                val pendingResult = IntentActionRouter.tryHandlePendingFollowUp(
+                    context = this@FloatingDakshService,
+                    rawTranscript = transcript,
+                    onAsyncReply = { asyncReply ->
+                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, asyncReply)
+                        finishOverlayActionSpeech(asyncReply, keepFollowUp = true)
+                    },
+                )
+                if (pendingResult != null) {
+                    if (pendingResult.awaitingAsyncReply) {
+                        collapseToBubble(keepGlow = true)
+                        return@startListening
+                    }
+                    mainHandler.post { if (isOrbExpanded) orbView?.setMode(OrbMode.SPEAKING) }
+                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, pendingResult.reply)
+                    finishOverlayActionSpeech(pendingResult.reply, keepFollowUp = true)
+                    return@startListening
+                }
+
                 // 0-API FIRST: run local commands BEFORE checking Gemini API key
                 val localCmd = LocalCommandParser.parse(transcript)
                 if (localCmd != null) {

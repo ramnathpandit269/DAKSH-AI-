@@ -20,6 +20,7 @@ import org.json.JSONObject
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 data class DakshAction(
@@ -405,6 +406,13 @@ class GeminiBrainClient(
     private fun isGemma4Model(model: String): Boolean =
         model.trim().startsWith("gemma-4", ignoreCase = true)
 
+    private fun shouldIncludeThinkingConfig(model: String): Boolean =
+        isGemma4Model(model) && !modelsWithoutThinkingConfig.contains(model.trim().lowercase())
+
+    private fun markThinkingConfigUnsupported(model: String) {
+        modelsWithoutThinkingConfig.add(model.trim().lowercase())
+    }
+
     private fun preparePayloadForModel(
         basePayloadJson: String,
         model: String,
@@ -454,6 +462,40 @@ class GeminiBrainClient(
             val autoplay = obj.optBoolean("autoplay", true)
             query to autoplay
         }
+    }
+
+    /**
+     * Composes a short, natural Hindi/Hinglish WhatsApp message from a command phrase
+     * (e.g., "पापा जी" + "खाना खाने के लिए" -> "पापा जी, खाना खा लीजिए।").
+     * Uses gemma-4-26b-a4b-it (1 short JSON call, maxOutputTokens=64).
+     */
+    suspend fun composeWhatsAppMessage(
+        recipient: String,
+        rawInstruction: String,
+    ): String? {
+        val cleaned = rawInstruction.trim()
+        if (cleaned.isEmpty()) return null
+        val systemPrompt =
+            "You compose ONE short, natural, polite Hindi/Hinglish WhatsApp message ready to send directly to the recipient. " +
+                "NEVER output raw command phrases like 'खाना खाने के लिए' or 'जॉब पर चलने के लिए' or 'बोल दो'. " +
+                "Examples: " +
+                "Recipient='पापा जी', Instruction='खाना खाने के लिए' -> {\"message\":\"पापा जी, खाना खा लीजिए।\"} " +
+                "Recipient='Prince Bro', Instruction='जॉब पर चलने के लिए' -> {\"message\":\"भाई, जॉब पर चलने के लिए तैयार हैं?\"} " +
+                "Recipient='मम्मी', Instruction='दवाई लेने की याद दिलाना' -> {\"message\":\"मम्मी जी, दवाई ले लीजिएगा।\"} " +
+                "If the instruction is already a direct literal message (like 'मैं 10 मिनट में आ रहा हूँ' or 'Hi'), keep it natural and concise. " +
+                "Respond ONLY with raw JSON and no markdown fences: {\"message\":\"...\"}"
+        val userPrompt = "Recipient: ${recipient.ifBlank { "Friend" }}\nInstruction: $cleaned"
+        val raw = callGemma4JsonHelper(
+            systemPrompt = systemPrompt,
+            userPrompt = userPrompt,
+            maxOutputTokens = 64,
+            routeKind = SmartModelRouter.RouteKind.QUERY_CLEAN,
+            escalationLevel = 0,
+        ) ?: return null
+        return parseJsonObjectFromText(raw)
+            ?.optString("message", "")
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
     }
 
     /**
@@ -531,17 +573,19 @@ class GeminiBrainClient(
         )
 
         for (model in models) {
+            val useThinking = shouldIncludeThinkingConfig(model)
             val payloadWithThinking = preparePayloadForModel(
                 basePayloadJson = basePayload,
                 model = model,
-                includeThinkingConfig = isGemma4Model(model),
+                includeThinkingConfig = useThinking,
             )
             val attempt = executeHelperPost(apiKey, model, payloadWithThinking)
             if (attempt.code in 200..299) {
                 val text = extractCandidateText(attempt.body).trim()
                 if (text.isNotBlank()) return@withContext text
             }
-            if (attempt.code == HTTP_BAD_REQUEST && isGemma4Model(model)) {
+            if (useThinking && attempt.code == HTTP_BAD_REQUEST) {
+                markThinkingConfigUnsupported(model)
                 val retryAttempt = executeHelperPost(apiKey, model, basePayload)
                 if (retryAttempt.code in 200..299) {
                     val text = extractCandidateText(retryAttempt.body).trim()
@@ -721,7 +765,7 @@ class GeminiBrainClient(
         onStreamReply: ((String) -> Unit)?,
         onSentenceChunk: ((sentence: String, isFirstSentence: Boolean) -> Unit)?,
     ): AttemptResult {
-        val useThinking = isGemma4Model(model)
+        val useThinking = shouldIncludeThinkingConfig(model)
         val firstPayload = preparePayloadForModel(
             basePayloadJson = basePayloadJson,
             model = model,
@@ -738,6 +782,7 @@ class GeminiBrainClient(
             firstAttempt is AttemptResult.FallbackableHttpError &&
             firstAttempt.errorCode == HTTP_BAD_REQUEST
         ) {
+            markThinkingConfigUnsupported(model)
             val cleanPayload = preparePayloadForModel(
                 basePayloadJson = basePayloadJson,
                 model = model,
@@ -829,8 +874,9 @@ class GeminiBrainClient(
                                 isReplyComplete = extracted.isComplete,
                             )
                             if (sentenceEnd <= emittedSentenceOffset) break
-                            val sentence = partialReply.substring(emittedSentenceOffset, sentenceEnd).trim()
+                            val rawSentence = partialReply.substring(emittedSentenceOffset, sentenceEnd).trim()
                             emittedSentenceOffset = sentenceEnd
+                            val sentence = sanitizeForTts(rawSentence)
                             if (sentence.isNotEmpty()) {
                                 emittedSentenceCount += 1
                                 val isFirst = emittedSentenceCount == 1
@@ -847,14 +893,20 @@ class GeminiBrainClient(
                     return@withContext AttemptResult.FatalError(null, OFFLINE_FRIENDLY_REPLY_HI)
                 }
 
-                val parsedAction = parseDakshAction(fullRaw)
+                val parsedAction = parseDakshAction(fullRaw).let { parsed ->
+                    if (parsed.action == ACTION_REPLY_ONLY) {
+                        parsed.copy(replyHi = sanitizeForTts(parsed.replyHi))
+                    } else {
+                        parsed
+                    }
+                }
                 // Flush any remaining unspoken trailing clause for REPLY_ONLY streams
                 if (onSentenceChunk != null &&
                     parsedAction.action == ACTION_REPLY_ONLY &&
                     !parsedAction.needsConfirm &&
                     emittedSentenceCount > 0
                 ) {
-                    val remaining = parsedAction.replyHi.drop(emittedSentenceOffset).trim()
+                    val remaining = sanitizeForTts(parsedAction.replyHi.drop(emittedSentenceOffset))
                     if (remaining.isNotEmpty()) {
                         withContext(Dispatchers.Main) {
                             onSentenceChunk(remaining, false)
@@ -895,7 +947,7 @@ class GeminiBrainClient(
         model: String,
         basePayloadJson: String,
     ): AttemptResult {
-        val useThinking = isGemma4Model(model)
+        val useThinking = shouldIncludeThinkingConfig(model)
         val firstPayload = preparePayloadForModel(
             basePayloadJson = basePayloadJson,
             model = model,
@@ -906,6 +958,7 @@ class GeminiBrainClient(
             firstAttempt is AttemptResult.FallbackableHttpError &&
             firstAttempt.errorCode == HTTP_BAD_REQUEST
         ) {
+            markThinkingConfigUnsupported(model)
             val cleanPayload = preparePayloadForModel(
                 basePayloadJson = basePayloadJson,
                 model = model,
@@ -1006,7 +1059,7 @@ class GeminiBrainClient(
         model: String,
         basePayloadJson: String,
     ): RawAttemptResult {
-        val useThinking = isGemma4Model(model)
+        val useThinking = shouldIncludeThinkingConfig(model)
         val firstPayload = preparePayloadForModel(
             basePayloadJson = basePayloadJson,
             model = model,
@@ -1017,6 +1070,7 @@ class GeminiBrainClient(
             firstAttempt is RawAttemptResult.FallbackableHttpError &&
             firstAttempt.errorCode == HTTP_BAD_REQUEST
         ) {
+            markThinkingConfigUnsupported(model)
             val cleanPayload = preparePayloadForModel(
                 basePayloadJson = basePayloadJson,
                 model = model,
@@ -1493,18 +1547,45 @@ class GeminiBrainClient(
 
         private const val BASE_URL = "https://generativelanguage.googleapis.com"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-        private const val STREAM_MAX_OUTPUT_TOKENS = 800
+        private const val STREAM_MAX_OUTPUT_TOKENS = 1024
         private const val AUTO_REPLY_MAX_OUTPUT_TOKENS = 80
+
+        private val modelsWithoutThinkingConfig: MutableSet<String> =
+            ConcurrentHashMap.newKeySet()
+
+        internal fun sanitizeForTts(raw: String): String {
+            if (raw.isBlank()) return ""
+            return raw
+                .replace(Regex("```[a-zA-Z0-9]*"), " ")
+                .replace("`", "")
+                .replace(Regex("\\*+"), "")
+                .replace(Regex("(?m)^\\s*#+\\s*"), "")
+                .replace("#", "")
+                .replace(Regex("(?m)^\\s*[-•*]\\s+"), "")
+                .replace("•", " ")
+                // Strip emojis & pictographic symbols so TTS never reads symbol names aloud
+                .replace(Regex("[\\p{So}\\p{Cs}]+"), "")
+                .replace(Regex("\\.{3,}"), "।")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+        }
 
         private fun buildSystemInstruction(
             persona: PersonaConfig = PersonaRegistry.getActivePersona(),
         ): String =
-            "You are ${persona.hindiName} (${persona.codeName}), a loyal Hindi AI assistant created by Akshay Kumar Prajapati. " +
+            "You are ${persona.hindiName} (${persona.codeName}), a loyal, intelligent Hindi AI assistant created by Akshay Kumar Prajapati. " +
                 "Your personality style is ${persona.styleBadge} (${persona.styleSubtitle}). " +
+                "Speed profile: ${persona.replyPaceHint} " +
                 "Always address the user as \"बॉस\" or \"सर\". " +
-                "For device, app, or UI action commands (CALL, MAPS, CHROME, CAMERA_VISION, APP_TASK, ASK_CONFIRM), keep reply_hi ultra-short (1 concise line). " +
-                "For study, explanation, coding, or informational questions (action=\"REPLY_ONLY\"), give a clear, complete, detailed answer in natural Hindi/Hinglish without cutting off mid-thought. " +
-                "If an app is currently open on screen or the user asks multi-step browser/shopping/UI tasks (e.g. open app/Chrome and search, browse, select size/color, click, scroll, check price/websites), return action=\"APP_TASK\" (use target=\"\" if the app is already open, or the app name to open first). " +
+                "FOLLOW THIS STRICT DUAL-MODE RESPONSE RULE: " +
+                "1) ACTION MODE (device tasks, opening/switching apps, WhatsApp/SMS, YouTube play, calling, scrolling, clicking, camera vision, confirmation): " +
+                "Keep reply_hi strictly ONE short line (max 8 to 10 words), e.g., \"भेज दिया बॉस।\" or \"Chrome खोल दिया।\" — ZERO extra explanation. " +
+                "2) KNOWLEDGE / QUESTION MODE (action=\"REPLY_ONLY\" — any question, topic, study doubt, \"क्या है\", \"क्यों\", \"कैसे\", \"बताओ\", \"समझाओ\", math/science/GK/tech): " +
+                "Answer richly and thoroughly like Gemini (target about 120 to 180 words, roughly 25 to 35 seconds of natural spoken Hindi). " +
+                "Flow naturally in smooth spoken prose: first give a direct clear answer, then explain how and why it works with key facts or formula, and end with 1 practical real-life example or quick tip. " +
+                "NEVER cut off mid-thought or end with \"...\". " +
+                "TTS-CLEAN PROSE ONLY: NO markdown symbols (*, **, #, -, ```), NO emojis, NO bullet punctuation — write smooth natural Hindi sentences separated by \"।\" so Text-to-Speech sounds fluent and never stutters. " +
+                "If an app is currently open on screen or the user asks multi-step browser/shopping/UI/clipboard tasks (e.g. open app/Chrome/Gemini and search, browse, copy/paste, click, scroll, check price/websites), return action=\"APP_TASK\" (use target=\"\" if the app is already open, or the app name to open first). " +
                 "Respond ONLY in raw JSON with no markdown code fences or extra text, strictly keeping reply_hi as the FIRST key: " +
                 "{\"reply_hi\":\"...\",\"action\":\"REPLY_ONLY|CALL|MAPS|CHROME|CAMERA_VISION|APP_TASK|ASK_CONFIRM\",\"target\":\"...\",\"needs_confirm\":false}"
 

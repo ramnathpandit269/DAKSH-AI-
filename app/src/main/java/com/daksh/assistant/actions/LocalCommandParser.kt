@@ -770,7 +770,15 @@ object LocalCommandParser {
             Regex("""\b${Regex.escape(appKey)}\b""", RegexOption.IGNORE_CASE).containsMatchIn(latin)
         } ?: return null
 
-        val hasTaskAction = hasAny(
+        val isCrossAppCopyPaste = hasAny(
+            lower,
+            "कॉपी", "पेस्ट", "प्रॉम्प्ट", "एआई स्टूडियो", "दूसरा ऐप", "दूसरे ऐप", "चैट",
+        ) || hasAny(
+            latin,
+            "copy", "paste", "prompt", "ai studio", "new chat", "switch app",
+        )
+
+        val hasTaskAction = isCrossAppCopyPaste || hasAny(
             lower,
             "सर्च", "ढूंढ", "खोज", "खरीद", "ऑर्डर", "बुक", "क्लिक", "स्क्रॉल",
             "दिखा", "कंपेयर", "चेक", "प्राइस", "साइज", "कार्ट",
@@ -792,8 +800,9 @@ object LocalCommandParser {
 
         val isShoppingApp = matchedApp in ECOMMERCE_APP_TARGETS
         return when {
+            matchedApp == "gemini" && (hasConnector || isCrossAppCopyPaste || hasOpenTrigger) -> "gemini"
             matchedApp == "chrome" && (hasConnector || (hasOpenTrigger && hasTaskAction)) -> "chrome"
-            matchedApp != "chrome" && (hasConnector || (isShoppingApp && (hasOpenTrigger || hasPrep))) -> matchedApp
+            matchedApp != "chrome" && (hasConnector || isCrossAppCopyPaste || (isShoppingApp && (hasOpenTrigger || hasPrep))) -> matchedApp
             else -> null
         }
     }
@@ -876,33 +885,53 @@ object LocalCommandParser {
     private fun parseWhatsAppMessage(raw: String, lower: String, latin: String): Pair<String, String>? {
         val mentionsWhatsApp = hasAny(lower, "व्हाट्सएप", "व्हाट्सऐप", "वाट्सएप", "वॉट्सऐप", "वॉट्सएप") ||
             hasAny(latin, "whatsapp", "whats app", "watsapp")
-        if (!mentionsWhatsApp) return null
-
         val hasMsgIntent = hasAny(lower, "मैसेज", "मेसेज", "संदेश", "भेजो", "भेज दो") ||
             hasAny(latin, "message", "msg", "bhejo", "send")
         if (!hasMsgIntent) return null
 
-        // Primary Hindi/Hinglish pattern: "WhatsApp पर <name/number> को मैसेज करो <message>"
+        val rawTrimmed = raw.trim()
+        val pronounRecipients = setOf(
+            "इसको", "इसे", "उसे", "उसको", "इन्हें", "उन्हें", "उनको", "इनको",
+            "isko", "ise", "use", "usko", "this", "them", "him", "her",
+        )
+
+        // Primary Hindi/Hinglish patterns (explicit WhatsApp first, then natural implicit "<name> को <topic> मैसेज करो")
         val patterns = listOf(
+            // 1. "WhatsApp पर <name> को मैसेज करो <msg>"
             Regex(
                 """(?:व्हाट्सएप|व्हाट्सऐप|वाट्सएप|वॉट्सऐप|वॉट्सएप|whatsapp|whats\s*app|watsapp)\s*(?:पर|पे|में|par|pe|on|in)?\s*(.+?)\s*(?:को|ko)\s*((?:मैसेज|मेसेज|संदेश|message|msg)?\s*(?:करो|कर दो|भेजो|भेज दो|लिखो|likho|karo|kar do|bhejo|bhej do|send)?)\s*(?:कि|ki|that|:|-)?\s*(.+)""",
                 setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
             ),
+            // 2. "मैसेज करो <name> को WhatsApp पर <msg>"
             Regex(
                 """(?:मैसेज|मेसेज|message|msg)\s*(?:करो|कर दो|भेजो|send|karo|bhejo)?\s*(.+?)\s*(?:को|ko)\s*(?:व्हाट्सएप|व्हाट्सऐप|वाट्सएप|whatsapp)\s*(?:पर|पे|par|pe|on)?\s*(.+)""",
                 setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
             ),
+            // 3. Natural implicit: "पापा जी को खाना खाने के लिए मैसेज करो" / "प्रिंस ब्रो को जॉब पर चलने का मैसेज भेज दो"
+            Regex(
+                """^(.+?)\s*(?:को|ko)\s+(.+?)\s*(?:मैसेज|मेसेज|संदेश|message|msg)\s*(?:करो|कर दो|कर देना|भेजो|भेज दो|भेज देना|लिखो|लिख दो|सेंड करो|सेंड|karo|kar do|bhejo|bhej do|send)\s*$""",
+                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+            ),
+            // 4. Natural implicit with verb before text: "पापा जी को मैसेज करो कि खाना खा लीजिए"
+            Regex(
+                """^(.+?)\s*(?:को|ko)\s+(?:मैसेज|मेसेज|संदेश|message|msg)\s*(?:करो|कर दो|भेजो|भेज दो|लिखो|likho|karo|kar do|bhejo|bhej do|send)\s*(?:कि|ki|that|:|-)?\s*(.+)""",
+                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+            ),
         )
 
-        for ((index, pattern) in patterns.withIndex()) {
-            val match = pattern.find(raw.trim()) ?: continue
+        val candidatePatterns = if (mentionsWhatsApp) patterns else patterns.drop(2)
+        for ((idxOffset, pattern) in candidatePatterns.withIndex()) {
+            val index = if (mentionsWhatsApp) idxOffset else idxOffset + 2
+            val match = pattern.find(rawTrimmed) ?: continue
             val rawRecipient = match.groupValues[1]
-                .replace(Regex("(हे दक्ष|दक्ष|मेरे लिए|कृपया|प्लीज़|प्लीज|जरा|पर|पे)", RegexOption.IGNORE_CASE), " ")
-                .replace(Regex("\\b(hey daksh|daksh|please|for me|par|pe|to)\\b", RegexOption.IGNORE_CASE), " ")
+                .replace(Regex("(हे दक्ष|दक्ष|मेरे लिए|कृपया|प्लीज़|प्लीज|जरा|व्हाट्सएप|व्हाट्सऐप|वाट्सएप|वॉट्सऐप|वॉट्सएप|पर|पे)", RegexOption.IGNORE_CASE), " ")
+                .replace(Regex("\\b(hey daksh|daksh|please|for me|whatsapp|whats app|watsapp|par|pe|to)\\b", RegexOption.IGNORE_CASE), " ")
                 .replace(Regex("\\s+"), " ")
                 .trim()
-            val verbPrefix = if (index == 0) match.groupValues[2].trim() else "pre"
+            if (rawRecipient.isEmpty() || rawRecipient.lowercase() in pronounRecipients) continue
+
             val msgGroupIndex = if (index == 0) 3 else 2
+            val verbPrefix = if (index == 0) match.groupValues[2].trim() else "pre"
             var rawMessage = match.groupValues[msgGroupIndex]
                 .replace(Regex("^(?:मैसेज|मेसेज|संदेश|करो|कर दो|भेजो|भेज दो|लिखो|कि|:|-|\\s)+", RegexOption.IGNORE_CASE), "")
                 .replace(Regex("^(?:message|msg|karo|kar do|bhejo|bhej do|send|likho|ki|that|:|-|\\s)+", RegexOption.IGNORE_CASE), "")
@@ -916,10 +945,81 @@ object LocalCommandParser {
                 }
             }
             if (rawRecipient.isNotEmpty() && rawMessage.isNotEmpty()) {
+                // Skip if the message itself is a question about notifications or another app
+                val msgLower = rawMessage.lowercase()
+                if (index >= 2 && (msgLower.contains("नोटिफिकेशन") || msgLower.contains("notification"))) {
+                    continue
+                }
                 return rawRecipient to rawMessage
             }
         }
         return null
+    }
+
+    /**
+     * Detects command-style WhatsApp instructions (e.g., "खाना खाने के लिए", "जॉब पर चलने के लिए")
+     * that should be rewritten into natural, polite messages instead of being sent verbatim.
+     */
+    fun looksLikeCommandStyleMessage(rawMessage: String): Boolean {
+        val lower = rawMessage.trim().lowercase()
+        if (lower.isEmpty()) return false
+        val cues = listOf(
+            "के लिए", "की याद", "बोल दो", "बोल देना", "बोलो", "पूछ लो", "पूछ लेना", "पूछो",
+            "याद दिला", "खाने के", "चलने के", "आने के", "जाने के", "लेने के", "करने के",
+            "ke liye", "ki yaad", "bol do", "bol dena", "puch lo", "puch lena", "yaad dila",
+            "khane ke", "chalne ke", "aane ke", "jane ke", "lene ke",
+        )
+        return cues.any { lower.contains(it) }
+    }
+
+    /**
+     * Fast 0ms local Hindi/Hinglish natural message composer fallback (used offline or when LLM times out).
+     */
+    fun composeNaturalMessageLocal(recipient: String, rawInstruction: String): String {
+        val cleaned = rawInstruction.trim()
+            .replace(Regex("\\s*(?:बोल दो|बोल देना|बोलो|पूछ लो|पूछ लेना|कह दो|कह देना|मैसेज|भेज दो|भेजो|सेंड करो|bol do|bol dena|puch lo|keh do)$", RegexOption.IGNORE_CASE), "")
+            .trim()
+        if (cleaned.isEmpty()) return rawInstruction.trim()
+
+        val recLower = recipient.trim().lowercase()
+        val isRespected = listOf(
+            "पापा", "मम्मी", "ममी", "दादा", "दादी", "नाना", "नानी", "चाचा", "चाची",
+            "मामा", "मामी", "दीदी", "भैया", "भईया", "सर", "मैम", "अंकल", "आंटी",
+            "papa", "dad", "mummy", "mom", "dada", "dadi", "nana", "nani", "chacha",
+            "mama", "didi", "bhaiya", "sir", "maam", "uncle", "aunty",
+        ).any { recLower.contains(it) }
+        val isBroOrFriend = listOf("ब्रो", "भाई", "दोस्त", "bro", "bhai", "dost", "buddy")
+            .any { recLower.contains(it) }
+
+        val prefix = when {
+            isRespected && !recipient.contains("जी") && !recLower.endsWith("ji") -> "$recipient जी, "
+            isRespected -> "$recipient, "
+            isBroOrFriend -> "भाई, "
+            else -> ""
+        }
+
+        val lower = cleaned.lowercase()
+        return when {
+            lower.contains("खाना खाने") || lower.contains("khana khane") ->
+                "${prefix.ifEmpty { "" }}खाना खा लीजिए।".let { if (isBroOrFriend) "भाई, खाना खा ले।" else it }
+            lower.contains("जॉब पर चलने") || lower.contains("ऑफिस चलने") || lower.contains("job par chalne") ->
+                if (isRespected) "${prefix}जॉब पर चलने का समय हो गया है, चलें?" else "भाई, जॉब पर चलने के लिए तैयार हैं?"
+            lower.contains("दवाई लेने") || lower.contains("dawai lene") || lower.contains("medicine") ->
+                "${prefix}दवाई ले लीजिएगा।"
+            lower.contains("चाय पीने") || lower.contains("chai pine") ->
+                if (isBroOrFriend) "भाई, चाय पीने चलें?" else "${prefix}चाय पी लीजिए।"
+            lower.contains("कॉल करने") || lower.contains("call karne") ->
+                "${prefix}जब फ्री हों तो कॉल कर लीजिएगा।"
+            lower.endsWith("के लिए") -> {
+                val core = cleaned.removeSuffix("के लिए").trim()
+                if (isRespected) "${prefix}$core के बारे में बताइएगा।" else "${prefix.ifEmpty { "" }}$core के लिए तैयार हैं?"
+            }
+            lower.endsWith("ke liye") -> {
+                val core = cleaned.dropLast("ke liye".length).trim()
+                if (isRespected) "${prefix}$core ke liye taiyar hain?" else "${prefix.ifEmpty { "" }}$core ke liye ready ho?"
+            }
+            else -> cleaned
+        }
     }
 
     fun isYouTubeOrMediaCommand(lower: String, latin: String): Boolean {
@@ -930,13 +1030,17 @@ object LocalCommandParser {
 
     fun cleanYouTubeQuery(raw: String): String {
         val noisyHindi = listOf(
-            "यूट्यूब पर", "यूट्यूब पे", "मेरे लिए", "मेरे को", "सर्च करो", "सर्च कर दो",
-            "प्ले कर दो", "प्ले करो", "चला दो", "बजा दो", "सुना दो", "खोल दो", "खोलिए",
-            "पहला वीडियो", "पहला वाला", "पहला रिजल्ट", "पहली वीडियो", "कर दो", "करो",
-            "हे दक्ष", "यूट्यूब", "दक्ष", "खोलो", "ओपन", "चलाओ", "बजाओ", "प्ले",
-            "पहला", "पहली", "फर्स्ट", "क्लिक", "दिखाओ", "लगाओ", "ढूंढो", "सुनाओ",
-            "गाना", "गाने", "गाण", "सॉन्ग", "वीडियो", "विडियो", "सर्च", "और",
-            "पर", "पे", "में", "का", "के", "की",
+            "youtube खोलो", "यूट्यूब खोलो", "यूट्यूब पर", "youtube पर",
+            "को चालू कर देना", "चालू कर देना", "चालू कर दो", "चालू करो",
+            "सर्च करको", "सर्च करके", "सर्च कर दो", "सर्च करो",
+            "प्ले कर दो", "प्ले करो", "चला दो", "बजा दो", "सुना दो",
+            "खोल दो", "खोलिए", "खोलो", "कर देना", "कर दो", "करके", "करो",
+            "पहला वीडियो", "पहला वाला", "पहला रिजल्ट", "पहली वीडियो",
+            "मेरे लिए", "मेरे को", "हे दक्ष", "यूट्यूब", "यूट्यूब पे",
+            "दक्ष", "ओपन", "चलाओ", "बजाओ", "प्ले", "पहला", "पहली",
+            "फर्स्ट", "क्लिक", "दिखाओ", "लगाओ", "ढूंढो", "सुनाओ",
+            "ओके", "भाई", "प्लीज", "गाना", "गाने", "गाण", "सॉन्ग",
+            "वीडियो", "विडियो", "सर्च", "और", "पर", "पे", "में",
         ).sortedByDescending { it.length }
 
         var cleaned = normalizeHindiSttTypos(raw)
@@ -949,12 +1053,28 @@ object LocalCommandParser {
         }
         cleaned = cleaned
             .replace(
-                Regex("\\b(hey daksh|daksh|for me|mere ko|mere liye|youtube|open|kholo|khol do|khol|search|and|aur|then|play|first|click|show|find|song|songs|video|videos|gana|gane|on|in|par|pe|mein|ka|ke|ki|chalao|chala do|bajao|baja do|sunao|karo|kar do|pehla|pahla|wala|please)\\b", RegexOption.IGNORE_CASE),
+                Regex(
+                    "\\b(hey daksh|daksh|for me|mere ko|mere liye|youtube|open|kholo|khol do|khol|" +
+                        "search|karke|karko|chalu kar dena|chalu kar do|chalu karo|kar dena|" +
+                        "and|aur|then|play|first|click|show|find|song|songs|video|videos|" +
+                        "gana|gane|on|in|par|pe|mein|chalao|chala do|bajao|baja do|sunao|" +
+                        "karo|kar do|pehla|pahla|pehli|wala|ok|okay|bhai|please|plz)\\b",
+                    RegexOption.IGNORE_CASE,
+                ),
                 " ",
             )
             .replace(Regex("[.,!?;:'\"|।]+"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
+
+        // Strip trailing connector words ("का", "की", "के", "को") while preserving title words
+        val trailingConnector = Regex(
+            """(?<![\p{L}\p{M}])(का|की|के|को|ka|ki|ke|ko)$""",
+            RegexOption.IGNORE_CASE,
+        )
+        while (trailingConnector.containsMatchIn(cleaned)) {
+            cleaned = trailingConnector.replace(cleaned, "").trim()
+        }
         return cleaned
     }
 
@@ -1404,6 +1524,11 @@ object LocalCommandParser {
         "आईआरसीटीसी" to "irctc",
         "बुकमायशो" to "bookmyshow",
         "शॉप्सी" to "shopsy",
+        "जेमिनी" to "gemini",
+        "जेमिनाई" to "gemini",
+        "जेमीनी" to "gemini",
+        "एआई स्टूडियो" to "ai studio",
+        "गूगल एआई स्टूडियो" to "google ai studio",
     )
         .sortedByDescending { it.first.length }
         .map { (typo, canonical) ->
@@ -1421,7 +1546,7 @@ object LocalCommandParser {
     )
 
     private val TASK_APP_TARGETS = listOf(
-        "meesho", "amazon", "flipkart", "myntra", "ajio", "nykaa",
+        "gemini", "meesho", "amazon", "flipkart", "myntra", "ajio", "nykaa",
         "snapdeal", "jiomart", "bigbasket", "shopsy", "swiggy", "zomato",
         "zepto", "blinkit", "chrome", "makemytrip", "irctc", "bookmyshow",
         "ola", "uber", "rapido", "instagram", "facebook", "telegram",
@@ -1431,7 +1556,7 @@ object LocalCommandParser {
     private val CANONICAL_APP_TARGETS = listOf(
         "whatsapp", "instagram", "youtube", "telegram", "paytm", "phonepe",
         "gpay", "googlepay", "facebook", "snapchat", "twitter", "chrome",
-        "maps", "spotify", "netflix", "hotstar", "flipkart", "amazon",
+        "gemini", "maps", "spotify", "netflix", "hotstar", "flipkart", "amazon",
         "meesho", "myntra", "ajio", "nykaa", "snapdeal", "jiomart",
         "bigbasket", "shopsy", "makemytrip", "irctc", "bookmyshow",
         "zomato", "swiggy", "zepto", "blinkit", "gmail",
@@ -1440,6 +1565,9 @@ object LocalCommandParser {
     )
 
     private val CANONICAL_DISPLAY_NAMES = mapOf(
+        "gemini" to "Gemini",
+        "aistudio" to "Google AI Studio",
+        "ai studio" to "Google AI Studio",
         "whatsapp" to "WhatsApp",
         "instagram" to "Instagram",
         "youtube" to "YouTube",

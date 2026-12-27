@@ -129,7 +129,7 @@ object SmartModelRouter {
         GeminiModels.GEMMA_26B -> "Gemma-26B"
         GeminiModels.GEMMA_31B -> "Gemma-31B"
         GeminiModels.FLASH_LITE -> "Flash-Lite"
-        GeminiModels.FLASH_38 -> "Flash-3.8"
+        GeminiModels.FLASH_38 -> "3.8-Flash"
         GeminiModels.AUTO -> "AUTO"
         "gemini-4-hydrogen" -> "Hydrogen-4"
         "gemma-4" -> "Gemma-4"

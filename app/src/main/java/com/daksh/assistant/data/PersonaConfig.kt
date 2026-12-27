@@ -31,6 +31,9 @@ data class PersonaConfig(
     val accentColorHex: Int,
     val defaultVoice: PersonaVoiceGender,
     val pulseStyle: PersonaPulseStyle,
+    val taskPollDelayMs: Long = 250L,
+    val appLaunchSettleMs: Long = 450L,
+    val replyPaceHint: String = "Fast, crisp, concise replies.",
 )
 
 object PersonaRegistry {
@@ -52,6 +55,9 @@ object PersonaRegistry {
             accentColorHex = Color.parseColor("#00BFA5"),
             defaultVoice = PersonaVoiceGender.MALE,
             pulseStyle = PersonaPulseStyle.CALM_SMOOTH,
+            taskPollDelayMs = 200L,
+            appLaunchSettleMs = 450L,
+            replyPaceHint = "FASTEST TURBO mode: ultra-short 1-line replies and immediate action.",
         ),
         PersonaConfig(
             id = "jarvis",
@@ -64,6 +70,9 @@ object PersonaRegistry {
             accentColorHex = Color.parseColor("#00B0FF"),
             defaultVoice = PersonaVoiceGender.MALE,
             pulseStyle = PersonaPulseStyle.TECH_RADAR,
+            taskPollDelayMs = 250L,
+            appLaunchSettleMs = 450L,
+            replyPaceHint = "Fast, crisp, tactical replies.",
         ),
         PersonaConfig(
             id = "maya",
@@ -76,6 +85,9 @@ object PersonaRegistry {
             accentColorHex = Color.parseColor("#FF80AB"),
             defaultVoice = PersonaVoiceGender.FEMALE,
             pulseStyle = PersonaPulseStyle.FLUID_WAVE,
+            taskPollDelayMs = 350L,
+            appLaunchSettleMs = 600L,
+            replyPaceHint = "Warm, balanced, natural pacing.",
         ),
         PersonaConfig(
             id = "ultron",
@@ -88,6 +100,9 @@ object PersonaRegistry {
             accentColorHex = Color.parseColor("#FF5252"),
             defaultVoice = PersonaVoiceGender.MALE,
             pulseStyle = PersonaPulseStyle.AGGRESSIVE_JAGGED,
+            taskPollDelayMs = 250L,
+            appLaunchSettleMs = 450L,
+            replyPaceHint = "Fast, sharp, commanding crisp replies.",
         ),
         PersonaConfig(
             id = "nova",
@@ -100,6 +115,9 @@ object PersonaRegistry {
             accentColorHex = Color.parseColor("#651FFF"),
             defaultVoice = PersonaVoiceGender.FEMALE,
             pulseStyle = PersonaPulseStyle.COSMIC_STARDUST,
+            taskPollDelayMs = 250L,
+            appLaunchSettleMs = 450L,
+            replyPaceHint = "Fast, crisp, intelligent replies.",
         ),
         PersonaConfig(
             id = "rudra",
@@ -112,6 +130,9 @@ object PersonaRegistry {
             accentColorHex = Color.parseColor("#FFD740"),
             defaultVoice = PersonaVoiceGender.MALE,
             pulseStyle = PersonaPulseStyle.EXTREME_THUNDER,
+            taskPollDelayMs = 250L,
+            appLaunchSettleMs = 450L,
+            replyPaceHint = "Fast, crisp, energetic replies.",
         ),
     )
 

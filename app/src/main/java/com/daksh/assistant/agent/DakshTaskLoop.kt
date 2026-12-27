@@ -170,6 +170,7 @@ class DakshTaskLoop(
         var taskEscalationLevel = 0
         var lastModelTag = ""
         var lastErrorNote = ""
+        var lastCopiedText = ""
 
         try {
             // Smart Mic Rule: Keep mic OFF while opening apps, clicking, loading, or scrolling
@@ -180,6 +181,7 @@ class DakshTaskLoop(
                 initialTargetApp.equals("browser", ignoreCase = true)
             val displayApp = LocalCommandParser.getDisplayNameForApp(initialTargetApp)
 
+            val initialPersona = PersonaRegistry.getActivePersona(appContext)
             if (initialTargetApp.isNotEmpty()) {
                 setStatus(TaskStatus.ACTING)
                 if (isChromeLaunch && !inlineQuery.isNullOrBlank()) {
@@ -198,7 +200,7 @@ class DakshTaskLoop(
                     updateMemory(taskId, 0, "Chrome: $inlineQuery", TaskMemoryStore.STATUS_ACTING)
                     postHud(onHudUpdate, narration)
                     speakStepNarration(narration)
-                    delay(INITIAL_APP_SETTLE_MS)
+                    delay(initialPersona.appLaunchSettleMs)
                 } else {
                     val launchMsg = IntentActionRouter.execute(
                         context = appContext,
@@ -231,7 +233,7 @@ class DakshTaskLoop(
                     updateMemory(taskId, 0, "OPEN_APP $displayApp", TaskMemoryStore.STATUS_ACTING)
                     postHud(onHudUpdate, openNarration)
                     speakStepNarration(openNarration)
-                    delay(INITIAL_APP_SETTLE_MS)
+                    delay(initialPersona.appLaunchSettleMs)
                 }
             }
 
@@ -256,7 +258,7 @@ class DakshTaskLoop(
                     updateMemory(taskId, 0, "Search '$inlineQuery'", TaskMemoryStore.STATUS_ACTING)
                     postHud(onHudUpdate, searchedMsg)
                     speakStepNarration(searchedMsg)
-                    delay(INITIAL_APP_SETTLE_MS)
+                    delay(initialPersona.appLaunchSettleMs)
                     if (!brain.hasApiKey()) {
                         updateMemory(taskId, 1, "Search completed offline", TaskMemoryStore.STATUS_COMPLETED)
                         activeTaskId = -1L
@@ -677,15 +679,17 @@ class DakshTaskLoop(
                         updateMemory(taskId, step, formatWithModelTag(decision.say.ifBlank { "BACK" }, lastModelTag), TaskMemoryStore.STATUS_ACTING)
                     }
 
-                    ACTION_OPEN_APP -> {
+                    ACTION_OPEN_APP, ACTION_SWITCH_APP -> {
                         setStatus(TaskStatus.ACTING)
                         val appToOpen = decision.target.ifBlank { decision.text }
-                        speakStepNarration(decision.say)
+                        val switchNarration = decision.say.ifBlank { "बॉस, अब $appToOpen खोल रहा हूँ।" }
+                        postHud(onHudUpdate, switchNarration)
+                        speakStepNarration(switchNarration)
                         val msg = IntentActionRouter.execute(
                             context = appContext,
                             action = DakshAction(
                                 replyHi = hudSay,
-                                action = GeminiBrainClient.ACTION_APP_TASK,
+                                action = LocalCommandParser.ACTION_OPEN_APP,
                                 target = appToOpen,
                                 needsConfirm = false,
                             ),
@@ -694,9 +698,98 @@ class DakshTaskLoop(
                         consecutiveFailures = 0
                         lastFailedActionSig = ""
                         sameActionFailCount = 0
-                        history.add("OPEN_APP('$appToOpen') -> $msg")
-                        updateMemory(taskId, step, decision.say.ifBlank { "OPEN_APP $appToOpen" }, TaskMemoryStore.STATUS_ACTING)
-                        delay(INITIAL_APP_SETTLE_MS)
+                        history.add("SWITCH_APP('$appToOpen') -> $msg")
+                        updateMemory(taskId, step, formatWithModelTag(switchNarration, lastModelTag), TaskMemoryStore.STATUS_ACTING)
+                        delay(persona.appLaunchSettleMs)
+                    }
+
+                    ACTION_COPY_TEXT -> {
+                        setStatus(TaskStatus.ACTING)
+                        val candidateFromTarget = resolveTargetIndex(service, decision.target)
+                            ?.let { service.getNodeTextAt(it) }
+                        val textToCopy = when {
+                            decision.text.isNotBlank() &&
+                                !decision.text.equals("SCREEN", ignoreCase = true) &&
+                                !decision.text.equals("LAST_REPLY", ignoreCase = true) -> decision.text
+                            !candidateFromTarget.isNullOrBlank() -> candidateFromTarget
+                            else -> service.getLatestAssistantTextOnScreen().orEmpty()
+                        }.trim()
+
+                        val copiedOk = textToCopy.isNotEmpty() && withContext(Dispatchers.Main) {
+                            service.copyToClipboard(textToCopy, label = "DAKSH")
+                        }
+                        if (copiedOk) {
+                            lastCopiedText = textToCopy
+                            consecutiveFailures = 0
+                            lastFailedActionSig = ""
+                            sameActionFailCount = 0
+                            taskEscalationLevel = 0
+                            val sayCopy = decision.say.ifBlank { "बॉस, टेक्स्ट कॉपी कर लिया है।" }
+                            postHud(onHudUpdate, sayCopy)
+                            speakStepNarration(sayCopy)
+                            history.add("COPY_TEXT -> OK (${textToCopy.length} chars)")
+                            updateMemory(taskId, step, formatWithModelTag(sayCopy, lastModelTag), TaskMemoryStore.STATUS_ACTING)
+                        } else {
+                            consecutiveFailures += 1
+                            lastErrorNote = "No visible text could be copied from screen."
+                            history.add("COPY_TEXT -> FAILED")
+                            updateMemory(taskId, step, formatWithModelTag("Copy failed", lastModelTag), TaskMemoryStore.STATUS_ACTING)
+                            delay(RETRY_WAIT_MS)
+                        }
+                    }
+
+                    ACTION_PASTE_CLIPBOARD -> {
+                        setStatus(TaskStatus.ACTING)
+                        val actionSig = "PASTE:${decision.target.trim().lowercase()}"
+                        val resolvedIdx = resolveTargetIndex(service, decision.target)
+                            ?: service.findBestEditableNodeIndex()
+                        if (resolvedIdx == null) {
+                            consecutiveFailures += 1
+                            taskEscalationLevel = (taskEscalationLevel + 1).coerceAtMost(2)
+                            if (lastFailedActionSig == actionSig) {
+                                sameActionFailCount += 1
+                            } else {
+                                lastFailedActionSig = actionSig
+                                sameActionFailCount = 1
+                            }
+                            lastErrorNote = "No editable field found to paste clipboard text."
+                            history.add("PASTE_CLIPBOARD -> NOT_FOUND")
+                            updateMemory(taskId, step, formatWithModelTag("Paste field not found", lastModelTag), TaskMemoryStore.STATUS_ACTING)
+                            attemptAlternateRecovery(service, sameActionFailCount)
+                        } else {
+                            if (service.isSensitiveNodeAt(resolvedIdx)) {
+                                triggerBlockedSensitive(taskId, step, onHudUpdate, onTaskFinished)
+                                return
+                            }
+                            val fallbackClip = decision.text.ifBlank { lastCopiedText }
+                            val pastedOk = withContext(Dispatchers.Main) {
+                                service.pasteClipboardIntoNode(resolvedIdx, fallbackText = fallbackClip)
+                            }
+                            if (pastedOk) {
+                                consecutiveFailures = 0
+                                lastFailedActionSig = ""
+                                sameActionFailCount = 0
+                                taskEscalationLevel = 0
+                                val sayPaste = decision.say.ifBlank { "बॉस, कॉपी किया हुआ प्रॉम्प्ट पेस्ट कर दिया।" }
+                                postHud(onHudUpdate, sayPaste)
+                                speakStepNarration(sayPaste)
+                                history.add("PASTE_CLIPBOARD[$resolvedIdx] -> OK")
+                                updateMemory(taskId, step, formatWithModelTag(sayPaste, lastModelTag), TaskMemoryStore.STATUS_ACTING)
+                            } else {
+                                consecutiveFailures += 1
+                                taskEscalationLevel = (taskEscalationLevel + 1).coerceAtMost(2)
+                                if (lastFailedActionSig == actionSig) {
+                                    sameActionFailCount += 1
+                                } else {
+                                    lastFailedActionSig = actionSig
+                                    sameActionFailCount = 1
+                                }
+                                lastErrorNote = "PASTE_CLIPBOARD[$resolvedIdx] failed."
+                                history.add("PASTE_CLIPBOARD[$resolvedIdx] -> FAILED")
+                                updateMemory(taskId, step, formatWithModelTag("Paste failed", lastModelTag), TaskMemoryStore.STATUS_ACTING)
+                                attemptAlternateRecovery(service, sameActionFailCount)
+                            }
+                        }
                     }
                 }
 
@@ -711,7 +804,7 @@ class DakshTaskLoop(
                     return
                 }
 
-                delay(STEP_UI_SETTLE_MS)
+                delay(persona.taskPollDelayMs)
             }
 
             val limitMsg = "बॉस, मैंने $MAX_STEPS कदम पूरे कर लिए हैं। आगे कुछ और करना हो तो बताइए।"
@@ -838,14 +931,16 @@ class DakshTaskLoop(
 
     private fun buildTaskSystemInstruction(persona: PersonaConfig): String =
         "You are ${persona.hindiName} (${persona.codeName}), an interactive Hindi/Hinglish Android UI assistant. " +
-            "Personality: ${persona.styleBadge} (${persona.styleSubtitle}). Address user as \"बॉस\" or \"सर\". " +
+            "Personality: ${persona.styleBadge} (${persona.styleSubtitle}). Speed profile: ${persona.replyPaceHint} Address user as \"बॉस\" or \"सर\". " +
             "Execute the user's goal step by step on the visible screen. " +
             "Whenever the screen shows user choices (e.g. clothing size S/M/L/XL, color, variant, price options, website/result choice, or missing form info), DO NOT guess — return action=\"ask_user\" and ask naturally in 1 short Hindi sentence in \"say\" (example: \"बॉस, यहाँ कीमत ₹499 है। कौन-सा साइज चुनूँ?\"). " +
-            "CRITICAL SAFETY LOCK (STRICTLY ONLY THESE THREE): NEVER type into or click Password/Login fields (isPassword / password / पासवर्ड), Money/Payment/UPI actions (\"UPI PIN\", \"MPIN\", \"Bank PIN\", \"Pay Now\", \"Send Money\", \"Transfer\", \"पैसे भेजें\", \"पेमेंट करें\"), or Delete/Reset/Uninstall actions on personal media/critical data (\"Delete photo\", \"Delete video\", \"Move to Trash\", \"Delete permanently\", \"हटाएं\", \"डिलीट करें\", \"Factory Reset\", \"Uninstall\"). If encountered, immediately return action=\"blocked\" with say=\"बॉस, सुरक्षा के लिए यह काम (पैसा / पासवर्ड / डिलीट) आप खुद कन्फ़र्म कर दें।\". All normal actions (opening apps, sending messages, searching, scrolling, clicking products/websites) are ALLOWED. " +
-            "For every action, write a short natural 1-line Hindi narration in \"say\". " +
-            "For \"target\", pass the numeric element index (e.g. \"5\") or exact visible label, or \"DOWN\"/\"UP\" for scroll. " +
+            "CROSS-APP CLIPBOARD WORKFLOWS: You can act like a human across multiple apps using copy_text, paste_clipboard, and switch_app. " +
+            "Example: Open Gemini app -> find chat or open New Chat -> type user prompt -> wait for reply -> use copy_text (text=\"SCREEN\" to auto-copy the latest generated reply, or exact text) -> ask_user \"बॉस, प्रॉम्प्ट कॉपी कर लिया है, अब Google AI Studio (या कहाँ) में पेस्ट करूँ?\" -> switch_app (target=\"Google AI Studio\" or target app) -> select project/input -> paste_clipboard! " +
+            "CRITICAL SAFETY LOCK (STRICTLY ONLY THESE THREE): NEVER type/paste into or click Password/Login fields (isPassword / password / पासवर्ड), Money/Payment/UPI actions (\"UPI PIN\", \"MPIN\", \"Bank PIN\", \"Pay Now\", \"Send Money\", \"Transfer\", \"पैसे भेजें\", \"पेमेंट करें\"), or Delete/Reset/Uninstall actions on personal media/critical data (\"Delete photo\", \"Delete video\", \"Move to Trash\", \"Delete permanently\", \"हटाएं\", \"डिलीट करें\", \"Factory Reset\", \"Uninstall\"). If encountered, immediately return action=\"blocked\" with say=\"बॉस, सुरक्षा के लिए यह काम (पैसा / पासवर्ड / डिलीट) आप खुद कन्फ़र्म कर दें।\". All normal actions (opening/switching apps, copying/pasting text, sending messages, searching, scrolling, clicking products/websites) are ALLOWED. " +
+            "For every action, write a short natural 1-line Hindi narration in \"say\" (e.g. \"बॉस, Gemini खोल दिया हूँ...\", \"प्रॉम्प्ट लिख दिया, जवाब का इंतज़ार है...\", \"कॉपी हो गया, अब AI Studio खोल रहा हूँ...\"). " +
+            "For \"target\", pass the numeric element index (e.g. \"5\") or exact visible label, \"DOWN\"/\"UP\" for scroll, or app name for switch_app/open_app. " +
             "Respond ONLY in raw JSON with no markdown fences matching this exact schema: " +
-            "{\"action\":\"click|type|scroll|back|ask_user|done|blocked\",\"target\":\"...\",\"text\":\"...\",\"say\":\"short 1-line Hindi narration\"}"
+            "{\"action\":\"click|type|scroll|back|open_app|switch_app|copy_text|paste_clipboard|ask_user|done|blocked\",\"target\":\"...\",\"text\":\"...\",\"say\":\"short 1-line Hindi narration\"}"
 
     internal fun parseStepDecision(rawText: String?): StepDecision? {
         if (rawText.isNullOrBlank()) return null
@@ -886,6 +981,9 @@ class DakshTaskLoop(
                 "scroll_up" -> ACTION_SCROLL to "UP"
                 "back" -> ACTION_BACK to ""
                 "open_app" -> ACTION_OPEN_APP to rawTarget
+                "switch_app" -> ACTION_SWITCH_APP to rawTarget.ifBlank { text }
+                "copy_text", "copy" -> ACTION_COPY_TEXT to (rawTarget.ifBlank { if (legacyIndex > 0) legacyIndex.toString() else "" })
+                "paste_clipboard", "paste" -> ACTION_PASTE_CLIPBOARD to (rawTarget.ifBlank { if (legacyIndex > 0) legacyIndex.toString() else "" })
                 "ask_user" -> ACTION_ASK_USER to rawTarget
                 "done" -> ACTION_DONE to rawTarget
                 "blocked" -> ACTION_BLOCKED to rawTarget
@@ -962,16 +1060,19 @@ class DakshTaskLoop(
     companion object {
         private const val MAX_STEPS = 60
         private const val MAX_SAME_ACTION_FAILURES = 3
-        private const val MIN_API_SPACING_MS = 3200L
+        private const val MIN_API_SPACING_MS = 450L
         private const val RETRY_WAIT_MS = 1800L
-        private const val INITIAL_APP_SETTLE_MS = 1800L
-        private const val STEP_UI_SETTLE_MS = 900L
+        private const val INITIAL_APP_SETTLE_MS = 450L
+        private const val STEP_UI_SETTLE_MS = 250L
 
         private const val ACTION_CLICK = "click"
         private const val ACTION_TYPE = "type"
         private const val ACTION_SCROLL = "scroll"
         private const val ACTION_BACK = "back"
         private const val ACTION_OPEN_APP = "open_app"
+        private const val ACTION_SWITCH_APP = "switch_app"
+        private const val ACTION_COPY_TEXT = "copy_text"
+        private const val ACTION_PASTE_CLIPBOARD = "paste_clipboard"
         private const val ACTION_ASK_USER = "ask_user"
         private const val ACTION_DONE = "done"
         private const val ACTION_BLOCKED = "blocked"

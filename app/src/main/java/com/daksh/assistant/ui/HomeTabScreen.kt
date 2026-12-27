@@ -247,31 +247,42 @@ fun HomeTabScreen(
                 }
             }
 
-            // Bottom Action Dock: Compact TASK pill + Round glowing Mic button + LIVE pill button
+            // Bottom Action Dock: TASK pill (weight 1f, 52dp) + 64dp circular Mic + LIVE pill (weight 1f, 52dp)
+            val personaPrimary = Color(activePersona.primaryColorHex)
+            val personaSecondary = Color(activePersona.secondaryColorHex)
+            val personaAccent = Color(activePersona.accentColorHex)
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
                     .padding(bottom = 26.dp),
-                horizontalArrangement = Arrangement.Center,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 TaskPillButton(
                     isActive = isTaskModeActive,
+                    primaryColor = personaPrimary,
+                    accentColor = personaAccent,
                     onClick = onTaskModeClicked,
+                    modifier = Modifier.weight(1f),
                 )
-
-                Spacer(modifier = Modifier.width(12.dp))
 
                 GlowingMicDockButton(
                     isListening = uiState.isListening,
+                    primaryColor = personaPrimary,
+                    secondaryColor = personaSecondary,
+                    accentColor = personaAccent,
                     onClick = onMicClicked,
                 )
 
-                Spacer(modifier = Modifier.width(12.dp))
-
                 LivePillButton(
                     isLiveMode = isLiveMode,
+                    primaryColor = personaPrimary,
+                    secondaryColor = personaSecondary,
+                    accentColor = personaAccent,
                     onClick = onToggleLiveMode,
+                    modifier = Modifier.weight(1f),
                 )
             }
         }
@@ -281,6 +292,9 @@ fun HomeTabScreen(
 @Composable
 private fun GlowingMicDockButton(
     isListening: Boolean,
+    primaryColor: Color,
+    secondaryColor: Color,
+    accentColor: Color,
     onClick: () -> Unit,
 ) {
     val infinite = rememberInfiniteTransition(label = "mic_pulse")
@@ -301,19 +315,19 @@ private fun GlowingMicDockButton(
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .size(76.dp)
+            .size(72.dp)
             .scale(pulseScale),
     ) {
-        // Soft outer halo ring
+        // Soft outer halo ring matching active persona color
         Box(
             modifier = Modifier
-                .size(76.dp)
+                .size(72.dp)
                 .clip(CircleShape)
                 .background(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            (if (isListening) SignalAmber else EmeraldPrimary).copy(alpha = 0.34f),
-                            (if (isListening) SignalAmber else TealCyan).copy(alpha = 0f),
+                            (if (isListening) SignalAmber else primaryColor).copy(alpha = 0.34f),
+                            (if (isListening) SignalAmber else accentColor).copy(alpha = 0f),
                         ),
                     ),
                 ),
@@ -329,12 +343,12 @@ private fun GlowingMicDockButton(
                     brush = if (isListening) {
                         Brush.linearGradient(listOf(SignalAmber, SignalAmber.copy(alpha = 0.85f)))
                     } else {
-                        Brush.linearGradient(listOf(EmeraldPrimary, NeonMint, TealCyan))
+                        Brush.linearGradient(listOf(primaryColor, secondaryColor, accentColor))
                     },
                 )
                 .border(
                     width = 1.5.dp,
-                    color = if (isListening) SignalAmber else NeonMint,
+                    color = if (isListening) SignalAmber else secondaryColor,
                     shape = CircleShape,
                 )
                 .clickable(onClick = onClick)
@@ -354,7 +368,11 @@ private fun GlowingMicDockButton(
 @Composable
 private fun LivePillButton(
     isLiveMode: Boolean,
+    primaryColor: Color,
+    secondaryColor: Color,
+    accentColor: Color,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val desc = stringResource(
         if (isLiveMode) R.string.live_button_active_desc else R.string.live_button_idle_desc,
@@ -380,19 +398,22 @@ private fun LivePillButton(
     )
 
     val shape = RoundedCornerShape(999.dp)
-    Box(contentAlignment = Alignment.Center) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier.height(52.dp),
+    ) {
         if (isLiveMode) {
             Box(
                 modifier = Modifier
-                    .height(66.dp)
-                    .width(142.dp)
+                    .fillMaxWidth()
+                    .height(52.dp)
                     .clip(shape)
                     .background(
                         Brush.horizontalGradient(
                             listOf(
-                                EmeraldPrimary.copy(alpha = glowPulse * 0.45f),
-                                NeonMint.copy(alpha = glowPulse * 0.5f),
-                                TealCyan.copy(alpha = glowPulse * 0.45f),
+                                primaryColor.copy(alpha = glowPulse * 0.42f),
+                                secondaryColor.copy(alpha = glowPulse * 0.46f),
+                                accentColor.copy(alpha = glowPulse * 0.42f),
                             ),
                         ),
                     ),
@@ -401,51 +422,55 @@ private fun LivePillButton(
 
         Row(
             modifier = Modifier
-                .heightIn(min = 56.dp)
+                .fillMaxWidth()
+                .height(52.dp)
                 .clip(shape)
                 .background(
                     if (isLiveMode) {
-                        Brush.horizontalGradient(listOf(EmeraldPrimary, NeonMint))
+                        Brush.horizontalGradient(listOf(primaryColor, secondaryColor))
                     } else {
-                        Brush.horizontalGradient(listOf(PanelSolid, PanelSolid))
+                        Brush.horizontalGradient(
+                            listOf(
+                                PanelSolid,
+                                primaryColor.copy(alpha = 0.10f),
+                            ),
+                        )
                     },
                 )
                 .border(
                     width = 1.5.dp,
-                    color = if (isLiveMode) NeonMint.copy(alpha = 0.6f + glowPulse * 0.4f) else EmeraldBorder,
+                    color = if (isLiveMode) {
+                        secondaryColor.copy(alpha = 0.6f + glowPulse * 0.4f)
+                    } else {
+                        primaryColor.copy(alpha = 0.48f)
+                    },
                     shape = shape,
                 )
                 .clickable(onClick = onClick)
-                .padding(horizontal = 24.dp, vertical = 12.dp)
+                .padding(horizontal = 12.dp)
                 .semantics { contentDescription = desc }
                 .testTag("home_live_button"),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
         ) {
-            if (isLiveMode) {
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(VoidBlack.copy(alpha = dotAlpha)),
-                )
-            } else {
-                Icon(
-                    imageVector = Icons.Rounded.GraphicEq,
-                    contentDescription = null,
-                    tint = NeonMint,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
+            Icon(
+                imageVector = Icons.Rounded.GraphicEq,
+                contentDescription = null,
+                tint = if (isLiveMode) VoidBlack.copy(alpha = 0.72f + dotAlpha * 0.28f) else secondaryColor,
+                modifier = Modifier.size(18.dp),
+            )
 
             Text(
                 text = stringResource(R.string.live_button_label),
-                style = MaterialTheme.typography.titleMedium.copy(
+                style = MaterialTheme.typography.titleSmall.copy(
                     fontFamily = SpaceGroteskFontFamily,
                     fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.6.sp,
+                    letterSpacing = 1.2.sp,
                 ),
-                color = if (isLiveMode) VoidBlack else NeonMint,
+                color = if (isLiveMode) VoidBlack else secondaryColor,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
@@ -454,39 +479,48 @@ private fun LivePillButton(
 @Composable
 private fun TaskPillButton(
     isActive: Boolean,
+    primaryColor: Color,
+    accentColor: Color,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val desc = stringResource(
         if (isActive) R.string.task_button_active_desc else R.string.task_button_idle_desc,
     )
     val shape = RoundedCornerShape(999.dp)
     Row(
-        modifier = Modifier
-            .heightIn(min = 52.dp)
+        modifier = modifier
+            .fillMaxWidth()
+            .height(52.dp)
             .clip(shape)
             .background(
                 if (isActive) {
-                    Brush.horizontalGradient(listOf(EmeraldPrimary, NeonMint))
+                    Brush.horizontalGradient(listOf(primaryColor, accentColor))
                 } else {
-                    Brush.horizontalGradient(listOf(PanelSolid, PanelSolid))
+                    Brush.horizontalGradient(
+                        listOf(
+                            primaryColor.copy(alpha = 0.10f),
+                            PanelSolid,
+                        ),
+                    )
                 },
             )
             .border(
                 width = 1.5.dp,
-                color = if (isActive) NeonMint else EmeraldBorder,
+                color = if (isActive) primaryColor else primaryColor.copy(alpha = 0.48f),
                 shape = shape,
             )
             .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .padding(horizontal = 12.dp)
             .semantics { contentDescription = desc }
             .testTag("home_task_button"),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
     ) {
         Icon(
             imageVector = Icons.Rounded.AutoMode,
             contentDescription = null,
-            tint = if (isActive) VoidBlack else NeonMint,
+            tint = if (isActive) VoidBlack else primaryColor,
             modifier = Modifier.size(18.dp),
         )
         Text(
@@ -494,10 +528,12 @@ private fun TaskPillButton(
             style = MaterialTheme.typography.titleSmall.copy(
                 fontFamily = SpaceGroteskFontFamily,
                 fontWeight = FontWeight.Bold,
-                letterSpacing = 1.4.sp,
+                letterSpacing = 1.2.sp,
             ),
-            color = if (isActive) VoidBlack else NeonMint,
+            color = if (isActive) VoidBlack else primaryColor,
             maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

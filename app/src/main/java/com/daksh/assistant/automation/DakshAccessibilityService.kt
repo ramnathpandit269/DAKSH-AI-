@@ -1,6 +1,8 @@
 package com.daksh.assistant.automation
 
 import android.accessibilityservice.AccessibilityService
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.graphics.Rect
@@ -198,6 +200,109 @@ class DakshAccessibilityService : AccessibilityService() {
 
     fun getForegroundPackage(): String =
         rootInActiveWindow?.packageName?.toString()?.trim().orEmpty()
+
+    fun copyToClipboard(text: String, label: String = "DAKSH"): Boolean {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) return false
+        return try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
+            val clip = ClipData.newPlainText(label, cleaned)
+            cm.setPrimaryClip(clip)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun readFromClipboard(): String? {
+        return try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return null
+            val clip = cm.primaryClip ?: return null
+            if (clip.itemCount <= 0) return null
+            clip.getItemAt(0)?.coerceToText(this)?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun getNodeTextAt(index: Int): String? {
+        val node = indexedNodes[index] ?: return null
+        return try {
+            if (!node.refresh()) return null
+            node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun findBestEditableNodeIndex(): Int? {
+        indexedNodes.entries.firstOrNull { (_, node) ->
+            try {
+                node.refresh() && node.isVisibleToUser && (node.isEditable || isEditTextClass(node))
+            } catch (_: Exception) {
+                false
+            }
+        }?.let { return it.key }
+        return null
+    }
+
+    fun pasteClipboardIntoNode(index: Int, fallbackText: String = ""): Boolean {
+        val node = indexedNodes[index] ?: return false
+        return try {
+            if (!node.refresh()) return false
+            if (!node.isEditable && !isEditTextClass(node)) return false
+            if (node.isPassword) return false
+
+            node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            val pasted = node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            if (pasted) return true
+
+            val textToSet = readFromClipboard()?.takeIf { it.isNotBlank() } ?: fallbackText.trim()
+            if (textToSet.isEmpty()) return false
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, textToSet)
+            }
+            node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun getLatestAssistantTextOnScreen(): String? {
+        val root = rootInActiveWindow ?: return null
+        var bestText = ""
+        fun walk(node: AccessibilityNodeInfo?) {
+            if (node == null) return
+            val visible = try {
+                node.isVisibleToUser
+            } catch (_: Exception) {
+                false
+            }
+            if (visible && !node.isEditable && !isEditTextClass(node)) {
+                val txt = node.text?.toString()?.trim().orEmpty()
+                if (txt.length > bestText.length && txt.length >= 20) {
+                    bestText = txt
+                }
+            }
+            val count = try {
+                node.childCount
+            } catch (_: Exception) {
+                0
+            }
+            for (i in 0 until count) {
+                val child = try {
+                    node.getChild(i)
+                } catch (_: Exception) {
+                    null
+                }
+                walk(child)
+            }
+        }
+        walk(root)
+        return bestText.takeIf { it.isNotBlank() }
+    }
 
     fun isWhatsAppOpen(): Boolean =
         getForegroundPackage().lowercase().contains("whatsapp")

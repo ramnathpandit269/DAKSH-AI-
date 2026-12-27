@@ -87,6 +87,8 @@ class FillerVoiceEngine(context: Context) {
     private var lastStreamUtteranceId: String? = null
     private var streamCharBudget: Int = 0
     private var streamFallbackJob: Job? = null
+    private var chunkWatchdogJob: Job? = null
+    private val streamFirstChunkSent = AtomicBoolean(false)
 
     @Volatile
     private var currentVoiceGender: PersonaVoiceGender = PersonaVoiceGender.MALE
@@ -102,6 +104,7 @@ class FillerVoiceEngine(context: Context) {
         val flush: Boolean,
         val isFinal: Boolean,
         val onFinished: (() -> Unit)?,
+        val replayedAfterReinit: Boolean = false,
     )
 
     init {
@@ -248,12 +251,24 @@ class FillerVoiceEngine(context: Context) {
     private fun configureAudioAttributes(engine: TextToSpeech) {
         try {
             val attrs = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setUsage(AudioAttributes.USAGE_ASSISTANT)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                 .build()
             engine.setAudioAttributes(attrs)
         } catch (e: Exception) {
             recordTtsError("AudioAttributes error: ${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    private fun checkAudioVolumeDiagnostics() {
+        try {
+            val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            val musicVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            if (musicVol == 0) {
+                recordTtsError("Media/TTS volume is 0 (muted) — audio will be silent until raised")
+            }
+        } catch (_: Exception) {
+            // Ignore diagnostic check error.
         }
     }
 
@@ -405,9 +420,12 @@ class FillerVoiceEngine(context: Context) {
             utteranceId.startsWith(UTTERANCE_STREAM_PREFIX) &&
             activeStreamUtterances.isNotEmpty()
         if (!stillHasQueuedStream) {
+            cancelChunkWatchdog()
             stopSpeechPulseWave()
             _isSpeaking.value = false
             emitAmplitude(0f)
+        } else {
+            scheduleChunkWatchdog()
         }
 
         if (utteranceId != null && utteranceId.startsWith(UTTERANCE_FINAL_PREFIX)) {
@@ -700,6 +718,7 @@ class FillerVoiceEngine(context: Context) {
     fun beginStreamingSpeech() {
         finalDelivered.set(true)
         cancelFillerTimer()
+        cancelChunkWatchdog()
         finalFallbackJob?.cancel()
         finalFallbackJob = null
         streamFallbackJob?.cancel()
@@ -709,36 +728,40 @@ class FillerVoiceEngine(context: Context) {
         pendingStreamFinishCallback = null
         lastStreamUtteranceId = null
         streamCharBudget = 0
+        streamFirstChunkSent.set(false)
         stopTtsPlayback()
     }
 
     fun speakStreamSentence(sentence: String) {
-        val cleaned = sentence.trim()
+        val cleaned = stripMarkdownAndEmojiForTts(sentence)
         if (cleaned.isEmpty() || isReleased.get()) return
         finalDelivered.set(true)
         cancelFillerTimer()
-        val utteranceId = "${UTTERANCE_STREAM_PREFIX}_${finalUtteranceSeq.incrementAndGet()}"
-        activeStreamUtterances.add(utteranceId)
-        lastStreamUtteranceId = utteranceId
-        streamCharBudget += cleaned.length + 12
+
+        val chunks = splitSpeechChunks(cleaned, MAX_TTS_CHUNK_CHARS)
         runOnMain {
-            if (isReleased.get()) {
-                activeStreamUtterances.remove(utteranceId)
-                return@runOnMain
-            }
-            val item = PendingSpeech(
-                text = cleaned,
-                utteranceId = utteranceId,
-                flush = false, // Always QUEUE_ADD so sentences flow back-to-back seamlessly
-                isFinal = true,
-                onFinished = null,
-            )
-            if (isTtsReady.get() && tts != null) {
-                dispatchQueuedSpeechOnMain(item)
-            } else {
-                pendingSpeech = item
-                ttsInitRetryCount = 0
-                initTts(isRetry = true)
+            if (isReleased.get()) return@runOnMain
+            for (chunk in chunks) {
+                val utteranceId = "${UTTERANCE_STREAM_PREFIX}_${finalUtteranceSeq.incrementAndGet()}"
+                activeStreamUtterances.add(utteranceId)
+                lastStreamUtteranceId = utteranceId
+                streamCharBudget += chunk.length + 12
+                // QUEUE_FLUSH ONLY for the very first streamed chunk; QUEUE_ADD for all following chunks
+                val shouldFlush = streamFirstChunkSent.compareAndSet(false, true)
+                val item = PendingSpeech(
+                    text = chunk,
+                    utteranceId = utteranceId,
+                    flush = shouldFlush,
+                    isFinal = true,
+                    onFinished = null,
+                )
+                if (isTtsReady.get() && tts != null) {
+                    dispatchQueuedSpeechOnMain(item)
+                } else {
+                    pendingSpeech = item
+                    ttsInitRetryCount = 0
+                    initTts(isRetry = true)
+                }
             }
         }
     }
@@ -804,7 +827,7 @@ class FillerVoiceEngine(context: Context) {
         lastStreamUtteranceId = null
         streamCharBudget = 0
 
-        val cleaned = text.trim()
+        val cleaned = stripMarkdownAndEmojiForTts(text)
         if (cleaned.isEmpty() || isReleased.get()) {
             stopTtsPlayback()
             onFinished?.let { mainHandler.post(it) }
@@ -842,12 +865,26 @@ class FillerVoiceEngine(context: Context) {
         }
         val engine = tts ?: run {
             recordTtsError("TTS engine null when speaking — reinitializing")
-            pendingSpeech = if (item.isFinal) item else null
-            initTts(isRetry = true)
+            if (item.isFinal && !item.replayedAfterReinit) {
+                pendingSpeech = item.copy(replayedAfterReinit = true)
+                ttsInitRetryCount = 0
+                initTts(isRetry = true)
+            } else if (item.isFinal) {
+                item.onFinished?.invoke()
+            }
             return
         }
         if (isReleased.get()) return
         if (!item.isFinal && finalDelivered.get()) return
+
+        // Release/cancel SpeechRecognizer BEFORE tts.speak() so AudioFocus never clashes
+        if (speechRecognizer != null || _isListening.value) {
+            listenSessionSeq.incrementAndGet()
+            _isListening.value = false
+            destroyRecognizerOnMain()
+        }
+
+        checkAudioVolumeDiagnostics()
 
         try {
             if (item.isFinal && item.onFinished != null) {
@@ -857,27 +894,38 @@ class FillerVoiceEngine(context: Context) {
 
             applyTtsTuning(engine)
             val queueMode = if (item.flush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            scheduleChunkWatchdog()
             val result = engine.speak(item.text, queueMode, buildSpeakParams(), item.utteranceId)
             if (result == TextToSpeech.ERROR) {
                 val activeVoice = _selectedVoiceName.value ?: "default"
-                recordTtsError("TTS speak() returned ERROR (voice=$activeVoice) — retrying")
-                // Retry once after falling back to default hi-IN locale voice (avoids broken network voice)
-                val langRes = engine.setLanguage(hindiLocale)
-                if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    engine.setLanguage(Locale.getDefault())
-                }
-                applyTtsTuning(engine)
-                val retryResult = engine.speak(item.text, TextToSpeech.QUEUE_FLUSH, buildSpeakParams(), item.utteranceId)
-                if (retryResult == TextToSpeech.ERROR) {
-                    recordTtsError("TTS retry speak() returned ERROR — reinitializing engine")
+                recordTtsError("TTS speak() returned ERROR (voice=$activeVoice) — reinitializing")
+                if (!item.replayedAfterReinit) {
+                    // Self-heal: re-init TTS (preferring Google TTS, fallback system default) and replay once
                     isTtsReady.set(false)
-                    pendingSpeech = if (item.isFinal) item else null
+                    forceSystemDefaultTts = false
+                    pendingSpeech = item.copy(flush = true, replayedAfterReinit = true)
                     ttsInitRetryCount = 0
                     initTts(isRetry = true)
+                } else {
+                    recordTtsError("TTS replay after reinit still returned ERROR — releasing state")
+                    cancelChunkWatchdog()
+                    stopSpeechPulseWave()
+                    _isSpeaking.value = false
+                    emitAmplitude(0f)
+                    if (item.isFinal) {
+                        finalCallbacks.remove(item.utteranceId)?.invoke()
+                        if (item.utteranceId.startsWith(UTTERANCE_STREAM_PREFIX)) {
+                            handleUtteranceEnded(item.utteranceId)
+                        }
+                    }
                 }
             }
         } catch (e: Exception) {
             recordTtsError("TTS speak exception: ${e.message ?: e.javaClass.simpleName}")
+            cancelChunkWatchdog()
+            stopSpeechPulseWave()
+            _isSpeaking.value = false
+            emitAmplitude(0f)
             if (item.isFinal) {
                 finalCallbacks.remove(item.utteranceId)?.invoke()
                 if (item.utteranceId.startsWith(UTTERANCE_STREAM_PREFIX)) {
@@ -887,9 +935,61 @@ class FillerVoiceEngine(context: Context) {
         }
     }
 
+    private fun scheduleChunkWatchdog() {
+        chunkWatchdogJob?.cancel()
+        chunkWatchdogJob = scope.launch {
+            delay(CHUNK_WATCHDOG_MAX_MS)
+            if (isReleased.get()) return@launch
+            if (_isSpeaking.value) {
+                recordTtsError("TTS chunk watchdog fired (15s) — resetting stuck isSpeaking state")
+                activeStreamUtterances.clear()
+                stopSpeechPulseWave()
+                _isSpeaking.value = false
+                emitAmplitude(0f)
+                val callback = pendingStreamFinishCallback
+                pendingStreamFinishCallback = null
+                if (callback != null) {
+                    mainHandler.post {
+                        if (!isReleased.get()) callback()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun cancelChunkWatchdog() {
+        chunkWatchdogJob?.cancel()
+        chunkWatchdogJob = null
+    }
+
+    private fun splitSpeechChunks(text: String, maxChars: Int): List<String> {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val sentenceRegex = Regex("(?<=[.।?!])\\s+")
+        val parts = trimmed.split(sentenceRegex).map { it.trim() }.filter { it.isNotEmpty() }
+        val result = mutableListOf<String>()
+        for (part in parts) {
+            if (part.length <= maxChars) {
+                result.add(part)
+            } else {
+                var remaining = part
+                while (remaining.length > maxChars) {
+                    val splitAt = remaining.lastIndexOf(' ', startIndex = maxChars)
+                        .takeIf { it > 0 } ?: maxChars
+                    val slice = remaining.substring(0, splitAt).trim()
+                    if (slice.isNotEmpty()) result.add(slice)
+                    remaining = remaining.substring(splitAt).trim()
+                }
+                if (remaining.isNotEmpty()) result.add(remaining)
+            }
+        }
+        return result
+    }
+
     private fun scheduleStreamFallback(charCount: Int) {
         streamFallbackJob?.cancel()
-        val estimatedMs = (charCount * 95L).coerceIn(3200L, 45000L)
+        // Total stream timer allows full 25-35s detailed answers while per-chunk watchdog stays 15s
+        val estimatedMs = (charCount * 110L).coerceIn(4000L, STREAM_TOTAL_FALLBACK_MAX_MS)
         streamFallbackJob = scope.launch {
             delay(estimatedMs)
             val callback = pendingStreamFinishCallback
@@ -898,6 +998,7 @@ class FillerVoiceEngine(context: Context) {
                 activeStreamUtterances.clear()
                 lastStreamUtteranceId = null
                 streamCharBudget = 0
+                cancelChunkWatchdog()
                 stopSpeechPulseWave()
                 _isSpeaking.value = false
                 emitAmplitude(0f)
@@ -910,12 +1011,13 @@ class FillerVoiceEngine(context: Context) {
 
     private fun scheduleFinalFallback(utteranceId: String, charCount: Int) {
         finalFallbackJob?.cancel()
-        // Safety fallback in case OEM TTS engine never invokes onDone
-        val estimatedMs = (charCount * 90L).coerceIn(2600L, 16000L)
+        // Safety fallback capped at 15s max per chunk in case OEM TTS engine never invokes onDone
+        val estimatedMs = (charCount * 90L).coerceIn(2600L, CHUNK_WATCHDOG_MAX_MS)
         finalFallbackJob = scope.launch {
             delay(estimatedMs)
             val pending = finalCallbacks.remove(utteranceId)
             if (pending != null) {
+                cancelChunkWatchdog()
                 stopSpeechPulseWave()
                 _isSpeaking.value = false
                 emitAmplitude(0f)
@@ -930,6 +1032,7 @@ class FillerVoiceEngine(context: Context) {
         val nextSeq = listenSessionSeq.incrementAndGet()
         finalDelivered.set(true)
         cancelFillerTimer()
+        cancelChunkWatchdog()
         finalFallbackJob?.cancel()
         finalFallbackJob = null
         streamFallbackJob?.cancel()
@@ -939,6 +1042,7 @@ class FillerVoiceEngine(context: Context) {
         pendingStreamFinishCallback = null
         lastStreamUtteranceId = null
         streamCharBudget = 0
+        streamFirstChunkSent.set(false)
         stopTtsPlayback()
         runOnMain {
             if (listenSessionSeq.get() == nextSeq) {
@@ -1091,6 +1195,22 @@ class FillerVoiceEngine(context: Context) {
         private const val UTTERANCE_NARRATION_PREFIX = "daksh_narration"
         private const val MAX_TTS_INIT_RETRIES = 3
         private const val TTS_RETRY_BACKOFF_MS = 700L
+        private const val MAX_TTS_CHUNK_CHARS = 300
+        private const val CHUNK_WATCHDOG_MAX_MS = 15000L
+        private const val STREAM_TOTAL_FALLBACK_MAX_MS = 60000L
+
+        private fun stripMarkdownAndEmojiForTts(raw: String): String =
+            raw
+                .replace(Regex("```[a-zA-Z0-9]*"), " ")
+                .replace("`", "")
+                .replace(Regex("\\*+"), "")
+                .replace(Regex("(?m)^\\s*#+\\s*"), "")
+                .replace("#", "")
+                .replace(Regex("(?m)^\\s*[-•*]\\s+"), "")
+                .replace("•", " ")
+                .replace(Regex("[\\p{So}\\p{Cs}]+"), "")
+                .replace(Regex("\\s+"), " ")
+                .trim()
 
         private val MALE_TOKENS = listOf(
             "male", "hid", "hie", "prabhat", "madhur", "rishi", "arjun", "mohan", "hemant", "amit",

@@ -14,7 +14,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.AlarmClock
-import android.provider.ContactsContract
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.daksh.assistant.automation.DakshAccessibilityService
@@ -176,7 +175,35 @@ object IntentActionRouter {
             return "बॉस, कौन सा ऐप खोलना है, साफ़ नहीं मिला।"
         }
 
+        // Direct Google AI Studio web/Chrome launch when switching apps
+        val normTarget = LocalCommandParser.normalizeName(cleaned)
+        if (normTarget == "aistudio" || normTarget == "googleaistudio") {
+            val aiStudioUri = Uri.parse("https://aistudio.google.com/")
+            val chromeIntent = Intent(Intent.ACTION_VIEW, aiStudioUri).apply {
+                setPackage("com.android.chrome")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (tryStartActivity(context, chromeIntent)) {
+                return "Google AI Studio Chrome में खोल दिया बॉस!"
+            }
+            val browserIntent = Intent(Intent.ACTION_VIEW, aiStudioUri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (tryStartActivity(context, browserIntent)) {
+                return "Google AI Studio ब्राउज़र में खोल दिया बॉस!"
+            }
+        }
+
         val pm = context.packageManager
+        if (normTarget == "gemini" || normTarget == "googlejemini") {
+            val bardIntent = pm.getLaunchIntentForPackage("com.google.android.apps.bard")?.apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (bardIntent != null && tryStartActivity(context, bardIntent)) {
+                return "Gemini खोल दिया बॉस! अब आगे का काम देख रहा हूँ।"
+            }
+        }
+
         val resolved = findInstalledApp(pm, cleaned)
             ?: return "बॉस, $cleaned आपके फ़ोन में इंस्टॉल नहीं है। Play Store पर देखूँ?"
 
@@ -415,6 +442,68 @@ object IntentActionRouter {
         }
     }
 
+    /**
+     * Checks if there is an active PendingTaskState (e.g., awaiting a phone number or clarified
+     * contact name after "सही नाम या नंबर बता दीजिए"). Runs BEFORE LocalCommandParser and app
+     * launching so spoken phone numbers NEVER get routed to the App Launcher or Play Store.
+     */
+    fun tryHandlePendingFollowUp(
+        context: Context,
+        rawTranscript: String,
+        onAsyncReply: ((String) -> Unit)?,
+    ): ExecutionResult? {
+        val pending = PendingTaskManager.getActive() ?: return null
+        if (pending.type != PendingTaskManager.TYPE_WHATSAPP_SEND) return null
+        val trimmed = rawTranscript.trim()
+        if (trimmed.isEmpty()) return null
+
+        if (PendingTaskManager.looksLikeCancel(trimmed)) {
+            PendingTaskManager.clear()
+            return ExecutionResult("ठीक है बॉस, मैसेज भेजना कैंसल कर दिया।")
+        }
+
+        // 1. FIRST check for phone digits (strip spaces, hyphens, "नंबर लिखो", "नंबर है", "मेरा नंबर")
+        val extractedDigits = PendingTaskManager.extractPhoneDigits(trimmed)
+        if (extractedDigits != null) {
+            PendingTaskManager.clear()
+            return launchWhatsAppAndAutoSend(
+                context = context,
+                normalizedDigits = extractedDigits,
+                displayName = extractedDigits.takeLast(10),
+                message = pending.messageText,
+                onAsyncReply = onAsyncReply,
+            )
+        }
+
+        // Allow clearly unrelated device commands (e.g., "टॉर्च बंद करो", "अलार्म लगाओ") to break out
+        if (PendingTaskManager.looksLikeUnrelatedCommand(trimmed)) {
+            PendingTaskManager.clear()
+            return null
+        }
+
+        // 2. Otherwise treat reply as a clarified contact name (NEVER route to Play Store / App Launcher!)
+        val cleanedName = ContactMatcher.stripFillerWords(trimmed).ifBlank { trimmed }
+        val match = ContactMatcher.findBestMatch(context, cleanedName, forceRefreshIfMiss = true)
+        if (match != null) {
+            val normalizedDigits = normalizeIndianWhatsAppDigits(match.number)
+            if (normalizedDigits.length >= 10) {
+                PendingTaskManager.clear()
+                return launchWhatsAppAndAutoSend(
+                    context = context,
+                    normalizedDigits = normalizedDigits,
+                    displayName = match.displayName,
+                    message = pending.messageText,
+                    onAsyncReply = onAsyncReply,
+                )
+            }
+        }
+
+        // Keep PendingTaskState active until user gives a valid name/number or cancels (2-min TTL)
+        return ExecutionResult(
+            "बॉस, '$cleanedName' नाम से भी कोई कॉन्टैक्ट नहीं मिला। कृपया सही नाम या 10 अंकों का नंबर बता दीजिए।",
+        )
+    }
+
     private fun handleWhatsAppMessage(
         context: Context,
         rawTarget: String,
@@ -422,35 +511,109 @@ object IntentActionRouter {
     ): ExecutionResult {
         val parts = rawTarget.split(LocalCommandParser.WHATSAPP_TARGET_SEPARATOR, limit = 2)
         val recipientRaw = parts.getOrNull(0)?.trim().orEmpty()
-        val message = parts.getOrNull(1)?.trim().orEmpty()
+        val rawMessage = parts.getOrNull(1)?.trim().orEmpty()
 
-        if (recipientRaw.isEmpty() || message.isEmpty()) {
+        if (recipientRaw.isEmpty() || rawMessage.isEmpty()) {
             return ExecutionResult("बॉस, नाम/नंबर और मैसेज दोनों साफ़ नहीं मिले। कृपया फिर से बोलें।")
         }
 
+        // Compose natural fallback immediately at 0ms so PendingTaskState never stores raw command text
+        val localComposedMsg = if (LocalCommandParser.looksLikeCommandStyleMessage(rawMessage)) {
+            LocalCommandParser.composeNaturalMessageLocal(recipientRaw, rawMessage)
+        } else {
+            rawMessage
+        }
+
+        val extractedDigits = PendingTaskManager.extractPhoneDigits(recipientRaw)
         val cleanedInputNumber = recipientRaw.replace(Regex("[\\s\\-()]"), "")
-        val isDigits = cleanedInputNumber.matches(Regex("^\\+?\\d{7,15}$"))
+        val isDigits = extractedDigits != null || cleanedInputNumber.matches(Regex("^\\+?\\d{7,15}$"))
 
         val (rawPhone, displayName) = if (isDigits) {
-            cleanedInputNumber to recipientRaw
+            (extractedDigits ?: cleanedInputNumber) to recipientRaw
         } else {
-            val hasContactsPerm = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.READ_CONTACTS,
-            ) == PackageManager.PERMISSION_GRANTED
+            val hasContactsPerm = ContactMatcher.hasReadContactsPermission(context)
             if (!hasContactsPerm) {
-                return ExecutionResult("बॉस, कॉन्टैक्ट खोजने के लिए READ_CONTACTS अनुमति चालू करें।")
+                PendingTaskManager.setPendingWhatsApp(
+                    messageText = localComposedMsg,
+                    contactHint = recipientRaw,
+                )
+                return ExecutionResult("बॉस, कॉन्टैक्ट खोजने के लिए READ_CONTACTS अनुमति चालू करें, या सीधे 10 अंकों का नंबर बता दीजिए।")
             }
             val match = lookupContactMatch(context, recipientRaw)
-                ?: return ExecutionResult("बॉस, इस नाम से कोई कॉन्टैक्ट नहीं मिला। कृपया सही नाम या नंबर बता दीजिए।")
+            if (match == null) {
+                PendingTaskManager.setPendingWhatsApp(
+                    messageText = localComposedMsg,
+                    contactHint = recipientRaw,
+                )
+                return ExecutionResult("बॉस, इस नाम से कोई कॉन्टैक्ट नहीं मिला। कृपया सही नाम या नंबर बता दीजिए।")
+            }
             match.number to match.displayName
         }
 
         val normalizedDigits = normalizeIndianWhatsAppDigits(rawPhone)
         if (normalizedDigits.length < 7) {
+            PendingTaskManager.setPendingWhatsApp(
+                messageText = localComposedMsg,
+                contactHint = recipientRaw,
+            )
             return ExecutionResult("बॉस, इस नाम से कोई कॉन्टैक्ट नहीं मिला। कृपया सही नाम या नंबर बता दीजिए।")
         }
 
+        PendingTaskManager.clear()
+
+        // If message is a command-style phrase ("खाना खाने के लिए"), compose a natural message
+        // using fast gemma-4-26b-a4b-it (1 short call, 1.6s timeout), falling back to 0ms local composer.
+        val appContext = context.applicationContext
+        val prefs = try {
+            SecurePrefsManager(appContext)
+        } catch (_: Exception) {
+            null
+        }
+        val shouldUseGemmaComposer = LocalCommandParser.looksLikeCommandStyleMessage(rawMessage) &&
+            onAsyncReply != null &&
+            prefs != null &&
+            prefs.getApiKey().isNotBlank()
+
+        if (shouldUseGemmaComposer) {
+            helperScope.launch {
+                val composed = withTimeoutOrNull(1600L) {
+                    GeminiBrainClient(prefs!!).composeWhatsAppMessage(
+                        recipient = displayName,
+                        rawInstruction = rawMessage,
+                    )
+                }?.takeIf { it.isNotBlank() } ?: localComposedMsg
+                mainHandler.post {
+                    launchWhatsAppAndAutoSend(
+                        context = appContext,
+                        normalizedDigits = normalizedDigits,
+                        displayName = displayName,
+                        message = composed,
+                        onAsyncReply = onAsyncReply,
+                    )
+                }
+            }
+            return ExecutionResult(
+                reply = "जी बॉस, $displayName के लिए मैसेज तैयार करके भेज रहा हूँ...",
+                awaitingAsyncReply = true,
+            )
+        }
+
+        return launchWhatsAppAndAutoSend(
+            context = context,
+            normalizedDigits = normalizedDigits,
+            displayName = displayName,
+            message = localComposedMsg,
+            onAsyncReply = onAsyncReply,
+        )
+    }
+
+    private fun launchWhatsAppAndAutoSend(
+        context: Context,
+        normalizedDigits: String,
+        displayName: String,
+        message: String,
+        onAsyncReply: ((String) -> Unit)?,
+    ): ExecutionResult {
         val waUri = Uri.parse(
             "https://api.whatsapp.com/send?phone=$normalizedDigits&text=${Uri.encode(message)}",
         )
@@ -459,7 +622,15 @@ object IntentActionRouter {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
 
-        if (!tryStartActivity(context, waIntent)) {
+        var launched = tryStartActivity(context, waIntent)
+        if (!launched) {
+            val waBizIntent = Intent(Intent.ACTION_VIEW, waUri).apply {
+                setPackage(WHATSAPP_BUSINESS_PACKAGE)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            launched = tryStartActivity(context, waBizIntent)
+        }
+        if (!launched) {
             return ExecutionResult("बॉस, आपके फ़ोन में WhatsApp इंस्टॉल नहीं है।")
         }
 
@@ -486,7 +657,7 @@ object IntentActionRouter {
             delayMs = WHATSAPP_SEND_INITIAL_DELAY_MS,
             onAsyncReply = {},
         )
-        return ExecutionResult("भेज दिया बॉस।")
+        return ExecutionResult("जी बॉस, $displayName के लिए मैसेज भेजने की कोशिश कर रहा हूँ।")
     }
 
     private fun handleWhatsAppInAppTypeSend(
@@ -801,24 +972,29 @@ object IntentActionRouter {
         val appContext = context.applicationContext
         val rawSpeechForCleaner = userPrompt.trim().ifBlank { strippedTarget }
 
-        // Use Gemma 4 (gemma-4-26b-a4b-it, thinkingLevel="minimal") when API key is configured
-        // and we can asynchronously launch with clean keywords only.
+        // 0ms fast path: if local Hindi/Hinglish stripper leaves <= 5 words, launch immediately!
+        // Only invoke gemma-4-26b-a4b-it (1.5s timeout) when > 5 words remain.
+        val localWordCount = localCleanQuery.split(Regex("\\s+")).count { it.isNotBlank() }
         val prefs = try {
             SecurePrefsManager(appContext)
         } catch (_: Exception) {
             null
         }
-        val canUseGemmaCleaner = onAsyncReply != null &&
+        val canUseGemmaCleaner = localWordCount > 5 &&
+            onAsyncReply != null &&
             prefs != null &&
             prefs.getApiKey().isNotBlank() &&
             rawSpeechForCleaner.isNotBlank()
 
         if (canUseGemmaCleaner) {
             helperScope.launch {
-                val gemmaResult = withTimeoutOrNull(2200L) {
+                val gemmaResult = withTimeoutOrNull(1500L) {
                     GeminiBrainClient(prefs!!).cleanYouTubeQuery(rawSpeechForCleaner)
                 }
-                val finalQuery = gemmaResult?.first?.trim()?.takeIf { it.isNotBlank() } ?: localCleanQuery
+                val gemmaCleaned = gemmaResult?.first?.trim()
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { LocalCommandParser.cleanYouTubeQuery(it).ifBlank { it } }
+                val finalQuery = gemmaCleaned ?: localCleanQuery
                 val finalAutoPlay = gemmaResult?.second ?: localWantsAutoPlay
                 mainHandler.post {
                     launchYouTubeUriAndOptionallyPlay(
@@ -1027,84 +1203,9 @@ object IntentActionRouter {
         lookupContactMatch(context, contactName)?.number
 
     private fun lookupContactMatch(context: Context, contactName: String): ContactMatch? {
-        val targetTrim = contactName.trim()
-        val targetNorm = LocalCommandParser.normalizeName(targetTrim)
-        if (targetTrim.isEmpty()) return null
-
-        val projection = arrayOf(
-            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
-            ContactsContract.CommonDataKinds.Phone.NUMBER,
-        )
-        val sortOrder = "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC"
-
-        // First try fast SQL LIKE lookup
-        val sqlResult = try {
-            context.contentResolver.query(
-                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-                projection,
-                "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?",
-                arrayOf("%$targetTrim%"),
-                sortOrder,
-            )?.use { cursor ->
-                val nameCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
-                val numCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
-                var exactMatch: ContactMatch? = null
-                var firstMatch: ContactMatch? = null
-                while (cursor.moveToNext()) {
-                    val displayName = if (nameCol >= 0) cursor.getString(nameCol).orEmpty().trim() else ""
-                    val number = if (numCol >= 0) cursor.getString(numCol).orEmpty().trim() else ""
-                    if (number.isBlank()) continue
-                    val match = ContactMatch(displayName.ifBlank { targetTrim }, number)
-                    if (firstMatch == null) firstMatch = match
-                    if (displayName.equals(targetTrim, ignoreCase = true)) {
-                        exactMatch = match
-                        break
-                    }
-                }
-                exactMatch ?: firstMatch
-            }
-        } catch (_: SecurityException) {
-            null
-        } catch (_: Exception) {
-            null
-        }
-        if (sqlResult != null || targetNorm.isEmpty()) return sqlResult
-
-        // Fallback: transliterated match so spoken Hindi ("अमित") matches English contact ("Amit")
-        return try {
-            context.contentResolver.query(
-                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-                projection,
-                null,
-                null,
-                sortOrder,
-            )?.use { cursor ->
-                val nameCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
-                val numCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
-                var exactNorm: ContactMatch? = null
-                var containsNorm: ContactMatch? = null
-                while (cursor.moveToNext()) {
-                    val displayName = if (nameCol >= 0) cursor.getString(nameCol).orEmpty().trim() else ""
-                    val number = if (numCol >= 0) cursor.getString(numCol).orEmpty().trim() else ""
-                    if (displayName.isBlank() || number.isBlank()) continue
-                    val norm = LocalCommandParser.normalizeName(displayName)
-                    if (norm == targetNorm) {
-                        exactNorm = ContactMatch(displayName, number)
-                        break
-                    }
-                    if (containsNorm == null && norm.isNotEmpty() &&
-                        (norm.contains(targetNorm) || targetNorm.contains(norm))
-                    ) {
-                        containsNorm = ContactMatch(displayName, number)
-                    }
-                }
-                exactNorm ?: containsNorm
-            }
-        } catch (_: SecurityException) {
-            null
-        } catch (_: Exception) {
-            null
-        }
+        val match = ContactMatcher.findBestMatch(context, contactName, forceRefreshIfMiss = true)
+            ?: return null
+        return ContactMatch(displayName = match.displayName, number = match.number)
     }
 
     private fun handleMaps(context: Context, target: String, defaultReply: String): String {
