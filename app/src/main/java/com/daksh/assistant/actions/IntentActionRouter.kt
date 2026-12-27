@@ -44,30 +44,15 @@ object IntentActionRouter {
     private const val YOUTUBE_PLAY_RETRY_DELAY_MS = 450L
     private const val YOUTUBE_PLAY_MAX_ATTEMPTS = 8
 
-    private val KNOWN_WEBSITE_URLS: List<Pair<List<String>, String>> = listOf(
-        listOf("google ai studio", "aistudio", "ai studio", "google aistudio") to "https://aistudio.google.com/",
-        listOf("youtube") to "https://www.youtube.com/",
-        listOf("github") to "https://github.com/",
-        listOf("chatgpt", "chat gpt", "openai") to "https://chatgpt.com/",
-        listOf("gemini", "google gemini") to "https://gemini.google.com/",
-        listOf("gmail", "google mail") to "https://mail.google.com/",
-        listOf("google drive", "gdrive") to "https://drive.google.com/",
-        listOf("instagram", "insta") to "https://www.instagram.com/",
-        listOf("facebook", "fb") to "https://www.facebook.com/",
-        listOf("whatsapp web") to "https://web.whatsapp.com/",
-        listOf("amazon") to "https://www.amazon.in/",
-        listOf("flipkart") to "https://www.flipkart.com/",
-        listOf("meesho") to "https://www.meesho.com/",
-        listOf("wikipedia", "wiki") to "https://www.wikipedia.org/",
-        listOf("twitter", "x.com") to "https://x.com/",
-        listOf("linkedin") to "https://www.linkedin.com/",
-        listOf("reddit") to "https://www.reddit.com/",
-        listOf("stackoverflow", "stack overflow") to "https://stackoverflow.com/",
-        listOf("netflix") to "https://www.netflix.com/",
-        listOf("google") to "https://www.google.com/",
-    )
-
     private val BARE_DOMAIN_REGEX = Regex("^(?:www\\.)?[a-z0-9-]+(?:\\.[a-z0-9-]+)+(?:/\\S*)?$", RegexOption.IGNORE_CASE)
+
+    data class AppLaunchResult(
+        val reply: String,
+        val openedInstalledApp: Boolean,
+        val openedPlayStoreSearch: Boolean,
+        val blockedSensitive: Boolean,
+        val targetName: String,
+    )
 
     fun resolveKnownWebsiteUrl(rawTarget: String): String? {
         val trimmed = rawTarget.trim()
@@ -85,17 +70,6 @@ object IntentActionRouter {
         val lowerClean = cleaned.lowercase()
         if (!lowerClean.contains(' ') && BARE_DOMAIN_REGEX.matches(lowerClean)) {
             return "https://$lowerClean"
-        }
-
-        val normClean = LocalCommandParser.normalizeName(lowerClean)
-        for ((aliases, url) in KNOWN_WEBSITE_URLS) {
-            if (aliases.any { alias ->
-                    val normAlias = LocalCommandParser.normalizeName(alias)
-                    lowerClean == alias || normClean == normAlias
-                }
-            ) {
-                return url
-            }
         }
         return null
     }
@@ -387,59 +361,99 @@ object IntentActionRouter {
         return handleChrome(context, query, dynamicSay)
     }
 
-    private fun handleDynamicAppLaunch(context: Context, rawTarget: String): String {
+    private fun handleDynamicAppLaunch(context: Context, rawTarget: String): String =
+        launchAppOrPlayStore(context, rawTarget).reply
+
+    fun launchAppOrPlayStore(context: Context, rawTarget: String): AppLaunchResult {
         val title = UserPrefs.getUserTitle(context)
         val normalizedTarget = LocalCommandParser.normalizeHindiSttTypos(rawTarget)
         val cleaned = LocalCommandParser.stripStopWords(normalizedTarget).ifBlank { normalizedTarget.trim() }
         if (cleaned.isBlank()) {
-            return "$title, कौन सा ऐप खोलना है, साफ़ नहीं मिला।"
+            return AppLaunchResult(
+                reply = "$title, कौन सा ऐप खोलना है, साफ़ नहीं मिला।",
+                openedInstalledApp = false,
+                openedPlayStoreSearch = false,
+                blockedSensitive = false,
+                targetName = "",
+            )
         }
 
-        // Direct Google AI Studio web/Chrome launch when switching apps
-        val normTarget = LocalCommandParser.normalizeName(cleaned)
-        if (normTarget == "aistudio" || normTarget == "googleaistudio") {
-            val aiStudioUri = Uri.parse("https://aistudio.google.com/")
-            val chromeIntent = Intent(Intent.ACTION_VIEW, aiStudioUri).apply {
-                setPackage("com.android.chrome")
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            if (tryStartActivity(context, chromeIntent)) {
-                return "Google AI Studio Chrome में खोल दिया $title!"
-            }
-            val browserIntent = Intent(Intent.ACTION_VIEW, aiStudioUri).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            if (tryStartActivity(context, browserIntent)) {
-                return "Google AI Studio ब्राउज़र में खोल दिया $title!"
-            }
+        if (DakshAccessibilityService.isBlockedFinancialAppName(cleaned)) {
+            return AppLaunchResult(
+                reply = "$title, सुरक्षा के लिए UPI या बैंकिंग ऐप ($cleaned) में मैं ऑटोमेशन नहीं करता। कृपया इसे खुद खोलकर इस्तेमाल करें।",
+                openedInstalledApp = false,
+                openedPlayStoreSearch = false,
+                blockedSensitive = true,
+                targetName = cleaned,
+            )
         }
 
         val pm = context.packageManager
-        if (normTarget == "gemini" || normTarget == "googlejemini") {
-            val bardIntent = pm.getLaunchIntentForPackage("com.google.android.apps.bard")?.apply {
+        val resolved = findInstalledApp(pm, cleaned)
+        if (resolved != null) {
+            if (DakshAccessibilityService.isBlockedFinancialPackage(resolved.packageName) ||
+                DakshAccessibilityService.isBlockedFinancialAppName(resolved.label)
+            ) {
+                return AppLaunchResult(
+                    reply = "$title, सुरक्षा के लिए UPI या बैंकिंग ऐप (${resolved.label}) में मैं ऑटोमेशन नहीं करता। कृपया इसे खुद खोलकर इस्तेमाल करें।",
+                    openedInstalledApp = false,
+                    openedPlayStoreSearch = false,
+                    blockedSensitive = true,
+                    targetName = resolved.label,
+                )
+            }
+
+            val launchIntent = pm.getLaunchIntentForPackage(resolved.packageName)?.apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            if (bardIntent != null && tryStartActivity(context, bardIntent)) {
-                return "Gemini खोल दिया $title! अब आगे का काम देख रहा हूँ।"
+            return if (launchIntent != null && tryStartActivity(context, launchIntent)) {
+                AppLaunchResult(
+                    reply = "${resolved.label} खोल दिया $title!",
+                    openedInstalledApp = true,
+                    openedPlayStoreSearch = false,
+                    blockedSensitive = false,
+                    targetName = resolved.label,
+                )
+            } else {
+                AppLaunchResult(
+                    reply = "$title, $cleaned खुल नहीं सका।",
+                    openedInstalledApp = false,
+                    openedPlayStoreSearch = false,
+                    blockedSensitive = false,
+                    targetName = cleaned,
+                )
             }
         }
 
-        val resolved = findInstalledApp(pm, cleaned)
-            ?: return "$title, $cleaned आपके फ़ोन में इंस्टॉल नहीं है।"
-
-        if (DakshAccessibilityService.isBlockedFinancialPackage(resolved.packageName) ||
-            DakshAccessibilityService.isBlockedFinancialAppName(resolved.label)
-        ) {
-            return "$title, सुरक्षा के लिए UPI या बैंकिंग ऐप (${resolved.label}) में मैं ऑटोमेशन नहीं करता। कृपया इसे खुद खोलकर इस्तेमाल करें।"
-        }
-
-        val launchIntent = pm.getLaunchIntentForPackage(resolved.packageName)?.apply {
+        // App not installed — automatically open Google Play Store search query
+        val encodedQuery = Uri.encode(cleaned)
+        val marketIntent = Intent(Intent.ACTION_VIEW, Uri.parse("market://search?q=$encodedQuery&c=apps")).apply {
+            setPackage("com.android.vending")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        return if (launchIntent != null && tryStartActivity(context, launchIntent)) {
-            "${resolved.label} खोल दिया $title!"
+        val playWebIntent = Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse("https://play.google.com/store/search?q=$encodedQuery&c=apps"),
+        ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val openedStore = tryStartActivity(context, marketIntent) || tryStartActivity(context, playWebIntent)
+        return if (openedStore) {
+            AppLaunchResult(
+                reply = "$cleaned फ़ोन में इंस्टॉल नहीं है, इसलिए Play Store पर खोज रहा हूँ $title।",
+                openedInstalledApp = false,
+                openedPlayStoreSearch = true,
+                blockedSensitive = false,
+                targetName = cleaned,
+            )
         } else {
-            "$title, $cleaned खुल नहीं सका।"
+            AppLaunchResult(
+                reply = "$title, $cleaned फ़ोन में इंस्टॉल नहीं है और Play Store भी नहीं खुल सका।",
+                openedInstalledApp = false,
+                openedPlayStoreSearch = false,
+                blockedSensitive = false,
+                targetName = cleaned,
+            )
         }
     }
 

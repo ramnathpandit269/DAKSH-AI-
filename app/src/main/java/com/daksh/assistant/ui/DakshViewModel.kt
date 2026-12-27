@@ -81,6 +81,7 @@ data class DakshUiState(
     val userTitleInput: String = UserPrefs.DEFAULT_USER_TITLE,
     val savedUserTitle: String = UserPrefs.DEFAULT_USER_TITLE,
     val whatsappConfirmBeforeSend: Boolean = UserPrefs.DEFAULT_WHATSAPP_CONFIRM,
+    val voiceBoostEnabled: Boolean = UserPrefs.DEFAULT_VOICE_BOOST,
 )
 
 class DakshViewModel(application: Application) : AndroidViewModel(application) {
@@ -192,6 +193,11 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         viewModelScope.launch {
+            UserPrefs.voiceBoostFlow.collect { enabled ->
+                _uiState.update { it.copy(voiceBoostEnabled = enabled) }
+            }
+        }
+        viewModelScope.launch {
             voiceEngine.isSpeaking.collect { speaking ->
                 FloatingDakshService.setExternalSpeaking(speaking)
                 if (speaking) {
@@ -284,6 +290,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             userTitleInput = UserPrefs.getUserTitle(getApplication()),
             savedUserTitle = UserPrefs.getUserTitle(getApplication()),
             whatsappConfirmBeforeSend = UserPrefs.isWhatsAppConfirmBeforeSend(getApplication()),
+            voiceBoostEnabled = UserPrefs.isVoiceBoostEnabled(getApplication()),
         )
     }
 
@@ -1247,6 +1254,11 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
     fun onToggleWhatsAppConfirmBeforeSend(enabled: Boolean) {
         UserPrefs.setWhatsAppConfirmBeforeSend(getApplication(), enabled)
         _uiState.update { it.copy(whatsappConfirmBeforeSend = enabled) }
+    }
+
+    fun onToggleVoiceBoost(enabled: Boolean) {
+        UserPrefs.setVoiceBoostEnabled(getApplication(), enabled)
+        _uiState.update { it.copy(voiceBoostEnabled = enabled) }
     }
 
     private fun triggerWakeBurst(durationMs: Long = WAKE_BURST_DURATION_MS) {

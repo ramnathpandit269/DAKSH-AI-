@@ -3,7 +3,10 @@ package com.daksh.assistant.voice
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.audiofx.LoudnessEnhancer
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -71,6 +74,10 @@ class FillerVoiceEngine(context: Context) {
     private val retrySpoken = AtomicBoolean(false)
 
     private var tts: TextToSpeech? = null
+    private var loudnessEnhancer: LoudnessEnhancer? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
+    @Volatile
+    private var hasAudioFocus = false
     private var ttsInitRetryCount = 0
     private var forceSystemDefaultTts = false
     private var pendingSpeech: PendingSpeech? = null
@@ -109,10 +116,23 @@ class FillerVoiceEngine(context: Context) {
     )
 
     init {
+        UserPrefs.init(appContext)
         PersonaRegistry.init(appContext)
         currentVoiceGender = PersonaRegistry.getActiveVoiceGender(appContext)
         initTts(isRetry = false)
         observePersonaVoiceChanges()
+        observeVoiceBoostChanges()
+    }
+
+    private fun observeVoiceBoostChanges() {
+        scope.launch {
+            UserPrefs.voiceBoostFlow.collect { enabled ->
+                runOnMain {
+                    if (isReleased.get()) return@runOnMain
+                    applyLoudnessBoost(enabled)
+                }
+            }
+        }
     }
 
     private fun observePersonaVoiceChanges() {
@@ -252,12 +272,93 @@ class FillerVoiceEngine(context: Context) {
     private fun configureAudioAttributes(engine: TextToSpeech) {
         try {
             val attrs = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                 .build()
             engine.setAudioAttributes(attrs)
         } catch (e: Exception) {
             recordTtsError("AudioAttributes error: ${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    private fun requestAudioFocusDuck() {
+        try {
+            val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+                val req = audioFocusRequest ?: AudioFocusRequest.Builder(
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
+                )
+                    .setAudioAttributes(attrs)
+                    .setAcceptsDelayedFocusGain(false)
+                    .setWillPauseWhenDucked(false)
+                    .setOnAudioFocusChangeListener { /* Keep speaking cleanly */ }
+                    .build()
+                    .also { audioFocusRequest = it }
+                audioManager.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.requestAudioFocus(
+                    null,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
+                ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            }
+            if (granted) {
+                hasAudioFocus = true
+            }
+        } catch (_: Exception) {
+            // Do not block speech if AudioFocus fails on OEM ROMs.
+        }
+    }
+
+    private fun abandonAudioFocusSafe() {
+        if (!hasAudioFocus && audioFocusRequest == null) return
+        try {
+            val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest?.let { req ->
+                    audioManager.abandonAudioFocusRequest(req)
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.abandonAudioFocus(null)
+            }
+        } catch (_: Exception) {
+            // Ignore abandon error.
+        } finally {
+            hasAudioFocus = false
+        }
+    }
+
+    private fun applyLoudnessBoost(enabled: Boolean) {
+        try {
+            if (!enabled) {
+                loudnessEnhancer?.enabled = false
+                return
+            }
+            val enhancer = loudnessEnhancer ?: LoudnessEnhancer(0).also {
+                loudnessEnhancer = it
+            }
+            enhancer.setTargetGain(VOICE_BOOST_GAIN_MB)
+            enhancer.enabled = true
+        } catch (_: Throwable) {
+            // Session 0 LoudnessEnhancer may be unsupported on some devices; fail safely.
+            releaseLoudnessBoost()
+        }
+    }
+
+    private fun releaseLoudnessBoost() {
+        try {
+            loudnessEnhancer?.enabled = false
+            loudnessEnhancer?.release()
+        } catch (_: Throwable) {
+            // Ignore release error.
+        } finally {
+            loudnessEnhancer = null
         }
     }
 
@@ -423,6 +524,7 @@ class FillerVoiceEngine(context: Context) {
         if (!stillHasQueuedStream) {
             cancelChunkWatchdog()
             stopSpeechPulseWave()
+            abandonAudioFocusSafe()
             _isSpeaking.value = false
             emitAmplitude(0f)
         } else {
@@ -922,6 +1024,8 @@ class FillerVoiceEngine(context: Context) {
             }
 
             applyTtsTuning(engine)
+            requestAudioFocusDuck()
+            applyLoudnessBoost(UserPrefs.isVoiceBoostEnabled(appContext))
             val queueMode = if (item.flush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
             scheduleChunkWatchdog()
             val result = engine.speak(item.text, queueMode, buildSpeakParams(), item.utteranceId)
@@ -973,6 +1077,7 @@ class FillerVoiceEngine(context: Context) {
                 recordTtsError("TTS chunk watchdog fired (15s) — resetting stuck isSpeaking state")
                 activeStreamUtterances.clear()
                 stopSpeechPulseWave()
+                abandonAudioFocusSafe()
                 _isSpeaking.value = false
                 emitAmplitude(0f)
                 val callback = pendingStreamFinishCallback
@@ -1029,6 +1134,7 @@ class FillerVoiceEngine(context: Context) {
                 streamCharBudget = 0
                 cancelChunkWatchdog()
                 stopSpeechPulseWave()
+                abandonAudioFocusSafe()
                 _isSpeaking.value = false
                 emitAmplitude(0f)
                 mainHandler.post {
@@ -1048,6 +1154,7 @@ class FillerVoiceEngine(context: Context) {
             if (pending != null) {
                 cancelChunkWatchdog()
                 stopSpeechPulseWave()
+                abandonAudioFocusSafe()
                 _isSpeaking.value = false
                 emitAmplitude(0f)
                 mainHandler.post {
@@ -1089,6 +1196,8 @@ class FillerVoiceEngine(context: Context) {
         globalAmplitudeListener = null
         scope.cancel()
         mainHandler.post {
+            abandonAudioFocusSafe()
+            releaseLoudnessBoost()
             try {
                 tts?.shutdown()
             } catch (_: Exception) {
@@ -1137,6 +1246,7 @@ class FillerVoiceEngine(context: Context) {
 
     private fun stopTtsPlayback() {
         stopSpeechPulseWave()
+        abandonAudioFocusSafe()
         _isSpeaking.value = false
         emitAmplitude(0f)
         mainHandler.post {
@@ -1228,6 +1338,7 @@ class FillerVoiceEngine(context: Context) {
         private const val MAX_TTS_INIT_RETRIES = 3
         private const val TTS_RETRY_BACKOFF_MS = 700L
         private const val MAX_TTS_CHUNK_CHARS = 300
+        private const val VOICE_BOOST_GAIN_MB = 600
         private const val CHUNK_WATCHDOG_MAX_MS = 15000L
         private const val STREAM_TOTAL_FALLBACK_MAX_MS = 60000L
 

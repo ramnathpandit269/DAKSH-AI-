@@ -259,6 +259,7 @@ class GeminiBrainClient(
         userText: String,
         escalationLevel: Int = 0,
         strictHighQuota: Boolean = false,
+        jpegBytes: ByteArray? = null,
         onModelUsed: ((String) -> Unit)? = null,
         onStatus: (String) -> Unit,
         onResult: (String?) -> Unit,
@@ -275,7 +276,7 @@ class GeminiBrainClient(
             escalationLevel = escalationLevel,
             strictHighQuota = strictHighQuota,
         )
-        val basePayload = buildCustomPayloadJson(systemInstructionText, userText).toString()
+        val basePayload = buildCustomPayloadJson(systemInstructionText, userText, jpegBytes).toString()
         emitStatus(onStatus, STATUS_THINKING)
 
         clearLastError()
@@ -1524,14 +1525,26 @@ class GeminiBrainClient(
         return stripped.take(180)
     }
 
-    private fun buildCustomPayloadJson(systemInstructionText: String, userText: String): JSONObject {
+    private fun buildCustomPayloadJson(
+        systemInstructionText: String,
+        userText: String,
+        jpegBytes: ByteArray? = null,
+    ): JSONObject {
         val systemInstruction = JSONObject().put(
             "parts",
             JSONArray().put(JSONObject().put("text", systemInstructionText)),
         )
+        val parts = JSONArray().put(JSONObject().put("text", userText))
+        if (jpegBytes != null && jpegBytes.isNotEmpty()) {
+            val base64Data = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+            val inlineData = JSONObject()
+                .put("mime_type", "image/jpeg")
+                .put("data", base64Data)
+            parts.put(JSONObject().put("inline_data", inlineData))
+        }
         val userContent = JSONObject()
             .put("role", "user")
-            .put("parts", JSONArray().put(JSONObject().put("text", userText)))
+            .put("parts", parts)
         val generationConfig = JSONObject()
             .put("temperature", 0.2)
             .put("maxOutputTokens", 220)

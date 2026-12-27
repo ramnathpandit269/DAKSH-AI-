@@ -147,6 +147,9 @@
     <string name="whatsapp_confirm_send_label">भेजने से पहले पूछें (Confirm Before Send)</string>
     <string name="whatsapp_confirm_send_desc">Toggle WhatsApp confirm before send</string>
     <string name="whatsapp_confirm_send_caption">चालू होने पर WhatsApp में मैसेज लिखकर तैयार रहेगा, अपने आप Send नहीं दबेगा।</string>
+    <string name="voice_boost_label">वॉइस बूस्ट (Loud &amp; Clear Voice)</string>
+    <string name="voice_boost_desc">Toggle TTS Voice Boost</string>
+    <string name="voice_boost_caption">दक्ष की आवाज़ तेज़, साफ़ और क्रिस्प रहेगी और बोलते समय बाकी ऑडियो अपने आप धीमा हो जाएगा।</string>
     <string name="chat_screen_title">लाइव चैट</string>
     <string name="chat_screen_subtitle">FULL ANSWERS &amp; LIVE TRANSCRIPT</string>
     <string name="chat_live_empty_title">अभी कोई संदेश नहीं है</string>

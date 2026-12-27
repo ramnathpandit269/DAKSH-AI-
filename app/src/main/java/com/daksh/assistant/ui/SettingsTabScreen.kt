@@ -173,6 +173,7 @@ fun SettingsTabScreen(
     onUserTitleInputChanged: (String) -> Unit = {},
     onSaveUserTitleClicked: () -> Unit = {},
     onToggleWhatsAppConfirmBeforeSend: (Boolean) -> Unit = {},
+    onToggleVoiceBoost: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val focusManager = LocalFocusManager.current
@@ -225,6 +226,12 @@ fun SettingsTabScreen(
                 enabled = uiState.whatsappConfirmBeforeSend,
                 activePersona = activePersona,
                 onToggle = onToggleWhatsAppConfirmBeforeSend,
+            )
+
+            VoiceBoostToggleCard(
+                enabled = uiState.voiceBoostEnabled,
+                activePersona = activePersona,
+                onToggle = onToggleVoiceBoost,
             )
 
             ApiConfigPanel(
@@ -2257,4 +2264,83 @@ private fun WhatsAppConfirmToggleCard(
         )
     }
 }
+
+@Composable
+private fun VoiceBoostToggleCard(
+    enabled: Boolean,
+    activePersona: PersonaConfig,
+    onToggle: (Boolean) -> Unit,
+) {
+    val accent = Color(activePersona.primaryColorHex)
+    val switchDesc = stringResource(R.string.voice_boost_desc)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(InputSurface.copy(alpha = 0.78f))
+            .border(
+                width = 1.dp,
+                color = if (enabled) accent.copy(alpha = 0.45f) else EmeraldSubtleBorder,
+                shape = RoundedCornerShape(14.dp),
+            )
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .testTag("voice_boost_card"),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.VolumeUp,
+                    contentDescription = null,
+                    tint = if (enabled) accent else TextMuted,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = stringResource(R.string.voice_boost_label),
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontFamily = NotoSansDevanagariFontFamily,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    color = if (enabled) TextPrimary else TextSecondary,
+                )
+            }
+            Switch(
+                checked = enabled,
+                onCheckedChange = onToggle,
+                modifier = Modifier
+                    .semantics { contentDescription = switchDesc }
+                    .testTag("voice_boost_switch"),
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = VoidBlack,
+                    checkedTrackColor = accent,
+                    uncheckedThumbColor = TextSecondary,
+                    uncheckedTrackColor = PanelElevated,
+                    uncheckedBorderColor = EmeraldSubtleBorder,
+                ),
+            )
+        }
+        Text(
+            text = stringResource(R.string.voice_boost_caption),
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = NotoSansDevanagariFontFamily,
+                lineHeight = 16.sp,
+            ),
+            color = TextMuted,
+            modifier = Modifier.testTag("voice_boost_caption"),
+        )
+    }
+}
+
 

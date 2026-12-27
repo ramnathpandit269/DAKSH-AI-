@@ -6,6 +6,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
@@ -13,9 +14,14 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.daksh.assistant.data.UserPrefs
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+import java.io.ByteArrayOutputStream
+import kotlin.coroutines.resume
 
 class DakshAccessibilityService : AccessibilityService() {
 
@@ -117,8 +123,90 @@ class DakshAccessibilityService : AccessibilityService() {
 
     fun tryClickSubmitSearchOnScreen(): Boolean {
         val root = rootInActiveWindow ?: return false
-        val submitNode = findSearchSubmitNode(root) ?: return false
+        val submitNode = findEnabledSubmitOrSendNode(root) ?: findSearchSubmitNode(root) ?: return false
         return clickNodeHierarchy(submitNode) == RESULT_CLICKED
+    }
+
+    fun tryClickEnabledSendButton(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val sendNode = findEnabledSubmitOrSendNode(root) ?: return false
+        return clickNodeHierarchy(sendNode) == RESULT_CLICKED
+    }
+
+    fun countClickableIndexedNodes(): Int {
+        var count = 0
+        for (node in indexedNodes.values) {
+            val clickable = try {
+                node.isClickable || node.isEditable || isEditTextClass(node)
+            } catch (_: Exception) {
+                false
+            }
+            if (clickable) count += 1
+        }
+        return count
+    }
+
+    suspend fun captureScreenJpegFallback(maxWidthPx: Int = 720, quality: Int = 60): ByteArray? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        if (isCurrentScreenSensitive()) return null
+        return suspendCancellableCoroutine { cont ->
+            try {
+                takeScreenshot(
+                    Display.DEFAULT_DISPLAY,
+                    mainExecutor,
+                    object : TakeScreenshotCallback {
+                        override fun onSuccess(screenshot: ScreenshotResult) {
+                            var rawBitmap: Bitmap? = null
+                            var scaledBitmap: Bitmap? = null
+                            val bytes = try {
+                                val buffer = screenshot.hardwareBuffer
+                                try {
+                                    val hw = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
+                                    if (hw != null) {
+                                        rawBitmap = hw.copy(Bitmap.Config.ARGB_8888, false)
+                                        hw.recycle()
+                                    }
+                                } finally {
+                                    buffer.close()
+                                }
+                                val src = rawBitmap ?: return@onSuccess run {
+                                    if (cont.isActive) cont.resume(null)
+                                }
+                                val targetBmp = if (src.width > maxWidthPx && maxWidthPx > 0) {
+                                    val ratio = maxWidthPx.toFloat() / src.width.toFloat()
+                                    val h = (src.height * ratio).toInt().coerceAtLeast(1)
+                                    Bitmap.createScaledBitmap(src, maxWidthPx, h, true).also {
+                                        scaledBitmap = it
+                                    }
+                                } else {
+                                    src
+                                }
+                                ByteArrayOutputStream().use { out ->
+                                    targetBmp.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(30, 85), out)
+                                    out.toByteArray()
+                                }
+                            } catch (_: Throwable) {
+                                null
+                            } finally {
+                                try {
+                                    scaledBitmap?.let { if (it !== rawBitmap && !it.isRecycled) it.recycle() }
+                                    rawBitmap?.let { if (!it.isRecycled) it.recycle() }
+                                } catch (_: Throwable) {
+                                    // Ignore bitmap recycle failure.
+                                }
+                            }
+                            if (cont.isActive) cont.resume(bytes)
+                        }
+
+                        override fun onFailure(errorCode: Int) {
+                            if (cont.isActive) cont.resume(null)
+                        }
+                    },
+                )
+            } catch (_: Throwable) {
+                if (cont.isActive) cont.resume(null)
+            }
+        }
     }
 
     fun clickNode(index: Int): Boolean {
@@ -185,6 +273,68 @@ class DakshAccessibilityService : AccessibilityService() {
         return setTextOnNode(node, text, submit)
     }
 
+    /**
+     * Universal input commit flow for modern web apps & native apps:
+     * 1) Focus node (ACTION_CLICK + ACTION_FOCUS)
+     * 2) Set text via ACTION_SET_TEXT
+     * 3) Wait 150ms, then append a trailing space via second ACTION_SET_TEXT (or clipboard paste fallback)
+     *    so React/Angular/web editors trigger input events and enable their submit/Send button.
+     * 4) Optionally click an enabled submit/Send button, falling back to ACTION_IME_ENTER (API 30+).
+     */
+    suspend fun typeTextUniversal(index: Int, text: String, submit: Boolean = false): Boolean {
+        if (isCurrentScreenSensitive()) return false
+        val node = indexedNodes[index] ?: return false
+        if (isSensitiveNode(node)) return false
+        val typed = try {
+            if (!node.refresh()) return false
+            if (node.isPassword || isSensitiveNode(node)) return false
+            if (!node.isEditable && !isEditTextClass(node)) return false
+
+            node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+
+            val initialArgs = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+            }
+            val firstOk = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, initialArgs)
+            if (!firstOk) {
+                copyToClipboard(text, "DAKSH_INPUT")
+                node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            } else {
+                delay(WEB_INPUT_SETTLE_MS)
+                if (node.refresh() && !isCurrentScreenSensitive()) {
+                    val withSpace = if (text.endsWith(" ")) text else "$text "
+                    val spaceArgs = Bundle().apply {
+                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, withSpace)
+                    }
+                    val secondOk = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, spaceArgs)
+                    if (!secondOk) {
+                        copyToClipboard(" ", "DAKSH_SPACE")
+                        node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                    }
+                }
+                true
+            }
+        } catch (_: Exception) {
+            false
+        }
+
+        if (typed && submit) {
+            delay(SUBMIT_ENABLE_WAIT_MS)
+            val clickedSend = tryClickEnabledSendButton()
+            if (!clickedSend && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    if (node.refresh()) {
+                        node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                    }
+                } catch (_: Exception) {
+                    // Ignore IME enter failure.
+                }
+            }
+        }
+        return typed
+    }
+
     private fun setTextOnNode(node: AccessibilityNodeInfo, text: String, submit: Boolean): Boolean {
         return try {
             if (isCurrentScreenSensitive()) return false
@@ -198,18 +348,43 @@ class DakshAccessibilityService : AccessibilityService() {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
             }
             val typed = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-            if (typed && submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (typed) {
                 mainHandler.postDelayed(
                     {
                         try {
-                            if (node.refresh()) {
-                                node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                            if (node.refresh() && !isCurrentScreenSensitive()) {
+                                val withSpace = if (text.endsWith(" ")) text else "$text "
+                                val spaceArgs = Bundle().apply {
+                                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, withSpace)
+                                }
+                                val spaceOk = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, spaceArgs)
+                                if (!spaceOk) {
+                                    copyToClipboard(" ", "DAKSH_SPACE")
+                                    node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                                }
+                                if (submit) {
+                                    mainHandler.postDelayed(
+                                        {
+                                            val clicked = tryClickEnabledSendButton()
+                                            if (!clicked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                                try {
+                                                    if (node.refresh()) {
+                                                        node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                                                    }
+                                                } catch (_: Exception) {
+                                                    // Ignore IME enter failure.
+                                                }
+                                            }
+                                        },
+                                        SUBMIT_ENABLE_WAIT_MS,
+                                    )
+                                }
                             }
                         } catch (_: Exception) {
-                            // Ignore IME enter failure.
+                            // Ignore trailing space / submit error.
                         }
                     },
-                    250L,
+                    WEB_INPUT_SETTLE_MS,
                 )
             }
             typed
@@ -762,6 +937,45 @@ class DakshAccessibilityService : AccessibilityService() {
         clickNodeHierarchy(submitNode)
     }
 
+    private fun findEnabledSubmitOrSendNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        val visible = try {
+            node.isVisibleToUser
+        } catch (_: Exception) {
+            false
+        }
+        val editable = node.isEditable || isEditTextClass(node)
+        if (visible && node.isEnabled && node.isClickable && !editable && !isSensitiveNode(node)) {
+            val id = extractShortId(node).lowercase()
+            val label = extractLabel(node).lowercase()
+            val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+            val combined = "$label $desc $id"
+            val looksLikeSubmit = SEND_SUBMIT_TOKENS.any { token ->
+                Regex("\\b${Regex.escape(token)}\\b").containsMatchIn(combined)
+            } || Hindi_SUBMIT_TOKENS.any { combined.contains(it) } ||
+                id.contains("send") || id.contains("submit") || id.contains("search_button") ||
+                id.contains("search_go") || id.contains("btn_send")
+            if (looksLikeSubmit) {
+                return node
+            }
+        }
+        val count = try {
+            node.childCount
+        } catch (_: Exception) {
+            0
+        }
+        for (i in 0 until count) {
+            val child = try {
+                node.getChild(i)
+            } catch (_: Exception) {
+                null
+            }
+            val found = findEnabledSubmitOrSendNode(child)
+            if (found != null) return found
+        }
+        return null
+    }
+
     private fun findSearchSubmitNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
         if (node == null) return null
         val visible = try {
@@ -769,7 +983,7 @@ class DakshAccessibilityService : AccessibilityService() {
         } catch (_: Exception) {
             false
         }
-        if (visible && node.isClickable && !(node.isEditable || isEditTextClass(node))) {
+        if (visible && node.isEnabled && node.isClickable && !(node.isEditable || isEditTextClass(node))) {
             val id = extractShortId(node).lowercase()
             val label = extractLabel(node).lowercase()
             if (id.contains("search_button") || id.contains("search_go") ||
@@ -1214,6 +1428,8 @@ class DakshAccessibilityService : AccessibilityService() {
                 if (label.isNotBlank()) parts.add("text='${label.take(40)}'")
                 if (desc.isNotBlank() && !desc.equals(label, ignoreCase = true)) parts.add("desc='${desc.take(40)}'")
                 if (id.isNotBlank()) parts.add("id=$id")
+                parts.add("en=${if (node.isEnabled) 1 else 0}")
+                parts.add("clk=${if (node.isClickable) 1 else 0}")
                 lines.add(parts.joinToString(" "))
             }
         }
@@ -1433,6 +1649,8 @@ class DakshAccessibilityService : AccessibilityService() {
         if (shortId.isNotBlank()) {
             parts.add("id=$shortId")
         }
+        parts.add("en=${if (node.isEnabled) 1 else 0}")
+        parts.add("clk=${if (node.isClickable) 1 else 0}")
         return parts.joinToString(separator = " ")
     }
 
@@ -1496,6 +1714,15 @@ class DakshAccessibilityService : AccessibilityService() {
 
         private const val MAX_DUMP_NODES = 40
         private const val MAX_INFO_SNIPPETS = 12
+        private const val WEB_INPUT_SETTLE_MS = 150L
+        private const val SUBMIT_ENABLE_WAIT_MS = 180L
+
+        private val SEND_SUBMIT_TOKENS = listOf(
+            "send", "submit", "run", "search", "go", "post", "arrow", "enter", "build", "generate",
+        )
+        private val Hindi_SUBMIT_TOKENS = listOf(
+            "भेजें", "भेजो", "सेंड", "खोजें", "चलाएं", "बनाएं", "सबमिट",
+        )
 
         private val BLOCKED_FINANCIAL_PACKAGES = setOf(
             "com.phonepe.app",

@@ -208,6 +208,8 @@ class DakshTaskLoop(
         var consecutiveFailures = 0
         var lastFailedActionSig = ""
         var sameActionFailCount = 0
+        var lastScreenSig = ""
+        var sameScreenFailCount = 0
         var taskEscalationLevel = 0
         var lastModelTag = ""
         var lastErrorNote = ""
@@ -293,22 +295,12 @@ class DakshTaskLoop(
                     if (reportToAgentTimeline) {
                         AgentTimelineStore.upsertStep(openStepNo, AgentStepStatus.RUNNING, "Flash-3.5", preNarration)
                     }
-                    val launchMsg = IntentActionRouter.execute(
-                        context = appContext,
-                        action = DakshAction(
-                            replyHi = preNarration,
-                            action = GeminiBrainClient.ACTION_APP_TASK,
-                            target = initialTargetApp,
-                            needsConfirm = false,
-                        ),
-                        userPrompt = goal,
-                    )
-                    val launchFailed = launchMsg.contains("इंस्टॉल नहीं") ||
-                        launchMsg.contains("खुल नहीं सका") ||
-                        launchMsg.contains("साफ़ नहीं मिला") ||
-                        launchMsg.contains("UPI या बैंकिंग ऐप")
-                    if (launchFailed) {
-                        val isBlockedApp = launchMsg.contains("UPI या बैंकिंग ऐप")
+                    val launchResult = IntentActionRouter.launchAppOrPlayStore(appContext, initialTargetApp)
+                    val launchMsg = launchResult.reply
+                    if (launchResult.blockedSensitive ||
+                        (!launchResult.openedInstalledApp && !launchResult.openedPlayStoreSearch)
+                    ) {
+                        val isBlockedApp = launchResult.blockedSensitive
                         updateMemory(
                             taskId,
                             0,
@@ -327,21 +319,32 @@ class DakshTaskLoop(
                         notifyFinished(onTaskFinished, false)
                         return
                     }
-                    val openNarration = initialDynamicSay.ifBlank {
-                        if (!inlineQuery.isNullOrBlank()) {
-                            "ऐप खोल दिया है, $title। अब $inlineQuery सर्च कर रहा हूँ।"
-                        } else {
-                            "ऐप खोल दिया है, $title। अब स्क्रीन देख रहा हूँ।"
+                    val openNarration = if (launchResult.openedPlayStoreSearch) {
+                        activeGoal = "$activeGoal | App '${launchResult.targetName}' is not installed. Google Play Store search is open: locate the matching free app result and click Install. If payment, login, or sensitive permission appears, pause immediately with action=\"ASK_USER\"."
+                        launchMsg
+                    } else {
+                        initialDynamicSay.ifBlank {
+                            if (!inlineQuery.isNullOrBlank()) {
+                                "ऐप खोल दिया है, $title। अब $inlineQuery सर्च कर रहा हूँ।"
+                            } else {
+                                "ऐप खोल दिया है, $title। अब स्क्रीन देख रहा हूँ।"
+                            }
                         }
                     }
-                    history.add("OPEN_APP('$displayApp') -> $launchMsg")
+                    history.add(
+                        if (launchResult.openedPlayStoreSearch) {
+                            "PLAY_STORE_SEARCH('${launchResult.targetName}') -> $launchMsg"
+                        } else {
+                            "OPEN_APP('$displayApp') -> $launchMsg"
+                        },
+                    )
                     updateMemory(taskId, 0, "OPEN_APP $displayApp", TaskMemoryStore.STATUS_ACTING)
                     if (reportToAgentTimeline) {
                         AgentTimelineStore.upsertStep(openStepNo, AgentStepStatus.COMPLETED, "Flash-3.5", openNarration)
                     }
                     postHud(onHudUpdate, openNarration)
                     speakStepNarration(openNarration)
-                    delay(initialPersona.appLaunchSettleMs)
+                    delay(if (launchResult.openedPlayStoreSearch) CHROME_PAGE_LOAD_SETTLE_MS else initialPersona.appLaunchSettleMs)
 
                     if (inlineQuery.isNullOrBlank() &&
                         IntentActionRouter.isOpenSiteOnlyIntent(goal) &&
@@ -513,7 +516,18 @@ class DakshTaskLoop(
                 }
 
                 val screenDump = service.dumpScreenElements()
+                val clickableCount = service.countClickableIndexedNodes()
                 val clickableCompact = service.dumpClickableNodesCompact(maxNodes = 32).first
+                val currentScreenSig = "${service.getForegroundPackage()}:${screenDump.hashCode()}"
+                if (currentScreenSig != lastScreenSig) {
+                    lastScreenSig = currentScreenSig
+                    sameScreenFailCount = 0
+                }
+                val fallbackJpeg = maybeCaptureFallbackScreenshot(
+                    service = service,
+                    clickableCount = clickableCount,
+                    sameScreenFailCount = sameScreenFailCount,
+                )
 
                 val elapsed = System.currentTimeMillis() - lastApiCallAtMs
                 if (lastApiCallAtMs > 0L && elapsed < MIN_API_SPACING_MS) {
@@ -537,6 +551,15 @@ class DakshTaskLoop(
                 )
                 lastApiCallAtMs = System.currentTimeMillis()
                 lastErrorNote = ""
+                if (step == 1 || sameScreenFailCount > 0) {
+                    speakStepNarration(
+                        if (fallbackJpeg != null) {
+                            "स्क्रीन देखकर अगला कदम समझ रहा हूँ, $title।"
+                        } else {
+                            "स्क्रीन पढ़ रहा हूँ, $title..."
+                        },
+                    )
+                }
 
                 var rawJsonResponse: String? = null
                 brain.askRawJson(
@@ -544,10 +567,12 @@ class DakshTaskLoop(
                     userText = stepPrompt,
                     escalationLevel = taskEscalationLevel,
                     strictHighQuota = strictHighQuota,
+                    jpegBytes = fallbackJpeg,
                     onModelUsed = { tag -> lastModelTag = tag },
                     onStatus = { status ->
                         if (status == GeminiBrainClient.STATUS_RETRYING) {
                             onHudUpdate("नेट धीमा है, फिर से प्रयास...")
+                            speakStepNarration("नेट थोड़ा धीमा है $title, दोबारा ट्राय कर रहा हूँ।")
                         }
                     },
                     onResult = { raw ->
@@ -565,9 +590,11 @@ class DakshTaskLoop(
                 val decision = parseStepDecision(rawJsonResponse)
                 if (decision == null) {
                     consecutiveFailures += 1
+                    sameScreenFailCount += 1
                     taskEscalationLevel = (taskEscalationLevel + 1).coerceAtMost(2)
                     lastErrorNote = "Previous model response was empty or invalid JSON."
                     updateMemory(taskId, step, formatWithModelTag("Invalid step JSON (retry)", lastModelTag), TaskMemoryStore.STATUS_THINKING)
+                    speakStepNarration("जवाब साफ़ नहीं मिला $title, दोबारा कोशिश कर रहा हूँ।")
                     if (reportToAgentTimeline) {
                         AgentTimelineStore.upsertStep(
                             stepNumber = timelineStepNo,
@@ -579,6 +606,7 @@ class DakshTaskLoop(
                     if (consecutiveFailures >= MAX_SAME_ACTION_FAILURES) {
                         val failMsg = "$title, आगे का कदम तय नहीं हो सका। कृपया दोबारा कोशिश करें।"
                         updateMemory(taskId, step, formatWithModelTag("Failed after retries", lastModelTag), TaskMemoryStore.STATUS_STOPPED)
+                        memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, failMsg)
                         activeTaskId = -1L
                         setStatus(TaskStatus.IDLE)
                         if (reportToAgentTimeline) {
@@ -694,12 +722,14 @@ class DakshTaskLoop(
                         when (res) {
                             is UiActionOutcome.Success -> {
                                 consecutiveFailures = 0
+                                sameScreenFailCount = 0
                                 lastFailedActionSig = ""
                                 sameActionFailCount = 0
                                 taskEscalationLevel = 0
                             }
                             is UiActionOutcome.Failed -> {
                                 consecutiveFailures += 1
+                                sameScreenFailCount += 1
                                 taskEscalationLevel = (taskEscalationLevel + 1).coerceAtMost(2)
                                 if (lastFailedActionSig == actionSig) {
                                     sameActionFailCount += 1
@@ -709,6 +739,7 @@ class DakshTaskLoop(
                                 }
                                 lastErrorNote = res.errorNote
                                 shouldAdvanceTimelineStep = false
+                                speakStepNarration("वह बटन नहीं मिला $title, दूसरा तरीका आज़मा रहा हूँ।")
                                 attemptAlternateRecovery(service, sameActionFailCount)
                             }
                             is UiActionOutcome.BlockedResumed -> {
@@ -744,12 +775,14 @@ class DakshTaskLoop(
                         when (res) {
                             is UiActionOutcome.Success -> {
                                 consecutiveFailures = 0
+                                sameScreenFailCount = 0
                                 lastFailedActionSig = ""
                                 sameActionFailCount = 0
                                 taskEscalationLevel = 0
                             }
                             is UiActionOutcome.Failed -> {
                                 consecutiveFailures += 1
+                                sameScreenFailCount += 1
                                 taskEscalationLevel = (taskEscalationLevel + 1).coerceAtMost(2)
                                 if (lastFailedActionSig == actionSig) {
                                     sameActionFailCount += 1
@@ -759,6 +792,7 @@ class DakshTaskLoop(
                                 }
                                 lastErrorNote = res.errorNote
                                 shouldAdvanceTimelineStep = false
+                                speakStepNarration("टाइप नहीं हो पाया $title, फिर से कोशिश कर रहा हूँ।")
                                 attemptAlternateRecovery(service, sameActionFailCount)
                             }
                             is UiActionOutcome.BlockedResumed -> {
@@ -844,28 +878,48 @@ class DakshTaskLoop(
                     ACTION_OPEN_APP, ACTION_SWITCH_APP -> {
                         setStatus(TaskStatus.ACTING)
                         val appToOpen = decision.target.ifBlank { decision.text }
-                        val switchNarration = decision.say.ifBlank { "$title, अब $appToOpen खोल रहा हूँ।" }
+                        val launchResult = IntentActionRouter.launchAppOrPlayStore(appContext, appToOpen)
+                        if (launchResult.blockedSensitive) {
+                            val resumed = triggerBlockedSensitive(
+                                taskId, step, timelineStepNo, stepBadge, history,
+                                reportToAgentTimeline, onHudUpdate, onNeedUserInput, onTaskFinished,
+                            )
+                            if (resumed != null) {
+                                activeGoal = "$goal | User confirmed after manual step: $resumed"
+                                consecutiveFailures = 0
+                                sameScreenFailCount = 0
+                                lastFailedActionSig = ""
+                                sameActionFailCount = 0
+                                nextTimelineStep += 1
+                                delay(450L)
+                                continue
+                            }
+                            return
+                        }
+                        val switchNarration = if (launchResult.openedPlayStoreSearch) {
+                            activeGoal = "$activeGoal | App '${launchResult.targetName}' is not installed. Google Play Store search is open: locate the matching free app result and click Install. If payment, login, or sensitive permission appears, pause immediately with action=\"ASK_USER\"."
+                            launchResult.reply
+                        } else {
+                            decision.say.ifBlank { launchResult.reply }
+                        }
                         postHud(onHudUpdate, switchNarration)
                         speakStepNarration(switchNarration)
-                        val msg = IntentActionRouter.execute(
-                            context = appContext,
-                            action = DakshAction(
-                                replyHi = hudSay,
-                                action = LocalCommandParser.ACTION_OPEN_APP,
-                                target = appToOpen,
-                                needsConfirm = false,
-                            ),
-                            userPrompt = goal,
-                        )
                         consecutiveFailures = 0
+                        sameScreenFailCount = 0
                         lastFailedActionSig = ""
                         sameActionFailCount = 0
-                        history.add("SWITCH_APP('$appToOpen') -> $msg")
+                        history.add(
+                            if (launchResult.openedPlayStoreSearch) {
+                                "PLAY_STORE_SEARCH('${launchResult.targetName}') -> ${launchResult.reply}"
+                            } else {
+                                "SWITCH_APP('$appToOpen') -> ${launchResult.reply}"
+                            },
+                        )
                         updateMemory(taskId, step, formatWithModelTag(switchNarration, stepBadge), TaskMemoryStore.STATUS_ACTING)
                         if (reportToAgentTimeline) {
                             AgentTimelineStore.upsertStep(timelineStepNo, AgentStepStatus.COMPLETED, stepBadge, switchNarration)
                         }
-                        delay(persona.appLaunchSettleMs)
+                        delay(if (launchResult.openedPlayStoreSearch) CHROME_PAGE_LOAD_SETTLE_MS else persona.appLaunchSettleMs)
                     }
 
                     ACTION_COPY_TEXT -> {
@@ -1229,13 +1283,10 @@ class DakshTaskLoop(
         }
         speakStepNarration(decision.say.ifBlank { "टाइप कर रहा हूँ..." })
         val shouldSubmit = service.isSearchField(resolvedIdx) || looksLikeSearchIntent(activeGoal, decision.say)
-        val ok = service.typeText(resolvedIdx, decision.text, submit = shouldSubmit)
+        val ok = service.typeTextUniversal(resolvedIdx, decision.text, submit = shouldSubmit)
         return if (ok) {
             if (shouldSubmit) {
-                delay(450L)
-                withContext(Dispatchers.Main) {
-                    service.tryClickSubmitSearchOnScreen()
-                }
+                delay(320L)
             }
             history.add("TYPE[$resolvedIdx, '${decision.text.take(24)}'] -> OK")
             updateMemory(taskId, step, formatWithModelTag(decision.say.ifBlank { "TYPE '${decision.text.take(24)}'" }, stepBadge), TaskMemoryStore.STATUS_ACTING)
@@ -1504,9 +1555,19 @@ class DakshTaskLoop(
         }
     }
 
+    private suspend fun maybeCaptureFallbackScreenshot(
+        service: DakshAccessibilityService,
+        clickableCount: Int,
+        sameScreenFailCount: Int,
+    ): ByteArray? {
+        if (clickableCount >= 3 && sameScreenFailCount < 2) return null
+        return service.captureScreenJpegFallback(maxWidthPx = 720, quality = 60)
+    }
+
     private fun speakStepNarration(say: String) {
         val cleaned = say.trim()
-        if (cleaned.isEmpty() || cleaned == lastSpokenNarration) return
+        if (cleaned.isEmpty()) return
+        if (cleaned == lastSpokenNarration) return
         lastSpokenNarration = cleaned
         memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, cleaned)
         voice.speakNarration(cleaned)
@@ -1574,10 +1635,12 @@ class DakshTaskLoop(
             "Execute the user's goal step by step on ANY Android app or website using real UI actions (CLICK_NODE, TYPE_TEXT, SCROLL_DOWN, SCROLL_UP, PRESS_BACK, DONE, ASK_USER). " +
             "For YouTube play tasks, ALWAYS click the first matching video result so playback starts — never stop at search results. " +
             "For any app or website task where it is open and the user didn't specify what to do next, return action=\"ASK_USER\" with question=\"यह खुल गया है, $userTitle। अब आगे क्या करना है?\". " +
+            "PLAY STORE INSTALL FLOW: If Google Play Store search results are open for an uninstalled app, locate the matching free app result and click its \"Install\" button. If it asks for payment, login, or sensitive permission, IMMEDIATELY pause and return action=\"ASK_USER\" explaining why in Hindi. " +
+            "NODE FLAGS: Each node shows en=1/0 (enabled) and clk=1/0 (clickable). Prefer enabled (en=1) Send/Submit/Run buttons after typing. " +
             "Whenever the screen shows user choices (e.g. clothing size S/M/L/XL, color, variant, price options, website/result choice, or missing form info), DO NOT guess — return action=\"ASK_USER\" and ask naturally in 1 short Hindi sentence in \"say\" / \"question\" (example: \"$userTitle, यहाँ कीमत ₹499 है। कौन-सा साइज चुनूँ?\"). " +
             "CROSS-APP CLIPBOARD WORKFLOWS: You can act like a human across multiple apps using copy_text, paste_clipboard, and switch_app. " +
             "STRICT SAFETY BLOCKLIST: NEVER automate UPI, payments, or banking apps (PhonePe, GPay, Paytm, BHIM, Navi, bank apps), Pay/Send Money/Transfer/Place Order buttons, PIN/OTP/CVV/Password entry screens, or permanent Delete/Factory Reset/Uninstall actions. If encountered, immediately return action=\"blocked\" with say=\"${sensitiveStopMessage(appContext)}\". " +
-            "LIVE VOICE NARRATION: For every single step, write a brief natural 1-line Hindi milestone update in \"say\" (e.g., \"ऐप खोल दिया है...\", \"क्लिक कर रहा हूँ...\", \"काम पूरा हो गया, $userTitle!\") in ${persona.hindiName}'s personality. " +
+            "LIVE VOICE NARRATION: For every single step, write a brief natural 1-line Hindi milestone update in \"say\" (e.g., \"ऐप खोल दिया है...\", \"टाइप कर रहा हूँ...\", \"क्लिक कर रहा हूँ...\", \"काम पूरा हो गया, $userTitle!\") in ${persona.hindiName}'s personality. " +
             "For \"target\" / \"index\", pass the numeric element index [N] from the screen UI list (e.g. \"5\") or exact visible label, or app name for switch_app/open_app. " +
             "Respond ONLY in raw JSON with no markdown fences matching this schema: " +
             "{\"action\":\"CLICK_NODE|TYPE_TEXT|SCROLL_DOWN|SCROLL_UP|PRESS_BACK|DONE|ASK_USER|open_app|switch_app|copy_text|paste_clipboard|blocked\",\"index\":0,\"target\":\"...\",\"text\":\"...\",\"question\":\"...\",\"say\":\"brief 1-line Hindi narration\"}"

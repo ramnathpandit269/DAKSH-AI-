@@ -11,6 +11,8 @@ object UserPrefs {
     const val DEFAULT_USER_TITLE = "बॉस"
     const val KEY_WHATSAPP_CONFIRM_BEFORE_SEND = "whatsapp_confirm_before_send"
     const val DEFAULT_WHATSAPP_CONFIRM = true
+    const val KEY_VOICE_BOOST = "voice_boost_enabled"
+    const val DEFAULT_VOICE_BOOST = true
 
     @Volatile
     private var initialized = false
@@ -21,11 +23,17 @@ object UserPrefs {
     @Volatile
     private var cachedWhatsAppConfirm: Boolean = DEFAULT_WHATSAPP_CONFIRM
 
+    @Volatile
+    private var cachedVoiceBoost: Boolean = DEFAULT_VOICE_BOOST
+
     private val _userTitleFlow = MutableStateFlow(DEFAULT_USER_TITLE)
     val userTitleFlow: StateFlow<String> = _userTitleFlow.asStateFlow()
 
     private val _whatsappConfirmFlow = MutableStateFlow(DEFAULT_WHATSAPP_CONFIRM)
     val whatsappConfirmFlow: StateFlow<Boolean> = _whatsappConfirmFlow.asStateFlow()
+
+    private val _voiceBoostFlow = MutableStateFlow(DEFAULT_VOICE_BOOST)
+    val voiceBoostFlow: StateFlow<Boolean> = _voiceBoostFlow.asStateFlow()
 
     fun init(context: Context) {
         if (initialized) return
@@ -35,10 +43,13 @@ object UserPrefs {
             val savedTitle = prefs.getString(KEY_USER_TITLE, null)?.trim()?.takeIf { it.isNotEmpty() }
                 ?: DEFAULT_USER_TITLE
             val savedConfirm = prefs.getBoolean(KEY_WHATSAPP_CONFIRM_BEFORE_SEND, DEFAULT_WHATSAPP_CONFIRM)
+            val savedVoiceBoost = prefs.getBoolean(KEY_VOICE_BOOST, DEFAULT_VOICE_BOOST)
             cachedUserTitle = savedTitle
             cachedWhatsAppConfirm = savedConfirm
+            cachedVoiceBoost = savedVoiceBoost
             _userTitleFlow.value = savedTitle
             _whatsappConfirmFlow.value = savedConfirm
+            _voiceBoostFlow.value = savedVoiceBoost
             initialized = true
         }
     }
@@ -79,5 +90,23 @@ object UserPrefs {
             .apply()
         cachedWhatsAppConfirm = enabled
         _whatsappConfirmFlow.value = enabled
+    }
+
+    fun isVoiceBoostEnabled(context: Context? = null): Boolean {
+        if (!initialized && context != null) {
+            init(context)
+        }
+        return cachedVoiceBoost
+    }
+
+    fun setVoiceBoostEnabled(context: Context, enabled: Boolean) {
+        init(context)
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_VOICE_BOOST, enabled)
+            .apply()
+        cachedVoiceBoost = enabled
+        _voiceBoostFlow.value = enabled
     }
 }
