@@ -1994,43 +1994,47 @@ class GeminiBrainClient(
 
         fun cleanLatexToUnicode(raw: String): String {
             if (raw.isBlank()) return raw
-            var s = raw
-            s = s.replace("\\[", "").replace("\\]", "")
-            s = s.replace("$$", "")
-            s = Regex("\\\\text\\{([^}]*)}").replace(s, "$1")
-            s = Regex("\\\\mathrm\\{([^}]*)}").replace(s, "$1")
-            s = Regex("\\\\frac\\{([^}]*)}\\{([^}]*)}").replace(s, "($1/$2)")
-            s = Regex("\\\\sqrt\\{([^}]*)}").replace(s, "√($1)")
-            s = s
-                .replace("\\theta", "θ")
-                .replace("\\alpha", "α")
-                .replace("\\beta", "β")
-                .replace("\\gamma", "γ")
-                .replace("\\pi", "π")
-                .replace("\\times", "×")
-                .replace("\\cdot", "·")
-                .replace("\\div", "÷")
-                .replace("\\pm", "±")
-                .replace("\\leq", "≤")
-                .replace("\\geq", "≥")
-                .replace("\\neq", "≠")
-                .replace("\\approx", "≈")
-                .replace("\\infty", "∞")
-                .replace("\\degree", "°")
-                .replace("^\\circ", "°")
-                .replace("\\sin", "sin")
-                .replace("\\cos", "cos")
-                .replace("\\tan", "tan")
-                .replace("\\cot", "cot")
-                .replace("\\sec", "sec")
-                .replace("\\csc", "cosec")
-                .replace("\\cosec", "cosec")
-                .replace("\\sqrt", "√")
-                .replace("^2", "²")
-                .replace("^3", "³")
-                .replace("^{2}", "²")
-                .replace("^{3}", "³")
-            return s.replace(Regex("\\\\([a-zA-Z]+)"), "$1")
+            return try {
+                var s = raw
+                s = s.replace("\\[", "").replace("\\]", "")
+                s = s.replace("$$", "")
+                s = Regex("""\\text\{([^}]*)\}""").replace(s, "$1")
+                s = Regex("""\\mathrm\{([^}]*)\}""").replace(s, "$1")
+                s = Regex("""\\frac\{([^}]*)\}\{([^}]*)\}""").replace(s, "($1/$2)")
+                s = Regex("""\\sqrt\{([^}]*)\}""").replace(s, "√($1)")
+                s = s
+                    .replace("\\theta", "θ")
+                    .replace("\\alpha", "α")
+                    .replace("\\beta", "β")
+                    .replace("\\gamma", "γ")
+                    .replace("\\pi", "π")
+                    .replace("\\times", "×")
+                    .replace("\\cdot", "·")
+                    .replace("\\div", "÷")
+                    .replace("\\pm", "±")
+                    .replace("\\leq", "≤")
+                    .replace("\\geq", "≥")
+                    .replace("\\neq", "≠")
+                    .replace("\\approx", "≈")
+                    .replace("\\infty", "∞")
+                    .replace("\\degree", "°")
+                    .replace("^\\circ", "°")
+                    .replace("\\sin", "sin")
+                    .replace("\\cos", "cos")
+                    .replace("\\tan", "tan")
+                    .replace("\\cot", "cot")
+                    .replace("\\sec", "sec")
+                    .replace("\\csc", "cosec")
+                    .replace("\\cosec", "cosec")
+                    .replace("\\sqrt", "√")
+                    .replace("^2", "²")
+                    .replace("^3", "³")
+                    .replace("^{2}", "²")
+                    .replace("^{3}", "³")
+                s.replace(Regex("""\\([a-zA-Z]+)"""), "$1")
+            } catch (_: Exception) {
+                raw
+            }
         }
 
         fun isFormulaOrLongStructuredQuery(prompt: String): Boolean {
@@ -2062,21 +2066,25 @@ class GeminiBrainClient(
 
         internal fun sanitizeForTts(raw: String): String {
             if (raw.isBlank()) return ""
-            return cleanLatexToUnicode(raw)
-                .replace(Regex("\\[([^\\]]+)]\\([^)]+\\)"), "$1")
-                .replace(Regex("```[a-zA-Z0-9]*"), " ")
-                .replace("`", "")
-                .replace(Regex("\\*+"), "")
-                .replace(Regex("(?m)^\\s*#+\\s*"), "")
-                .replace("#", "")
-                .replace(Regex("(?m)^\\s*[-•*>~]+\\s+"), "")
-                .replace("•", " ")
-                .replace("~", " ")
-                // Strip emojis & pictographic symbols so TTS never reads symbol names aloud
-                .replace(Regex("[\\p{So}\\p{Cs}]+"), "")
-                .replace(Regex("\\.{3,}"), "।")
-                .replace(Regex("\\s+"), " ")
-                .trim()
+            return try {
+                cleanLatexToUnicode(raw)
+                    .replace(Regex("""\[([^\]]+)\]\([^)]+\)"""), "$1")
+                    .replace(Regex("```[a-zA-Z0-9]*"), " ")
+                    .replace("`", "")
+                    .replace(Regex("\\*+"), "")
+                    .replace(Regex("(?m)^\\s*#+\\s*"), "")
+                    .replace("#", "")
+                    .replace(Regex("(?m)^\\s*[-•*>~]+\\s+"), "")
+                    .replace("•", " ")
+                    .replace("~", " ")
+                    // Strip emojis & pictographic symbols so TTS never reads symbol names aloud
+                    .replace(Regex("[\\p{So}\\p{Cs}]+"), "")
+                    .replace(Regex("\\.{3,}"), "।")
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+            } catch (_: Exception) {
+                raw.trim()
+            }
         }
 
         private fun formatCurrentLocalTimeHint(): String {
