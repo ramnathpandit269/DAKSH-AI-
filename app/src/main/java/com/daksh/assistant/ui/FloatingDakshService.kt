@@ -80,12 +80,17 @@ class FloatingDakshService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var bubbleView: View? = null
+    private var bubbleCoreView: View? = null
+    private var bubblePulseRingView: View? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
     private var bubbleEmblemImage: ImageView? = null
     private var bubbleMiniOrbView: Daksh3DOrbView? = null
+    private var bubblePulseAnimator: ValueAnimator? = null
+    private var isBubblePulsing = false
     private var orbContainerView: View? = null
     private var orbView: Daksh3DOrbView? = null
     private var edgeGlowView: EdgeGlowOverlayView? = null
+    private var edgeGlowParams: WindowManager.LayoutParams? = null
     private var isEdgeGlowAttached = false
     private var isOrbExpanded = false
     private var isHiddenForSettings = false
@@ -202,22 +207,79 @@ class FloatingDakshService : Service() {
         serviceScope.launch {
             voiceEngine.isSpeaking.collect { speaking ->
                 mainHandler.post {
-                    if (speaking) {
-                        orbWakeBurstJob?.cancel()
-                        orbWakeBurstJob = null
-                        if (isOrbExpanded) {
-                            orbView?.setMode(OrbMode.SPEAKING)
-                        }
-                    } else if (isOrbExpanded &&
-                        !voiceEngine.isListening.value &&
-                        activeAskJob?.isActive != true &&
-                        !taskLoop.isRunning()
-                    ) {
-                        orbView?.setMode(OrbMode.IDLE)
-                    }
+                    updateSpeakingVisualState(speaking || externalSpeaking.value)
                 }
             }
         }
+        serviceScope.launch {
+            externalSpeaking.collect { speaking ->
+                mainHandler.post {
+                    updateSpeakingVisualState(speaking || voiceEngine.isSpeaking.value)
+                }
+            }
+        }
+    }
+
+    private fun updateSpeakingVisualState(isSpeakingNow: Boolean) {
+        if (isSpeakingNow) {
+            orbWakeBurstJob?.cancel()
+            orbWakeBurstJob = null
+            if (isOrbExpanded) {
+                orbView?.setMode(OrbMode.SPEAKING)
+            }
+            startBubbleSpeakingPulse()
+        } else {
+            stopBubbleSpeakingPulse()
+            if (isOrbExpanded &&
+                !voiceEngine.isListening.value &&
+                activeAskJob?.isActive != true &&
+                !taskLoop.isRunning()
+            ) {
+                orbView?.setMode(OrbMode.IDLE)
+            }
+        }
+    }
+
+    private fun startBubbleSpeakingPulse() {
+        if (isBubblePulsing) return
+        val core = bubbleCoreView ?: return
+        val ring = bubblePulseRingView ?: return
+        isBubblePulsing = true
+        bubbleMiniOrbView?.setMode(OrbMode.SPEAKING)
+        bubblePulseAnimator?.cancel()
+        bubblePulseAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 720L
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { anim ->
+                val p = anim.animatedValue as Float
+                val coreScale = 1.0f + (0.10f * p)
+                core.scaleX = coreScale
+                core.scaleY = coreScale
+                val ringScale = 0.96f + (0.34f * p)
+                ring.scaleX = ringScale
+                ring.scaleY = ringScale
+                ring.alpha = 0.85f - (0.65f * p)
+            }
+            start()
+        }
+    }
+
+    private fun stopBubbleSpeakingPulse() {
+        isBubblePulsing = false
+        bubblePulseAnimator?.cancel()
+        bubblePulseAnimator = null
+        bubbleCoreView?.let { core ->
+            core.scaleX = 1f
+            core.scaleY = 1f
+        }
+        bubblePulseRingView?.let { ring ->
+            ring.scaleX = 1f
+            ring.scaleY = 1f
+            ring.alpha = 0f
+        }
+        bubbleMiniOrbView?.setMode(OrbMode.IDLE)
     }
 
     private fun observeEdgeGlowSignals() {
@@ -271,18 +333,66 @@ class FloatingDakshService : Service() {
             glow.setPersona(PersonaRegistry.getActivePersona(this))
             if (!isEdgeGlowAttached) {
                 try {
-                    windowManager.addView(
-                        glow,
-                        EdgeGlowOverlayView.createOverlayLayoutParams(overlayWindowType()),
-                    )
+                    val params = EdgeGlowOverlayView.createOverlayLayoutParams(overlayWindowType()).apply {
+                        if (keepScreenOnForTask.value) {
+                            flags = flags or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                        } else {
+                            flags = flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON.inv()
+                        }
+                    }
+                    edgeGlowParams = params
+                    windowManager.addView(glow, params)
                     isEdgeGlowAttached = true
                 } catch (_: Exception) {
+                    edgeGlowParams = null
                     isEdgeGlowAttached = false
                     return@post
                 }
             }
+            applyKeepScreenOnFlag(keepScreenOnForTask.value)
             glow.setGlowVisible(true)
             glow.setAmplitude(maxOf(voiceEngine.amplitude.value, externalGlowAmplitude.value))
+        }
+    }
+
+    private fun applyKeepScreenOnFlag(keepOn: Boolean) {
+        mainHandler.post {
+            bubbleView?.let { view ->
+                val params = bubbleParams
+                if (params != null && view.parent != null) {
+                    val updatedFlags = if (keepOn) {
+                        params.flags or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                    } else {
+                        params.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON.inv()
+                    }
+                    if (updatedFlags != params.flags) {
+                        params.flags = updatedFlags
+                        try {
+                            windowManager.updateViewLayout(view, params)
+                        } catch (_: Exception) {
+                            // Ignore transient detach race.
+                        }
+                    }
+                }
+            }
+            edgeGlowView?.let { glow ->
+                val params = edgeGlowParams
+                if (isEdgeGlowAttached && params != null && glow.parent != null) {
+                    val updatedFlags = if (keepOn) {
+                        params.flags or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                    } else {
+                        params.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON.inv()
+                    }
+                    if (updatedFlags != params.flags) {
+                        params.flags = updatedFlags
+                        try {
+                            windowManager.updateViewLayout(glow, params)
+                        } catch (_: Exception) {
+                            // Ignore transient detach race.
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -300,6 +410,7 @@ class FloatingDakshService : Service() {
             } catch (_: Exception) {
                 // Ignore detach error.
             } finally {
+                edgeGlowParams = null
                 isEdgeGlowAttached = false
             }
         }
@@ -459,12 +570,40 @@ class FloatingDakshService : Service() {
 
     @SuppressLint("ClickableViewAccessibility")
     private fun createBubbleView() {
-        val sizePx = dp(BUBBLE_SIZE_DP)
+        val coreSizePx = dp(BUBBLE_SIZE_DP)
+        val padPx = dp(BUBBLE_PULSE_PAD_DP)
+        val windowSizePx = coreSizePx + (padPx * 2)
         val screenWidth = getScreenWidthPx()
         val screenHeight = getScreenHeightPx()
         val edgeMargin = dp(10)
 
         val activePersona = PersonaRegistry.getActivePersona(this)
+        val rootContainer = FrameLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
+            contentDescription = activePersona.codeName
+        }
+
+        val pulseRing = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(activePersona.secondaryColorHex and 0x00FFFFFF or 0x33000000)
+                setStroke(dp(3), activePersona.accentColorHex)
+            }
+            alpha = 0f
+            isClickable = false
+            isFocusable = false
+        }
+        bubblePulseRingView = pulseRing
+        rootContainer.addView(
+            pulseRing,
+            FrameLayout.LayoutParams(
+                coreSizePx,
+                coreSizePx,
+                Gravity.CENTER,
+            ),
+        )
+
         val outer = FrameLayout(this).apply {
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
@@ -480,6 +619,15 @@ class FloatingDakshService : Service() {
             elevation = dp(12).toFloat()
             contentDescription = activePersona.codeName
         }
+        bubbleCoreView = outer
+        rootContainer.addView(
+            outer,
+            FrameLayout.LayoutParams(
+                coreSizePx,
+                coreSizePx,
+                Gravity.CENTER,
+            ),
+        )
 
         val inner = FrameLayout(this).apply {
             background = GradientDrawable().apply {
@@ -537,15 +685,15 @@ class FloatingDakshService : Service() {
         )
 
         val params = WindowManager.LayoutParams(
-            sizePx,
-            sizePx,
+            windowSizePx,
+            windowSizePx,
             overlayWindowType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = screenWidth - sizePx - edgeMargin
+            x = screenWidth - windowSizePx - edgeMargin
             y = (screenHeight * 0.34f).toInt()
         }
 
@@ -555,7 +703,7 @@ class FloatingDakshService : Service() {
         var initialTouchX = 0f
         var initialTouchY = 0f
 
-        outer.setOnTouchListener { _, event ->
+        rootContainer.setOnTouchListener { _, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     snapAnimator?.cancel()
@@ -578,12 +726,12 @@ class FloatingDakshService : Service() {
                         mainHandler.removeCallbacks(longPressRunnable)
                     }
                     if (isDragging) {
-                        val maxX = (getScreenWidthPx() - sizePx).coerceAtLeast(0)
-                        val maxY = (getScreenHeightPx() - sizePx - dp(32)).coerceAtLeast(dp(32))
+                        val maxX = (getScreenWidthPx() - windowSizePx).coerceAtLeast(0)
+                        val maxY = (getScreenHeightPx() - windowSizePx - dp(24)).coerceAtLeast(dp(24))
                         params.x = (initialX + dx.toInt()).coerceIn(0, maxX)
-                        params.y = (initialY + dy.toInt()).coerceIn(dp(32), maxY)
+                        params.y = (initialY + dy.toInt()).coerceIn(dp(24), maxY)
                         try {
-                            windowManager.updateViewLayout(outer, params)
+                            windowManager.updateViewLayout(rootContainer, params)
                         } catch (_: Exception) {
                             // Ignore if view was detached during stop.
                         }
@@ -595,7 +743,7 @@ class FloatingDakshService : Service() {
                     mainHandler.removeCallbacks(longPressRunnable)
                     when {
                         longPressTriggered -> Unit
-                        isDragging -> snapBubbleToEdge(outer, params, sizePx, edgeMargin)
+                        isDragging -> snapBubbleToEdge(rootContainer, params, windowSizePx, edgeMargin)
                         else -> toggleOrbOverlay()
                     }
                     true
@@ -604,7 +752,7 @@ class FloatingDakshService : Service() {
                 MotionEvent.ACTION_CANCEL -> {
                     mainHandler.removeCallbacks(longPressRunnable)
                     if (isDragging) {
-                        snapBubbleToEdge(outer, params, sizePx, edgeMargin)
+                        snapBubbleToEdge(rootContainer, params, windowSizePx, edgeMargin)
                     }
                     true
                 }
@@ -613,19 +761,24 @@ class FloatingDakshService : Service() {
             }
         }
 
-        bubbleView = outer
+        bubbleView = rootContainer
         bubbleParams = params
-        outer.visibility = if (isHiddenForSettings) View.GONE else View.VISIBLE
+        rootContainer.visibility = if (isHiddenForSettings) View.GONE else View.VISIBLE
         try {
-            windowManager.addView(outer, params)
+            windowManager.addView(rootContainer, params)
         } catch (_: Exception) {
             stopSelf()
         }
     }
 
     private fun updateBubbleAppearance(persona: PersonaConfig) {
-        val outer = bubbleView ?: return
-        outer.background = GradientDrawable(
+        val core = bubbleCoreView ?: bubbleView ?: return
+        bubblePulseRingView?.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(persona.secondaryColorHex and 0x00FFFFFF or 0x33000000)
+            setStroke(dp(3), persona.accentColorHex)
+        }
+        core.background = GradientDrawable(
             GradientDrawable.Orientation.TL_BR,
             intArrayOf(
                 persona.primaryColorHex,
@@ -636,7 +789,8 @@ class FloatingDakshService : Service() {
             shape = GradientDrawable.OVAL
             setStroke(dp(2), persona.secondaryColorHex)
         }
-        outer.contentDescription = persona.codeName
+        bubbleView?.contentDescription = persona.codeName
+        core.contentDescription = persona.codeName
         val isDefaultDaksh = persona.id == "daksh"
         bubbleEmblemImage?.apply {
             contentDescription = persona.codeName
@@ -1034,14 +1188,19 @@ class FloatingDakshService : Service() {
 
                             "chrome_search" -> {
                                 PendingTaskManager.clear()
-                                val reply = IntentActionRouter.executeChromeFromAi(
-                                    context = this@FloatingDakshService,
-                                    query = decision.query.ifBlank { decision.app },
-                                    dynamicSay = decision.say,
+                                val chromeQuery = decision.query.ifBlank { decision.app.ifBlank { transcript } }
+                                val chromeGoal = if (IntentActionRouter.resolveKnownWebsiteUrl(chromeQuery) != null &&
+                                    IntentActionRouter.isOpenSiteOnlyIntent(transcript)
+                                ) {
+                                    chromeQuery
+                                } else {
+                                    transcript
+                                }
+                                launchTaskLoopFromOverlay(
+                                    goal = chromeGoal,
+                                    initialTargetApp = "chrome",
+                                    initialDynamicSay = decision.say,
                                 )
-                                collapseToBubble(keepGlow = true)
-                                taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, reply)
-                                finishOverlayActionSpeech(reply, keepFollowUp = true)
                             }
 
                             "task" -> {
@@ -1113,6 +1272,15 @@ class FloatingDakshService : Service() {
                             isFollowUpSessionActive = false
                             voiceEngine.stopAll()
                             collapseToBubble(keepGlow = false)
+                            forceHideEdgeGlow()
+                        }
+                    } finally {
+                        if (!taskLoop.isRunning() &&
+                            !isFollowUpSessionActive &&
+                            !voiceEngine.isSpeaking.value &&
+                            !voiceEngine.isListening.value
+                        ) {
+                            forceHideEdgeGlow()
                         }
                     }
                 }
@@ -1229,7 +1397,11 @@ class FloatingDakshService : Service() {
         transcript: String,
         screenHint: String,
     ) {
-        voiceEngine.beginStreamingSpeech()
+        var useSummaryTts = GeminiBrainClient.isFormulaOrLongStructuredQuery(transcript)
+        var latestCleanPartial = ""
+        if (!useSummaryTts) {
+            voiceEngine.beginStreamingSpeech()
+        }
         var streamedSentenceCount = 0
         brainClient.askDaksh(
             userText = transcript,
@@ -1245,41 +1417,54 @@ class FloatingDakshService : Service() {
                     }
                 }
             },
+            onStreamReply = { partial ->
+                val cleanPartial = GeminiBrainClient.cleanLatexToUnicode(partial)
+                latestCleanPartial = cleanPartial
+                if (!useSummaryTts && GeminiBrainClient.shouldUseTtsSummary(cleanPartial)) {
+                    useSummaryTts = true
+                }
+            },
             onSentenceChunk = { sentence, _ ->
-                streamedSentenceCount += 1
-                orbWakeBurstJob?.cancel()
-                orbWakeBurstJob = null
-                mainHandler.post { if (isOrbExpanded) orbView?.setMode(OrbMode.SPEAKING) }
-                voiceEngine.speakStreamSentence(sentence)
+                if (!useSummaryTts && !GeminiBrainClient.shouldUseTtsSummary(latestCleanPartial)) {
+                    streamedSentenceCount += 1
+                    orbWakeBurstJob?.cancel()
+                    orbWakeBurstJob = null
+                    mainHandler.post { if (isOrbExpanded) orbView?.setMode(OrbMode.SPEAKING) }
+                    voiceEngine.speakStreamSentence(GeminiBrainClient.cleanLatexToUnicode(sentence))
+                } else if (GeminiBrainClient.shouldUseTtsSummary(latestCleanPartial)) {
+                    useSummaryTts = true
+                }
             },
             onResult = { action ->
-                if (action.action == GeminiBrainClient.ACTION_APP_TASK && !action.needsConfirm) {
-                    val taskGoal = transcript.ifBlank { action.target }
-                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, action.replyHi)
+                val cleanAction = action.copy(replyHi = GeminiBrainClient.cleanLatexToUnicode(action.replyHi))
+                if (cleanAction.action == GeminiBrainClient.ACTION_APP_TASK && !cleanAction.needsConfirm) {
+                    val taskGoal = transcript.ifBlank { cleanAction.target }
+                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, cleanAction.replyHi)
                     launchTaskLoopFromOverlay(
                         goal = taskGoal,
-                        initialTargetApp = action.target,
-                        initialDynamicSay = action.replyHi,
+                        initialTargetApp = cleanAction.target,
+                        initialDynamicSay = cleanAction.replyHi,
                     )
                 } else {
-                    val keepFollowUp = !action.needsConfirm &&
-                        IntentActionRouter.isFollowUpEligibleAction(action.action)
-                    val launchesExternal = !action.needsConfirm &&
-                        IntentActionRouter.isExternalLaunchAction(action.action)
+                    val keepFollowUp = !cleanAction.needsConfirm &&
+                        IntentActionRouter.isFollowUpEligibleAction(cleanAction.action)
+                    val launchesExternal = !cleanAction.needsConfirm &&
+                        IntentActionRouter.isExternalLaunchAction(cleanAction.action)
                     if (keepFollowUp || launchesExternal) {
                         collapseToBubble(keepGlow = true)
                     } else {
                         mainHandler.post { if (isOrbExpanded) orbView?.setMode(OrbMode.SPEAKING) }
                     }
 
-                    if (!action.needsConfirm) {
+                    if (!cleanAction.needsConfirm) {
                         val execResult = IntentActionRouter.executeWithCallback(
                             context = this@FloatingDakshService,
-                            action = action,
+                            action = cleanAction,
                             userPrompt = transcript,
                             onAsyncReply = { asyncReply ->
-                                taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, asyncReply)
-                                finishOverlayActionSpeech(asyncReply, keepFollowUp)
+                                val cleanAsync = GeminiBrainClient.cleanLatexToUnicode(asyncReply)
+                                taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, cleanAsync)
+                                finishOverlayActionSpeech(cleanAsync, keepFollowUp)
                             },
                             onFallbackToTaskLoop = { fallbackGoal ->
                                 launchTaskLoopFromOverlay(
@@ -1295,21 +1480,35 @@ class FloatingDakshService : Service() {
                             }
                             return@askDaksh
                         }
-                        val finalReply = execResult.reply
+                        val finalReply = GeminiBrainClient.cleanLatexToUnicode(execResult.reply)
+                        val shouldSummarize = useSummaryTts || GeminiBrainClient.shouldUseTtsSummary(finalReply)
                         taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, finalReply)
-                        if (action.action != GeminiBrainClient.ACTION_CAMERA_VISION) {
-                            if (streamedSentenceCount > 0 && finalReply == action.replyHi) {
+                        if (cleanAction.action != GeminiBrainClient.ACTION_CAMERA_VISION) {
+                            if (shouldSummarize) {
+                                val summary = GeminiBrainClient.buildSmartTtsSummary(
+                                    finalReply,
+                                    UserPrefs.getUserTitle(this@FloatingDakshService),
+                                )
+                                finishOverlayActionSpeech(summary, keepFollowUp)
+                            } else if (streamedSentenceCount > 0 && finalReply == cleanAction.replyHi) {
                                 finishOverlayStreamedSpeech(keepFollowUp)
                             } else {
                                 finishOverlayActionSpeech(finalReply, keepFollowUp)
                             }
                         }
                     } else {
-                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, action.replyHi)
-                        if (streamedSentenceCount > 0) {
+                        val shouldSummarize = useSummaryTts || GeminiBrainClient.shouldUseTtsSummary(cleanAction.replyHi)
+                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, cleanAction.replyHi)
+                        if (shouldSummarize) {
+                            val summary = GeminiBrainClient.buildSmartTtsSummary(
+                                cleanAction.replyHi,
+                                UserPrefs.getUserTitle(this@FloatingDakshService),
+                            )
+                            finishOverlayActionSpeech(summary, keepFollowUp)
+                        } else if (streamedSentenceCount > 0) {
                             finishOverlayStreamedSpeech(keepFollowUp)
                         } else {
-                            finishOverlayActionSpeech(action.replyHi, keepFollowUp)
+                            finishOverlayActionSpeech(cleanAction.replyHi, keepFollowUp)
                         }
                     }
                 }
@@ -1414,6 +1613,7 @@ class FloatingDakshService : Service() {
                     isInteractiveTaskMode = false
                     _isTaskModeActive.value = false
                     voiceEngine.stopListening()
+                    forceHideEdgeGlow()
                     collapseToBubble(keepGlow = false)
                 }
             },
@@ -1636,10 +1836,13 @@ class FloatingDakshService : Service() {
         activeAskJob = null
         externalGlowActive.value = false
         externalGlowAmplitude.value = 0f
+        externalSpeaking.value = false
+        stopBubbleSpeakingPulse()
         if (::taskLoop.isInitialized) {
             taskLoop.stopTask()
         }
         voiceEngine.stopAll()
+        forceHideEdgeGlow()
         collapseToBubble(keepGlow = false)
     }
 
@@ -1727,18 +1930,25 @@ class FloatingDakshService : Service() {
         } catch (_: Exception) {
             // Ignore cleanup failure.
         }
+        keepScreenOnForTask.value = false
+        applyKeepScreenOnFlag(false)
+        stopBubbleSpeakingPulse()
         isEdgeGlowAttached = false
         isOrbExpanded = false
+        edgeGlowParams = null
         edgeGlowView = null
         orbContainerView = null
         orbView = null
         bubbleEmblemImage = null
         bubbleMiniOrbView = null
+        bubblePulseRingView = null
+        bubbleCoreView = null
         bubbleView = null
         super.onDestroy()
     }
 
     companion object {
+        private const val BUBBLE_PULSE_PAD_DP = 10
         const val ACTION_STOP = "com.daksh.assistant.action.STOP_OVERLAY"
         const val ACTION_START_INTERACTIVE_TASK = "com.daksh.assistant.action.START_INTERACTIVE_TASK"
         const val ACTION_START_AUTONOMOUS_TASK = "com.daksh.assistant.action.START_AUTONOMOUS_TASK"
@@ -1771,6 +1981,8 @@ class FloatingDakshService : Service() {
 
         private val externalGlowActive = MutableStateFlow(false)
         private val externalGlowAmplitude = MutableStateFlow(0f)
+        private val externalSpeaking = MutableStateFlow(false)
+        private val keepScreenOnForTask = MutableStateFlow(false)
 
         fun hideExpandedOrbForSettings() {
             setBubbleHiddenForSettings(true)
@@ -1890,10 +2102,28 @@ class FloatingDakshService : Service() {
         fun setExternalEdgeGlow(active: Boolean, amplitude: Float = 0f) {
             externalGlowActive.value = active
             externalGlowAmplitude.value = amplitude.coerceIn(0f, 1f)
+            if (!active) {
+                activeInstance?.hideEdgeGlow()
+            }
+        }
+
+        fun forceHideEdgeGlow() {
+            externalGlowActive.value = false
+            externalGlowAmplitude.value = 0f
+            activeInstance?.hideEdgeGlow()
         }
 
         fun updateExternalGlowAmplitude(amplitude: Float) {
             externalGlowAmplitude.value = amplitude.coerceIn(0f, 1f)
+        }
+
+        fun setExternalSpeaking(speaking: Boolean) {
+            externalSpeaking.value = speaking
+        }
+
+        fun setKeepScreenOn(keepOn: Boolean) {
+            keepScreenOnForTask.value = keepOn
+            activeInstance?.applyKeepScreenOnFlag(keepOn)
         }
 
         fun canDrawOverlay(context: Context): Boolean =
@@ -1907,6 +2137,8 @@ class FloatingDakshService : Service() {
         fun stop(context: Context) {
             externalGlowActive.value = false
             externalGlowAmplitude.value = 0f
+            externalSpeaking.value = false
+            keepScreenOnForTask.value = false
             _isTaskModeActive.value = false
             context.stopService(Intent(context, FloatingDakshService::class.java))
         }

@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.AlarmClock
+import android.provider.CalendarContract
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.daksh.assistant.automation.DakshAccessibilityService
@@ -39,9 +40,76 @@ object IntentActionRouter {
     private const val WHATSAPP_SEND_RETRY_DELAY_MS = 200L
     private const val WHATSAPP_SEND_MAX_ATTEMPTS = 13 // ~2.6s max polling at 200ms
     private const val WHATSAPP_GESTURE_FALLBACK_AFTER_MS = 350L
-    private const val YOUTUBE_PLAY_INITIAL_DELAY_MS = 650L
-    private const val YOUTUBE_PLAY_RETRY_DELAY_MS = 300L
-    private const val YOUTUBE_PLAY_MAX_ATTEMPTS = 6
+    private const val YOUTUBE_PLAY_INITIAL_DELAY_MS = 1600L
+    private const val YOUTUBE_PLAY_RETRY_DELAY_MS = 450L
+    private const val YOUTUBE_PLAY_MAX_ATTEMPTS = 8
+
+    private val KNOWN_WEBSITE_URLS: List<Pair<List<String>, String>> = listOf(
+        listOf("google ai studio", "aistudio", "ai studio", "google aistudio") to "https://aistudio.google.com/",
+        listOf("youtube") to "https://www.youtube.com/",
+        listOf("github") to "https://github.com/",
+        listOf("chatgpt", "chat gpt", "openai") to "https://chatgpt.com/",
+        listOf("gemini", "google gemini") to "https://gemini.google.com/",
+        listOf("gmail", "google mail") to "https://mail.google.com/",
+        listOf("google drive", "gdrive") to "https://drive.google.com/",
+        listOf("instagram", "insta") to "https://www.instagram.com/",
+        listOf("facebook", "fb") to "https://www.facebook.com/",
+        listOf("whatsapp web") to "https://web.whatsapp.com/",
+        listOf("amazon") to "https://www.amazon.in/",
+        listOf("flipkart") to "https://www.flipkart.com/",
+        listOf("meesho") to "https://www.meesho.com/",
+        listOf("wikipedia", "wiki") to "https://www.wikipedia.org/",
+        listOf("twitter", "x.com") to "https://x.com/",
+        listOf("linkedin") to "https://www.linkedin.com/",
+        listOf("reddit") to "https://www.reddit.com/",
+        listOf("stackoverflow", "stack overflow") to "https://stackoverflow.com/",
+        listOf("netflix") to "https://www.netflix.com/",
+        listOf("google") to "https://www.google.com/",
+    )
+
+    private val BARE_DOMAIN_REGEX = Regex("^(?:www\\.)?[a-z0-9-]+(?:\\.[a-z0-9-]+)+(?:/\\S*)?$", RegexOption.IGNORE_CASE)
+
+    fun resolveKnownWebsiteUrl(rawTarget: String): String? {
+        val trimmed = rawTarget.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+            return trimmed
+        }
+        val cleaned = trimmed
+            .replace(Regex("(?i)\\b(chrome|browser|website|site|webpage|web|open|kholo|khol|jao|per|par|mein|me|please|plz)\\b"), " ")
+            .replace(Regex("(क्रोम|ब्राउज़र|ब्राउजर|वेबसाइट|साइट|खोलो|खोल|में|पर|जाओ|प्लीज)"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (cleaned.isEmpty()) return null
+
+        val lowerClean = cleaned.lowercase()
+        if (!lowerClean.contains(' ') && BARE_DOMAIN_REGEX.matches(lowerClean)) {
+            return "https://$lowerClean"
+        }
+
+        val normClean = LocalCommandParser.normalizeName(lowerClean)
+        for ((aliases, url) in KNOWN_WEBSITE_URLS) {
+            if (aliases.any { alias ->
+                    val normAlias = LocalCommandParser.normalizeName(alias)
+                    lowerClean == alias || normClean == normAlias
+                }
+            ) {
+                return url
+            }
+        }
+        return null
+    }
+
+    fun isOpenSiteOnlyIntent(userPrompt: String): Boolean {
+        val lower = userPrompt.lowercase()
+        val latin = LocalCommandParser.transliterateDevanagariToLatin(lower)
+        val hasActionVerb = Regex(
+            "\\b(search|find|click|type|write|login|sign in|create|build|copy|paste|download|check|play|order|buy|add to cart|prompt|run|generate|send|scroll|dhundo|khojo|likho|banao|chalao|chalaw|dekho|kharedo|batao)\\b",
+            RegexOption.IGNORE_CASE,
+        ).containsMatchIn(latin) ||
+            Regex("(सर्च|ढूंढ|खोज|क्लिक|टाइप|लिख|लॉगिन|बना|कॉपी|पेस्ट|डाउनलोड|चेक|प्ले|चला|ऑर्डर|खरीद|प्रॉम्प्ट|भेज|स्क्रॉल)").containsMatchIn(lower)
+        return !hasActionVerb
+    }
 
     data class ExecutionResult(
         val reply: String,
@@ -58,7 +126,10 @@ object IntentActionRouter {
             LocalCommandParser.ACTION_OPEN_APP,
             LocalCommandParser.ACTION_OPEN_SETTINGS,
             LocalCommandParser.ACTION_SET_ALARM,
+            LocalCommandParser.ACTION_DISMISS_ALARM,
             LocalCommandParser.ACTION_SET_TIMER,
+            LocalCommandParser.ACTION_DISMISS_TIMER,
+            LocalCommandParser.ACTION_SET_REMINDER,
             LocalCommandParser.ACTION_YOUTUBE_SEARCH,
             LocalCommandParser.ACTION_WHATSAPP_MESSAGE,
             -> true
@@ -138,10 +209,17 @@ object IntentActionRouter {
             LocalCommandParser.ACTION_VOLUME_DOWN -> adjustVolume(context, VolumeCommand.DOWN)
             LocalCommandParser.ACTION_VOLUME_MAX -> adjustVolume(context, VolumeCommand.MAX)
             LocalCommandParser.ACTION_VOLUME_MUTE -> adjustVolume(context, VolumeCommand.MUTE)
+            LocalCommandParser.ACTION_BRIGHTNESS_UP -> adjustBrightness(context, BrightnessCommand.UP)
+            LocalCommandParser.ACTION_BRIGHTNESS_DOWN -> adjustBrightness(context, BrightnessCommand.DOWN)
+            LocalCommandParser.ACTION_BRIGHTNESS_MAX -> adjustBrightness(context, BrightnessCommand.MAX)
+            LocalCommandParser.ACTION_BRIGHTNESS_LOW -> adjustBrightness(context, BrightnessCommand.LOW)
             LocalCommandParser.ACTION_OPEN_SETTINGS -> openSettingsPanel(context, target)
             LocalCommandParser.ACTION_GLOBAL_ACTION -> performAccessibilityGlobal(target)
             LocalCommandParser.ACTION_SET_ALARM -> handleSetAlarm(context, target)
+            LocalCommandParser.ACTION_DISMISS_ALARM -> handleDismissAlarm(context)
             LocalCommandParser.ACTION_SET_TIMER -> handleSetTimer(context, target)
+            LocalCommandParser.ACTION_DISMISS_TIMER -> handleDismissTimer(context)
+            LocalCommandParser.ACTION_SET_REMINDER -> handleSetReminder(context, target)
             LocalCommandParser.ACTION_READ_NOTIFICATIONS -> handleReadNotifications(context)
             LocalCommandParser.ACTION_YOUTUBE_SEARCH -> return handleYouTubeSearch(
                 context = context,
@@ -304,8 +382,10 @@ object IntentActionRouter {
     fun executeCallFromAi(context: Context, target: String, dynamicSay: String): String =
         handleCall(context, target, dynamicSay)
 
-    fun executeChromeFromAi(context: Context, query: String, dynamicSay: String): String =
-        handleChrome(context, query, dynamicSay)
+    fun executeChromeFromAi(context: Context, query: String, dynamicSay: String): String {
+        UserPrefs.init(context)
+        return handleChrome(context, query, dynamicSay)
+    }
 
     private fun handleDynamicAppLaunch(context: Context, rawTarget: String): String {
         val title = UserPrefs.getUserTitle(context)
@@ -345,7 +425,13 @@ object IntentActionRouter {
         }
 
         val resolved = findInstalledApp(pm, cleaned)
-            ?: return "$title, $cleaned आपके फ़ोन में इंस्टॉल नहीं है। Play Store पर देखूँ?"
+            ?: return "$title, $cleaned आपके फ़ोन में इंस्टॉल नहीं है।"
+
+        if (DakshAccessibilityService.isBlockedFinancialPackage(resolved.packageName) ||
+            DakshAccessibilityService.isBlockedFinancialAppName(resolved.label)
+        ) {
+            return "$title, सुरक्षा के लिए UPI या बैंकिंग ऐप (${resolved.label}) में मैं ऑटोमेशन नहीं करता। कृपया इसे खुद खोलकर इस्तेमाल करें।"
+        }
 
         val launchIntent = pm.getLaunchIntentForPackage(resolved.packageName)?.apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -364,7 +450,12 @@ object IntentActionRouter {
 
         val queryIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val activities = try {
-            pm.queryIntentActivities(queryIntent, 0)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(queryIntent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(queryIntent, 0)
+            }
         } catch (_: Exception) {
             emptyList()
         }
@@ -547,6 +638,98 @@ object IntentActionRouter {
             }
         } else {
             "$title, यह स्क्रीन एक्शन अभी उपलब्ध नहीं है।"
+        }
+    }
+
+    private fun adjustBrightness(context: Context, command: BrightnessCommand): String {
+        val title = UserPrefs.getUserTitle(context)
+        val canWrite = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.System.canWrite(context)
+        if (!canWrite) {
+            val displayIntent = Intent(Settings.ACTION_DISPLAY_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            return if (tryStartActivity(context, displayIntent)) {
+                "जी $title, ब्राइटनेस सेटिंग्स खोल दी है। सीधे बदलने के लिए Write Settings अनुमति चालू करें।"
+            } else {
+                "$title, डिस्प्ले सेटिंग्स खुल नहीं सकीं।"
+            }
+        }
+        return try {
+            val resolver = context.contentResolver
+            Settings.System.putInt(
+                resolver,
+                Settings.System.SCREEN_BRIGHTNESS_MODE,
+                Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL,
+            )
+            val current = Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+            val updated = when (command) {
+                BrightnessCommand.UP -> (current + 51).coerceIn(10, 255)
+                BrightnessCommand.DOWN -> (current - 51).coerceIn(10, 255)
+                BrightnessCommand.MAX -> 255
+                BrightnessCommand.LOW -> 20
+            }
+            Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS, updated)
+            val pct = (updated * 100 / 255).coerceIn(1, 100)
+            "जी $title, ब्राइटनेस $pct% कर दी है।"
+        } catch (_: Exception) {
+            openSettingsPanel(context, "DISPLAY")
+        }
+    }
+
+    private fun handleDismissAlarm(context: Context): String {
+        val title = UserPrefs.getUserTitle(context)
+        val dismissIntent = Intent(AlarmClock.ACTION_DISMISS_ALARM).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (tryStartActivity(context, dismissIntent)) {
+            return "जी $title, अलार्म बंद करने के लिए क्लॉक खोल दिया।"
+        }
+        val showIntent = Intent(AlarmClock.ACTION_SHOW_ALARMS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return if (tryStartActivity(context, showIntent)) {
+            "जी $title, अलार्म लिस्ट खोल दी है।"
+        } else {
+            "$title, इस फ़ोन पर अलार्म ऐप नहीं मिला।"
+        }
+    }
+
+    private fun handleDismissTimer(context: Context): String {
+        val title = UserPrefs.getUserTitle(context)
+        val dismissIntent = Intent(AlarmClock.ACTION_DISMISS_TIMER).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (tryStartActivity(context, dismissIntent)) {
+            return "जी $title, टाइमर बंद करने के लिए क्लॉक खोल दिया।"
+        }
+        val showIntent = Intent(AlarmClock.ACTION_SHOW_TIMERS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return if (tryStartActivity(context, showIntent)) {
+            "जी $title, टाइमर लिस्ट खोल दी है।"
+        } else {
+            "$title, इस फ़ोन पर टाइमर ऐप नहीं मिला।"
+        }
+    }
+
+    private fun handleSetReminder(context: Context, target: String): String {
+        val title = UserPrefs.getUserTitle(context)
+        val parts = target.split(LocalCommandParser.REMINDER_SEPARATOR, limit = 2)
+        val reminderTitle = parts.getOrNull(0)?.trim().orEmpty().ifBlank { "रिमाइंडर" }
+        val startMs = parts.getOrNull(1)?.toLongOrNull() ?: (System.currentTimeMillis() + 3_600_000L)
+        val endMs = startMs + 1_800_000L
+
+        val intent = Intent(Intent.ACTION_INSERT).apply {
+            data = CalendarContract.Events.CONTENT_URI
+            putExtra(CalendarContract.Events.TITLE, reminderTitle)
+            putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, startMs)
+            putExtra(CalendarContract.EXTRA_EVENT_END_TIME, endMs)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return if (tryStartActivity(context, intent)) {
+            "जी $title, \"$reminderTitle\" के लिए रिमाइंडर कैलेंडर में खोल दिया है।"
+        } else {
+            "$title, इस फ़ोन पर कैलेंडर ऐप नहीं मिला।"
         }
     }
 
@@ -1333,38 +1516,37 @@ object IntentActionRouter {
     ) {
         mainHandler.postDelayed(
             {
-                val title = UserPrefs.getUserTitle()
                 val service = DakshAccessibilityService.instance
                 if (service == null) {
+                    val title = UserPrefs.getUserTitle()
                     onAsyncReply("$title, YouTube खोल दिया है। ऑटो-प्ले के लिए Accessibility Service चालू करें।")
                     return@postDelayed
                 }
+                val title = UserPrefs.getUserTitle(service)
                 val clickRes = service.clickYouTubeChannelOrFirstVideo(
                     channelQuery = channelQuery,
                     preferChannelLatest = preferChannelLatest && !channelNavigated,
                 )
                 when (clickRes) {
                     DakshAccessibilityService.RESULT_CHANNEL_OPENED -> {
-                        // Channel page is opening; poll next to pick Videos tab & latest video
                         scheduleYouTubeAutoPlay(
                             channelQuery = channelQuery,
                             preferChannelLatest = true,
                             channelNavigated = true,
                             attempt = attempt + 1,
                             maxAttempts = maxAttempts,
-                            delayMs = 850L,
+                            delayMs = 950L,
                             onAsyncReply = onAsyncReply,
                         )
                     }
                     DakshAccessibilityService.RESULT_TAB_CLICKED -> {
-                        // Videos tab clicked; wait briefly then play the top (latest) video
                         scheduleYouTubeAutoPlay(
                             channelQuery = channelQuery,
                             preferChannelLatest = false,
                             channelNavigated = true,
                             attempt = attempt + 1,
                             maxAttempts = maxAttempts,
-                            delayMs = 650L,
+                            delayMs = 700L,
                             onAsyncReply = onAsyncReply,
                         )
                     }
@@ -1379,6 +1561,53 @@ object IntentActionRouter {
                     DakshAccessibilityService.RESULT_BLOCKED_SENSITIVE ->
                         onAsyncReply("$title, सुरक्षा के लिए यह काम (पैसा / पासवर्ड / डिलीट) आप खुद कन्फ़र्म कर दें।")
                     else -> {
+                        if (attempt == 3 || attempt == 5) {
+                            val (compactNodes, nodeList) = service.dumpClickableNodesCompact(maxNodes = 32)
+                            if (compactNodes.isNotBlank() && nodeList.isNotEmpty()) {
+                                val appCtx = service.applicationContext
+                                val brain = GeminiBrainClient(SecurePrefsManager(appCtx))
+                                if (brain.hasApiKey()) {
+                                    helperScope.launch {
+                                        val pickedIdx = withTimeoutOrNull(4500L) {
+                                            brain.pickClickableNodeIndex(
+                                                goal = "Play the first matching YouTube video result for '$channelQuery' (skip nav/home/shorts/filter/ad buttons).",
+                                                compactNodes = compactNodes,
+                                                escalationLevel = 0,
+                                                strictHighQuota = false,
+                                            )
+                                        }
+                                        mainHandler.post {
+                                            val liveService = DakshAccessibilityService.instance
+                                            if (liveService != null && pickedIdx != null && pickedIdx in nodeList.indices) {
+                                                val aiClickRes = liveService.clickNodeDirect(nodeList[pickedIdx])
+                                                if (aiClickRes == DakshAccessibilityService.RESULT_CLICKED) {
+                                                    onAsyncReply("$title, पहला वीडियो प्ले कर दिया।")
+                                                    return@post
+                                                }
+                                                if (aiClickRes == DakshAccessibilityService.RESULT_BLOCKED_SENSITIVE) {
+                                                    onAsyncReply("$title, सुरक्षा के लिए यह काम (पैसा / पासवर्ड / डिलीट) आप खुद कन्फ़र्म कर दें।")
+                                                    return@post
+                                                }
+                                            }
+                                            if (attempt < maxAttempts) {
+                                                scheduleYouTubeAutoPlay(
+                                                    channelQuery = channelQuery,
+                                                    preferChannelLatest = preferChannelLatest,
+                                                    channelNavigated = channelNavigated,
+                                                    attempt = attempt + 1,
+                                                    maxAttempts = maxAttempts,
+                                                    delayMs = YOUTUBE_PLAY_RETRY_DELAY_MS,
+                                                    onAsyncReply = onAsyncReply,
+                                                )
+                                            } else {
+                                                onAsyncReply("$title, YouTube सर्च खुल गया है।")
+                                            }
+                                        }
+                                    }
+                                    return@postDelayed
+                                }
+                            }
+                        }
                         if (attempt < maxAttempts) {
                             scheduleYouTubeAutoPlay(
                                 channelQuery = channelQuery,
@@ -1518,34 +1747,27 @@ object IntentActionRouter {
     }
 
     private fun handleChrome(context: Context, target: String, defaultReply: String): String {
+        UserPrefs.init(context)
         val title = UserPrefs.getUserTitle(context)
         if (target.isBlank()) {
             return "$title, खोलने के लिए URL या सर्च शब्द नहीं मिला।"
         }
 
-        val isUrl = target.startsWith("http://", ignoreCase = true) ||
+        val resolvedKnownUrl = resolveKnownWebsiteUrl(target)
+        val isExplicitUrl = target.startsWith("http://", ignoreCase = true) ||
             target.startsWith("https://", ignoreCase = true)
 
-        // NEVER route song/video/youtube commands to Chrome
+        // Route song/video playback queries to YouTube app, but keep explicit website URLs in Chrome
         val lower = target.lowercase()
         val latin = LocalCommandParser.transliterateDevanagariToLatin(lower)
-        if (!isUrl && LocalCommandParser.isYouTubeOrMediaCommand(lower, latin)) {
+        if (resolvedKnownUrl == null && !isExplicitUrl && LocalCommandParser.isYouTubeOrMediaCommand(lower, latin)) {
             return handleYouTubeSearch(context, target, defaultReply, target, null).reply
         }
-        if (isUrl && (lower.contains("youtube.com") || lower.contains("youtu.be"))) {
-            val ytIntent = Intent(Intent.ACTION_VIEW, Uri.parse(target)).apply {
-                setPackage(YOUTUBE_PACKAGE)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            if (tryStartActivity(context, ytIntent)) {
-                return defaultReply.ifBlank { "जी $title, YouTube खोल रहा हूँ।" }
-            }
-        }
 
-        val uri = if (isUrl) {
-            Uri.parse(target)
-        } else {
-            Uri.parse("https://www.google.com/search?q=" + Uri.encode(target))
+        val uri = when {
+            resolvedKnownUrl != null -> Uri.parse(resolvedKnownUrl)
+            isExplicitUrl -> Uri.parse(target)
+            else -> Uri.parse("https://www.google.com/search?q=" + Uri.encode(target))
         }
 
         val chromeIntent = Intent(Intent.ACTION_VIEW, uri).apply {
@@ -1583,6 +1805,13 @@ object IntentActionRouter {
         DOWN,
         MAX,
         MUTE,
+    }
+
+    private enum class BrightnessCommand {
+        UP,
+        DOWN,
+        MAX,
+        LOW,
     }
 
     private data class ResolvedApp(

@@ -23,7 +23,14 @@ object LocalCommandParser {
     const val ACTION_OPEN_SETTINGS = "OPEN_SETTINGS"
     const val ACTION_GLOBAL_ACTION = "GLOBAL_ACTION"
     const val ACTION_SET_ALARM = "SET_ALARM"
+    const val ACTION_DISMISS_ALARM = "DISMISS_ALARM"
     const val ACTION_SET_TIMER = "SET_TIMER"
+    const val ACTION_DISMISS_TIMER = "DISMISS_TIMER"
+    const val ACTION_SET_REMINDER = "SET_REMINDER"
+    const val ACTION_BRIGHTNESS_UP = "BRIGHTNESS_UP"
+    const val ACTION_BRIGHTNESS_DOWN = "BRIGHTNESS_DOWN"
+    const val ACTION_BRIGHTNESS_MAX = "BRIGHTNESS_MAX"
+    const val ACTION_BRIGHTNESS_LOW = "BRIGHTNESS_LOW"
     const val ACTION_YOUTUBE_SEARCH = "YOUTUBE_SEARCH"
     const val ACTION_WHATSAPP_MESSAGE = "WHATSAPP_MESSAGE"
     const val ACTION_WHATSAPP_TYPE_SEND = "WHATSAPP_TYPE_SEND"
@@ -32,6 +39,7 @@ object LocalCommandParser {
     const val ACTION_IN_APP_SEARCH = "IN_APP_SEARCH"
     const val ACTION_IN_APP_CLICK_FIRST = "IN_APP_CLICK_FIRST"
     const val ACTION_READ_NOTIFICATIONS = "READ_NOTIFICATIONS"
+    const val REMINDER_SEPARATOR = "||"
     const val WHATSAPP_TARGET_SEPARATOR = "||"
     const val YOUTUBE_AUTOPLAY_MARKER = "||AUTOPLAY"
     const val YOUTUBE_CHANNEL_LATEST_MARKER = "||CHANNEL_LATEST"
@@ -126,9 +134,33 @@ object LocalCommandParser {
                 shouldMinimize = globalKey == "HOME" || globalKey == "RECENTS",
             )
         }
+        detectBrightnessCommand(lower, latin)?.let { brightnessAction ->
+            val reply = when (brightnessAction) {
+                ACTION_BRIGHTNESS_MAX -> "जी $title, ब्राइटनेस फुल कर रहा हूँ।"
+                ACTION_BRIGHTNESS_LOW -> "जी $title, ब्राइटनेस कम कर रहा हूँ।"
+                ACTION_BRIGHTNESS_UP -> "जी $title, ब्राइटनेस बढ़ा रहा हूँ।"
+                else -> "जी $title, ब्राइटनेस कम कर रहा हूँ।"
+            }
+            return LocalCommand(
+                action = DakshAction(reply, brightnessAction, "", false),
+                shouldMinimize = false,
+            )
+        }
         detectSettingsPanel(lower, latin)?.let { settingsKey ->
             return LocalCommand(
                 action = DakshAction("जी $title, सेटिंग्स खोल रहा हूँ।", ACTION_OPEN_SETTINGS, settingsKey, false),
+                shouldMinimize = true,
+            )
+        }
+        if (matchesDismissAlarm(lower, latin)) {
+            return LocalCommand(
+                action = DakshAction("जी $title, अलार्म बंद कर रहा हूँ।", ACTION_DISMISS_ALARM, "", false),
+                shouldMinimize = true,
+            )
+        }
+        if (matchesDismissTimer(lower, latin)) {
+            return LocalCommand(
+                action = DakshAction("जी $title, टाइमर बंद कर रहा हूँ।", ACTION_DISMISS_TIMER, "", false),
                 shouldMinimize = true,
             )
         }
@@ -141,6 +173,17 @@ object LocalCommandParser {
         parseTimerSeconds(lower, latin)?.let { seconds ->
             return LocalCommand(
                 action = DakshAction("जी $title, टाइमर लगा रहा हूँ।", ACTION_SET_TIMER, seconds.toString(), false),
+                shouldMinimize = true,
+            )
+        }
+        parseReminder(normalizedInput, lower, latin)?.let { (reminderTitle, startTimeMs) ->
+            return LocalCommand(
+                action = DakshAction(
+                    "जी $title, रिमाइंडर सेट करने के लिए कैलेंडर खोल रहा हूँ।",
+                    ACTION_SET_REMINDER,
+                    "$reminderTitle$REMINDER_SEPARATOR$startTimeMs",
+                    false,
+                ),
                 shouldMinimize = true,
             )
         }
@@ -341,7 +384,41 @@ object LocalCommandParser {
             )
         }
 
-        // 6. Alarms & Timers
+        // 6. Alarms, Timers, Reminders & Brightness
+        detectBrightnessCommand(lower, latin)?.let { brightnessAction ->
+            val reply = when (brightnessAction) {
+                ACTION_BRIGHTNESS_MAX -> "जी $title, ब्राइटनेस फुल कर रहा हूँ।"
+                ACTION_BRIGHTNESS_LOW -> "जी $title, ब्राइटनेस कम कर रहा हूँ।"
+                ACTION_BRIGHTNESS_UP -> "जी $title, ब्राइटनेस बढ़ा रहा हूँ।"
+                else -> "जी $title, ब्राइटनेस कम कर रहा हूँ।"
+            }
+            return LocalCommand(
+                action = DakshAction(reply, brightnessAction, "", false),
+                shouldMinimize = false,
+            )
+        }
+        if (matchesDismissAlarm(lower, latin)) {
+            return LocalCommand(
+                action = DakshAction(
+                    replyHi = "जी $title, अलार्म बंद कर रहा हूँ।",
+                    action = ACTION_DISMISS_ALARM,
+                    target = "",
+                    needsConfirm = false,
+                ),
+                shouldMinimize = true,
+            )
+        }
+        if (matchesDismissTimer(lower, latin)) {
+            return LocalCommand(
+                action = DakshAction(
+                    replyHi = "जी $title, टाइमर बंद कर रहा हूँ।",
+                    action = ACTION_DISMISS_TIMER,
+                    target = "",
+                    needsConfirm = false,
+                ),
+                shouldMinimize = true,
+            )
+        }
         parseAlarm(lower, latin)?.let { (hour, minute) ->
             return LocalCommand(
                 action = DakshAction(
@@ -359,6 +436,17 @@ object LocalCommandParser {
                     replyHi = "जी $title, टाइमर लगा रहा हूँ।",
                     action = ACTION_SET_TIMER,
                     target = seconds.toString(),
+                    needsConfirm = false,
+                ),
+                shouldMinimize = true,
+            )
+        }
+        parseReminder(normalizedInput, lower, latin)?.let { (reminderTitle, startTimeMs) ->
+            return LocalCommand(
+                action = DakshAction(
+                    replyHi = "जी $title, रिमाइंडर सेट करने के लिए कैलेंडर खोल रहा हूँ।",
+                    action = ACTION_SET_REMINDER,
+                    target = "$reminderTitle$REMINDER_SEPARATOR$startTimeMs",
                     needsConfirm = false,
                 ),
                 shouldMinimize = true,
@@ -862,8 +950,40 @@ object LocalCommandParser {
         }
     }
 
+    private fun detectBrightnessCommand(lower: String, latin: String): String? {
+        val mentionsBrightness = hasAny(lower, "ब्राइटनेस", "चमक", "रोशनी") ||
+            hasAny(latin, "brightness", "screen light", "display light")
+        if (!mentionsBrightness) return null
+        return when {
+            hasAny(lower, "फुल", "पूरा", "अधिकतम", "मैक्स") ||
+                hasAny(latin, "full", "max", "maximum", "100") -> ACTION_BRIGHTNESS_MAX
+            hasAny(lower, "मिनिमम", "सबसे कम", "बहुत कम", "धीमी", "लो") ||
+                hasAny(latin, "min", "minimum", "lowest", "dim") -> ACTION_BRIGHTNESS_LOW
+            hasAny(lower, "बढ़ा", "तेज", "ज्यादा", "ऊपर", "बड़ा") ||
+                hasAny(latin, "up", "increase", "raise", "higher", "badha") -> ACTION_BRIGHTNESS_UP
+            hasAny(lower, "कम", "घटा", "नीचे") ||
+                hasAny(latin, "down", "decrease", "lower", "reduce", "kam", "ghata") -> ACTION_BRIGHTNESS_DOWN
+            else -> null
+        }
+    }
+
+    private fun matchesDismissAlarm(lower: String, latin: String): Boolean {
+        val mentionsAlarm = hasAny(lower, "अलार्म") || hasAny(latin, "alarm")
+        if (!mentionsAlarm) return false
+        return hasAny(lower, "बंद", "ऑफ", "रोक", "हटा", "डिलीट", "कैंसल", "रद्द", "खत्म") ||
+            hasAny(latin, "off", "stop", "dismiss", "cancel", "disable", "band", "hatado", "hatao", "delete")
+    }
+
+    private fun matchesDismissTimer(lower: String, latin: String): Boolean {
+        val mentionsTimer = hasAny(lower, "टाइमर") || hasAny(latin, "timer")
+        if (!mentionsTimer) return false
+        return hasAny(lower, "बंद", "ऑफ", "रोक", "हटा", "डिलीट", "कैंसल", "रद्द", "खत्म") ||
+            hasAny(latin, "off", "stop", "dismiss", "cancel", "disable", "band", "hatado", "hatao", "delete")
+    }
+
     private fun parseAlarm(lower: String, latin: String): Pair<Int, Int>? {
         if (!hasAny(lower, "अलार्म") && !hasAny(latin, "alarm")) return null
+        if (matchesDismissAlarm(lower, latin)) return null
         val match = Regex("(\\d{1,2})(?::|\\s|\\.)?(\\d{2})?").find(lower) ?: return null
         var hour = match.groupValues[1].toIntOrNull() ?: return null
         val minute = match.groupValues[2].toIntOrNull() ?: 0
@@ -878,6 +998,7 @@ object LocalCommandParser {
 
     private fun parseTimerSeconds(lower: String, latin: String): Int? {
         if (!hasAny(lower, "टाइमर") && !hasAny(latin, "timer")) return null
+        if (matchesDismissTimer(lower, latin)) return null
         val match = Regex("(\\d{1,4})").find(lower) ?: return null
         val value = match.groupValues[1].toIntOrNull() ?: return null
         if (value <= 0) return null
@@ -886,6 +1007,49 @@ object LocalCommandParser {
             hasAny(lower, "मिनट") || hasAny(latin, "minute", "min") -> value * 60
             else -> value
         }.coerceIn(1, 86400)
+    }
+
+    private fun parseReminder(raw: String, lower: String, latin: String): Pair<String, Long>? {
+        val mentionsReminder = hasAny(lower, "रिमाइंडर", "याद दिला", "शेड्यूल", "कैलेंडर में", "मीटिंग सेट") ||
+            hasAny(latin, "reminder", "remind me", "schedule", "calendar event", "yaad dila")
+        if (!mentionsReminder) return null
+
+        val cal = java.util.Calendar.getInstance()
+        val isTomorrow = hasAny(lower, "कल") || hasAny(latin, "tomorrow", "kal")
+        if (isTomorrow) {
+            cal.add(java.util.Calendar.DAY_OF_YEAR, 1)
+        }
+        val timeMatch = Regex("(\\d{1,2})(?::|\\.)?(\\d{2})?").find(lower)
+        if (timeMatch != null) {
+            var hour = timeMatch.groupValues[1].toIntOrNull() ?: 9
+            val minute = timeMatch.groupValues[2].toIntOrNull() ?: 0
+            val isPm = hasAny(lower, "शाम", "रात", "दोपहर") || hasAny(latin, "pm", "shaam", "raat", "dopahar")
+            val isAm = hasAny(lower, "सुबह") || hasAny(latin, "am", "subah")
+            if (isPm && hour in 1..11) hour += 12
+            if (isAm && hour == 12) hour = 0
+            if (hour in 0..23 && minute in 0..59) {
+                cal.set(java.util.Calendar.HOUR_OF_DAY, hour)
+                cal.set(java.util.Calendar.MINUTE, minute)
+                cal.set(java.util.Calendar.SECOND, 0)
+                if (!isTomorrow && cal.timeInMillis < System.currentTimeMillis()) {
+                    cal.add(java.util.Calendar.DAY_OF_YEAR, 1)
+                }
+            }
+        } else {
+            cal.add(java.util.Calendar.HOUR_OF_DAY, 1)
+            cal.set(java.util.Calendar.MINUTE, 0)
+            cal.set(java.util.Calendar.SECOND, 0)
+        }
+
+        val cleanedTitle = raw
+            .replace(Regex("(हे दक्ष|दक्ष|कल|आज|सुबह|शाम|रात|दोपहर|बजे|का|की|के लिए|रिमाइंडर|याद दिलाना|याद दिलाओ|याद दिला दो|लगाओ|सेट करो|बना दो|कैलेंडर में|शेड्यूल करो|करो)"), " ")
+            .replace(Regex("(?i)\\b(hey daksh|daksh|remind me to|remind me|set a reminder|reminder|tomorrow|today|at|am|pm|morning|evening|night|schedule|calendar|event|for|to)\\b"), " ")
+            .replace(Regex("\\d{1,2}(?::\\d{2})?"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .ifBlank { "रिमाइंडर" }
+
+        return cleanedTitle to cal.timeInMillis
     }
 
     private fun containsInAppActionKeywords(lower: String, latin: String): Boolean {
@@ -1229,17 +1393,17 @@ object LocalCommandParser {
     }
 
     fun wantsYouTubeAutoPlay(lower: String, latin: String): Boolean =
-        hasAny(lower, "प्ले", "चलाओ", "चला दो", "बजाओ", "बजा दो", "पहला", "पहली", "सुनाओ", "सुना दो", "लेटेस्ट", "ताज़ा", "ताजा") ||
-            hasAny(latin, "play", "chalao", "chala do", "bajao", "baja do", "pehla", "pahla", "first", "sunao", "latest", "newest")
+        hasAny(lower, "प्ले", "चलाओ", "चलाव", "चलावा", "चला दो", "लगा दो", "लगाओ", "बजाओ", "बजा दो", "पहला", "पहली", "सुनाओ", "सुना दो", "लेटेस्ट", "ताज़ा", "ताजा") ||
+            hasAny(latin, "play", "chalao", "chalaw", "chalaaw", "chala de", "chalade", "chala do", "lagao", "laga do", "bajao", "baja de", "baja do", "pehla", "pahla", "first", "sunao", "latest", "newest")
 
     private fun parseYouTubeSearch(raw: String, lower: String, latin: String): Triple<String, Boolean, Boolean>? {
         if (!isYouTubeOrMediaCommand(lower, latin)) return null
 
         val mentionsYouTube = hasAny(lower, "यूट्यूब") || hasAny(latin, "youtube")
-        val hasMediaWord = hasAny(lower, "गाना", "गाण", "गाने", "सॉन्ग", "वीडियो", "विडियो", "चैनल") ||
-            hasAny(latin, "song", "songs", "video", "videos", "gana", "gane", "channel")
-        val hasSearchIntent = hasAny(lower, "सर्च", "ढूंढो", "बजाओ", "बजा दो", "चलाओ", "चला दो", "दिखाओ", "लगाओ", "सुनना", "सुनाओ", "प्ले", "पहला", "लेटेस्ट", "ताज़ा") ||
-            hasAny(latin, "search", "play", "find", "dikhao", "chalao", "bajao", "sunao", "first", "latest")
+        val hasMediaWord = hasAny(lower, "गाना", "गाण", "गाने", "सॉन्ग", "वीडियो", "विडियो", "चैनल", "फिल्म", "मूवी", "सिनेमा", "भजन", "भोजपुरी") ||
+            hasAny(latin, "song", "songs", "video", "videos", "gana", "gane", "channel", "film", "movie", "filam", "cinema", "bhajan", "bhojpuri")
+        val hasSearchIntent = hasAny(lower, "सर्च", "ढूंढो", "बजाओ", "बजा दो", "चलाओ", "चलाव", "चलावा", "चला दो", "दिखाओ", "लगाओ", "लगा दो", "सुनना", "सुनाओ", "प्ले", "पहला", "लेटेस्ट", "ताज़ा") ||
+            hasAny(latin, "search", "play", "find", "dikhao", "chalao", "chalaw", "chalaaw", "chala de", "chalade", "bajao", "baja de", "lagao", "laga do", "sunao", "first", "latest")
 
         if (!hasSearchIntent && !hasMediaWord) return null
         if (!mentionsYouTube && !hasMediaWord) return null

@@ -254,6 +254,10 @@ class MainActivity : ComponentActivity() {
                     onSetPersonaVoice = viewModel::onSetPersonaVoice,
                     tasks = recentTasks,
                     chats = recentChats,
+                    onClearChatsClicked = {
+                        taskMemoryStore.clearChats()
+                        recentChats = emptyList()
+                    },
                     onToggleLiveMode = {
                         if (uiState.isLiveMode || hasMicPermission()) {
                             viewModel.onToggleLiveMode()

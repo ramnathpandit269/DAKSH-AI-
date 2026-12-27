@@ -15,6 +15,7 @@ import android.os.Looper
 import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.daksh.assistant.data.UserPrefs
 
 class DakshAccessibilityService : AccessibilityService() {
 
@@ -27,6 +28,7 @@ class DakshAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        UserPrefs.init(this)
         instance = this
     }
 
@@ -128,6 +130,10 @@ class DakshAccessibilityService : AccessibilityService() {
     fun clickNodeSafe(index: Int): String {
         val node = indexedNodes[index] ?: return RESULT_NOT_FOUND
         return try {
+            if (isCurrentScreenSensitive()) {
+                lastClickStatus = RESULT_BLOCKED_SENSITIVE
+                return RESULT_BLOCKED_SENSITIVE
+            }
             if (!node.refresh()) {
                 return RESULT_NOT_FOUND
             }
@@ -146,16 +152,24 @@ class DakshAccessibilityService : AccessibilityService() {
                 }
                 if (candidate.isClickable) {
                     val ok = candidate.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    val status = if (ok) RESULT_CLICKED else RESULT_FAILED
-                    lastClickStatus = status
-                    return status
+                    if (ok) {
+                        lastClickStatus = RESULT_CLICKED
+                        return RESULT_CLICKED
+                    }
+                    break
                 }
                 candidate = candidate.parent
                 depth += 1
             }
 
             val fallbackOk = node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            val status = if (fallbackOk) RESULT_CLICKED else RESULT_FAILED
+            if (fallbackOk) {
+                lastClickStatus = RESULT_CLICKED
+                return RESULT_CLICKED
+            }
+            // Gesture tap fallback for custom/WebView buttons that ignore ACTION_CLICK
+            val gestureOk = tapNodeBoundsCenter(node)
+            val status = if (gestureOk) RESULT_CLICKED else RESULT_FAILED
             lastClickStatus = status
             status
         } catch (_: Exception) {
@@ -165,13 +179,17 @@ class DakshAccessibilityService : AccessibilityService() {
     }
 
     fun typeText(index: Int, text: String, submit: Boolean = false): Boolean {
+        if (isCurrentScreenSensitive()) return false
         val node = indexedNodes[index] ?: return false
+        if (isSensitiveNode(node)) return false
         return setTextOnNode(node, text, submit)
     }
 
     private fun setTextOnNode(node: AccessibilityNodeInfo, text: String, submit: Boolean): Boolean {
         return try {
+            if (isCurrentScreenSensitive()) return false
             if (!node.refresh()) return false
+            if (node.isPassword || isSensitiveNode(node)) return false
             if (!node.isEditable && !isEditTextClass(node)) return false
 
             node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
@@ -470,7 +488,7 @@ class DakshAccessibilityService : AccessibilityService() {
             }
         }
 
-        return clickFirstYouTubeVideoResult()
+        return clickFirstYouTubeVideoResult(videoQuery = channelQuery)
     }
 
     private fun clickYouTubeVideosTabIfPresent(
@@ -527,7 +545,7 @@ class DakshAccessibilityService : AccessibilityService() {
         return sb.toString()
     }
 
-    fun clickFirstYouTubeVideoResult(): String {
+    fun clickFirstYouTubeVideoResult(videoQuery: String = ""): String {
         val root = rootInActiveWindow ?: return RESULT_NOT_FOUND
         val pkg = root.packageName?.toString()?.lowercase().orEmpty()
         if (pkg.isNotBlank() && !pkg.contains("youtube")) {
@@ -536,23 +554,31 @@ class DakshAccessibilityService : AccessibilityService() {
 
         val displayWidth = resources.displayMetrics.widthPixels.coerceAtLeast(1)
         val displayHeight = resources.displayMetrics.heightPixels.coerceAtLeast(1)
-        val topCutoff = (displayHeight * 0.15f).toInt()
-        val bottomCutoff = (displayHeight * 0.90f).toInt()
-        val minCardWidth = (displayWidth * 0.42f).toInt()
-        val minCardHeight = (displayHeight * 0.085f).toInt()
+        val topCutoff = (displayHeight * 0.13f).toInt()
+        val bottomCutoff = (displayHeight * 0.91f).toInt()
+        val minCardWidth = (displayWidth * 0.38f).toInt()
+        val minCardHeight = (displayHeight * 0.065f).toInt()
         val boundsOut = Rect()
+
+        val queryTokens = videoQuery.lowercase()
+            .split(Regex("[\\s,._-]+"))
+            .filter { it.length >= 3 }
 
         val allClickable = mutableListOf<AccessibilityNodeInfo>()
         collectVisibleClickableNodes(root, allClickable)
 
         val rankedCards = allClickable.mapNotNull { node ->
             if (isSensitiveNode(node)) return@mapNotNull null
-            val label = extractLabel(node).lowercase()
+            val rawLabel = buildNodeCombinedText(node).ifBlank { extractLabel(node) }
+            val label = rawLabel.trim().lowercase()
             val shortId = extractShortId(node).lowercase()
-            if (YOUTUBE_SKIP_TOKENS.any { token ->
-                    label.contains(token) || shortId.contains(token)
-                }
-            ) {
+            if (label in YOUTUBE_SKIP_EXACT || shortId in YOUTUBE_SKIP_EXACT) {
+                return@mapNotNull null
+            }
+            if (YOUTUBE_SKIP_SUBSTRINGS.any { token -> label.contains(token) || shortId.contains(token) }) {
+                return@mapNotNull null
+            }
+            if (YOUTUBE_AD_REGEX.containsMatchIn(label)) {
                 return@mapNotNull null
             }
             val rect = try {
@@ -563,13 +589,23 @@ class DakshAccessibilityService : AccessibilityService() {
             }
             if (rect.top < topCutoff || rect.bottom > bottomCutoff) return@mapNotNull null
             if (rect.width() < minCardWidth || rect.height() < minCardHeight) return@mapNotNull null
-            node to rect
+
+            val tokenHits = queryTokens.count { label.contains(it) }
+            val looksLikeVideo = YOUTUBE_VIDEO_HINT_TOKENS.any { label.contains(it) } ||
+                shortId.contains("video") ||
+                shortId.contains("thumbnail") ||
+                shortId.contains("title")
+            val score = (tokenHits * 25) +
+                (if (looksLikeVideo) 40 else 0) +
+                (if (rect.width() >= (displayWidth * 0.65f).toInt()) 15 else 0)
+            Triple(node, rect, score)
         }.sortedWith(
-            compareBy<Pair<AccessibilityNodeInfo, Rect>> { it.second.top }
+            compareByDescending<Triple<AccessibilityNodeInfo, Rect, Int>> { it.third }
+                .thenBy { it.second.top }
                 .thenByDescending { it.second.width() * it.second.height() },
         )
 
-        for ((node, _) in rankedCards) {
+        for ((node, _, _) in rankedCards) {
             val res = clickNodeHierarchy(node)
             if (res == RESULT_CLICKED || res == RESULT_BLOCKED_SENSITIVE) {
                 return res
@@ -578,8 +614,11 @@ class DakshAccessibilityService : AccessibilityService() {
         return RESULT_NOT_FOUND
     }
 
+    fun clickNodeDirect(node: AccessibilityNodeInfo): String = clickNodeHierarchy(node)
+
     private fun clickNodeHierarchy(node: AccessibilityNodeInfo): String {
         return try {
+            if (isCurrentScreenSensitive()) return RESULT_BLOCKED_SENSITIVE
             if (!node.refresh()) return RESULT_NOT_FOUND
             if (isSensitiveNode(node)) return RESULT_BLOCKED_SENSITIVE
             var candidate: AccessibilityNodeInfo? = node
@@ -588,15 +627,28 @@ class DakshAccessibilityService : AccessibilityService() {
                 if (isSensitiveNode(candidate)) return RESULT_BLOCKED_SENSITIVE
                 if (candidate.isClickable) {
                     val ok = candidate.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    return if (ok) RESULT_CLICKED else RESULT_FAILED
+                    if (ok) return RESULT_CLICKED
+                    break
                 }
                 candidate = candidate.parent
                 depth += 1
             }
             val fallback = node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            if (fallback) RESULT_CLICKED else RESULT_FAILED
+            if (fallback) return RESULT_CLICKED
+            if (tapNodeBoundsCenter(node)) RESULT_CLICKED else RESULT_FAILED
         } catch (_: Exception) {
             RESULT_FAILED
+        }
+    }
+
+    private fun tapNodeBoundsCenter(node: AccessibilityNodeInfo): Boolean {
+        return try {
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            if (rect.isEmpty || rect.width() < 8 || rect.height() < 8) return false
+            dispatchTapGesture(rect.exactCenterX(), rect.exactCenterY(), durationMs = 55L)
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -744,6 +796,7 @@ class DakshAccessibilityService : AccessibilityService() {
     }
 
     fun scroll(direction: String): Boolean {
+        if (isCurrentScreenSensitive()) return false
         val root = rootInActiveWindow ?: return false
         val scrollAction = when (direction.trim().uppercase()) {
             "UP" -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
@@ -1155,7 +1208,9 @@ class DakshAccessibilityService : AccessibilityService() {
             if (label.isNotBlank() || desc.isNotBlank() || id.isNotBlank()) {
                 val idx = nodes.size
                 nodes.add(node)
+                val shortClass = node.className?.toString()?.substringAfterLast('.').orEmpty()
                 val parts = mutableListOf("$idx:")
+                if (shortClass.isNotBlank()) parts.add("cls=$shortClass")
                 if (label.isNotBlank()) parts.add("text='${label.take(40)}'")
                 if (desc.isNotBlank() && !desc.equals(label, ignoreCase = true)) parts.add("desc='${desc.take(40)}'")
                 if (id.isNotBlank()) parts.add("id=$id")
@@ -1180,6 +1235,10 @@ class DakshAccessibilityService : AccessibilityService() {
 
     fun clickDirectNodeSafe(node: AccessibilityNodeInfo): String {
         return try {
+            if (isCurrentScreenSensitive()) {
+                lastClickStatus = RESULT_BLOCKED_SENSITIVE
+                return RESULT_BLOCKED_SENSITIVE
+            }
             if (!node.refresh()) return RESULT_NOT_FOUND
             if (isSensitiveNode(node)) {
                 lastClickStatus = RESULT_BLOCKED_SENSITIVE
@@ -1194,21 +1253,83 @@ class DakshAccessibilityService : AccessibilityService() {
                 }
                 if (candidate.isClickable) {
                     val ok = candidate.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    val status = if (ok) RESULT_CLICKED else RESULT_FAILED
-                    lastClickStatus = status
-                    return status
+                    if (ok) {
+                        lastClickStatus = RESULT_CLICKED
+                        return RESULT_CLICKED
+                    }
+                    break
                 }
                 candidate = candidate.parent
                 depth += 1
             }
             val ok = node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            val status = if (ok) RESULT_CLICKED else RESULT_FAILED
+            val status = if (ok || tapNodeBoundsCenter(node)) RESULT_CLICKED else RESULT_FAILED
             lastClickStatus = status
             status
         } catch (_: Exception) {
             lastClickStatus = RESULT_FAILED
             RESULT_FAILED
         }
+    }
+
+    /**
+     * Screen-level strict safety blocklist check. Returns true if the foreground app is a
+     * UPI/banking/payment app or if the visible screen shows a PIN/OTP/password entry prompt.
+     */
+    fun isCurrentScreenSensitive(): Boolean = getSensitiveBlockReason() != null
+
+    fun getSensitiveBlockReason(): String? {
+        val root = rootInActiveWindow ?: return null
+        val pkg = root.packageName?.toString().orEmpty()
+        if (isBlockedFinancialPackage(pkg)) {
+            return "FINANCIAL_APP:$pkg"
+        }
+        var foundReason: String? = null
+        var inspected = 0
+        fun scan(node: AccessibilityNodeInfo?) {
+            if (node == null || foundReason != null || inspected >= 120) return
+            inspected += 1
+            val visible = try {
+                node.isVisibleToUser
+            } catch (_: Exception) {
+                false
+            }
+            if (visible) {
+                if (node.isPassword && (node.isEditable || isEditTextClass(node))) {
+                    foundReason = "PASSWORD_FIELD"
+                    return
+                }
+                val txt = buildString {
+                    append(node.text?.toString().orEmpty())
+                    append(' ')
+                    append(node.contentDescription?.toString().orEmpty())
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        append(' ')
+                        append(node.hintText?.toString().orEmpty())
+                    }
+                }
+                if (isSensitiveScreenPrompt(txt)) {
+                    foundReason = "PIN_OTP_PAYMENT_SCREEN"
+                    return
+                }
+            }
+            val count = try {
+                node.childCount
+            } catch (_: Exception) {
+                0
+            }
+            for (i in 0 until count) {
+                if (foundReason != null || inspected >= 120) return
+                val child = try {
+                    node.getChild(i)
+                } catch (_: Exception) {
+                    null
+                }
+                scan(child)
+            }
+        }
+        scan(root)
+        return foundReason
     }
 
     private fun isSensitiveNode(node: AccessibilityNodeInfo): Boolean {
@@ -1293,13 +1414,21 @@ class DakshAccessibilityService : AccessibilityService() {
             node.isEditable || isEditTextClass(node) -> "EDIT"
             else -> "BTN"
         }
+        val shortClass = node.className?.toString()?.substringAfterLast('.').orEmpty()
         val label = extractLabel(node)
+        val desc = node.contentDescription?.toString()?.trim()?.replace(Regex("\\s+"), " ").orEmpty()
         val shortId = extractShortId(node)
         val parts = mutableListOf<String>()
         parts.add("[$index]")
         parts.add(typeTag)
+        if (shortClass.isNotBlank()) {
+            parts.add("cls=$shortClass")
+        }
         if (label.isNotBlank()) {
             parts.add("'$label'")
+        }
+        if (desc.isNotBlank() && !desc.equals(label, ignoreCase = true)) {
+            parts.add("desc='${desc.take(40)}'")
         }
         if (shortId.isNotBlank()) {
             parts.add("id=$shortId")
@@ -1368,25 +1497,153 @@ class DakshAccessibilityService : AccessibilityService() {
         private const val MAX_DUMP_NODES = 40
         private const val MAX_INFO_SNIPPETS = 12
 
+        private val BLOCKED_FINANCIAL_PACKAGES = setOf(
+            "com.phonepe.app",
+            "com.phonepe.app.business",
+            "com.google.android.apps.nbu.paisa.user",
+            "com.google.android.apps.nbu.paisa.merchant",
+            "net.one97.paytm",
+            "com.paytm.business",
+            "com.paytmmall",
+            "in.org.npci.upiapp",
+            "com.naviapp",
+            "in.amazon.mshop.android.shopping.pay",
+            "com.dreamplug.androidapp", // CRED
+            "com.mobikwik_new",
+            "com.freecharge.android",
+            "com.bharatpe.app",
+            "indwin.c3.shareapp", // Slice
+            "money.jupiter",
+            "com.epifi.paisa",
+            "com.nextbillion.groww",
+            "com.zerodha.kite3",
+            "in.upstox.app",
+            "com.msf.angelmobile",
+            "com.sbi.lotusintouch",
+            "com.sbi.sbifreedomplus",
+            "com.snapwork.hdfc",
+            "com.csam.icici.bank.imobile",
+            "com.axis.mobile",
+            "com.msf.kbank.mobile",
+            "com.version1", // PNB One
+            "com.bankofbaroda.mconnect",
+            "com.canarabank.mobility",
+            "com.infrasoft.uboi",
+            "com.idfcfirstbank.optimus",
+            "com.ifs.banking.fiid1109",
+            "com.yesbank",
+            "com.bandhan.mbandhan",
+            "com.fedmobile",
+            "com.myairtelapp.bank",
+            "com.jio.myjio.jiopay",
+        )
+
+        private val BLOCKED_FINANCIAL_PKG_TOKENS = listOf(
+            "phonepe",
+            "paytm",
+            "bhim",
+            "npci",
+            "nbu.paisa",
+            "gpay",
+            "naviapp",
+            "netbanking",
+            "upiapp",
+            "mobilebanking",
+            "sbiyono",
+            "lotusintouch",
+            "hdfc",
+            "icici",
+            "axisbank",
+            "kotak",
+            "canarabank",
+            "bankofbaroda",
+            "bobworld",
+            "idfcfirstbank",
+            "indusind",
+            "yesbank",
+            "bandhanbank",
+            "fedmobile",
+            "pnbone",
+            "jiopay",
+        )
+
+        private val BLOCKED_FINANCIAL_APP_NAMES = listOf(
+            "phonepe", "phone pe", "फोनपे", "फोन पे",
+            "gpay", "g pay", "google pay", "googlepay", "जीपे", "गूगल पे",
+            "paytm", "pay tm", "पेटीएम",
+            "bhim", "bhim upi", "भीम",
+            "navi", "navi upi", "नावी",
+            "cred", "क्रेड",
+            "mobikwik", "freecharge", "bharatpe", "amazon pay",
+            "yono", "sbi yono", "योनो", "hdfc", "icici", "axis mobile",
+            "kotak", "pnb one", "bob world", "canara", "imobile",
+            "net banking", "netbanking", "upi app", "bank app", "बैंक ऐप", "बैंकिंग",
+        )
+
+        fun isBlockedFinancialPackage(packageName: String): Boolean {
+            val lower = packageName.trim().lowercase()
+            if (lower.isEmpty()) return false
+            if (lower in BLOCKED_FINANCIAL_PACKAGES) return true
+            if (BLOCKED_FINANCIAL_PKG_TOKENS.any { lower.contains(it) }) return true
+            if (Regex("""(?:\.|\b)(?:upi|bank|banking|wallet|paisa)(?:\.|\b)""").containsMatchIn(lower)) {
+                return true
+            }
+            return false
+        }
+
+        fun isBlockedFinancialAppName(rawName: String): Boolean {
+            val lower = rawName.trim().lowercase()
+            if (lower.isEmpty()) return false
+            return BLOCKED_FINANCIAL_APP_NAMES.any { lower.contains(it) }
+        }
+
         private val SENSITIVE_KEYWORDS = listOf(
-            // 1. Passwords & logins
+            // 1. Passwords, logins & verification codes
             "password",
             "pass word",
+            "passcode",
+            "one time password",
+            "enter otp",
+            "verify otp",
+            "verification code",
             "पासवर्ड",
-            // 2. Money / Payments / UPI
+            "ओटीपी",
+            "कोड डालें",
+            // 2. Money / Payments / UPI / Banking
             "upi pin",
             "enter pin",
             "enter upi pin",
-            "mpin",
+            "enter mpin",
             "bank pin",
             "atm pin",
             "payment pin",
+            "card number",
+            "expiry date",
             "pay now",
+            "make payment",
+            "proceed to pay",
+            "proceed to checkout",
+            "place order",
             "send money",
-            "transfer",
+            "transfer money",
+            "fund transfer",
+            "bank transfer",
+            "net banking",
+            "debit card",
+            "credit card",
+            "phonepe",
+            "google pay",
+            "gpay",
+            "paytm",
+            "bhim",
             "पैसे भेजें",
             "पेमेंट करें",
+            "पेमेंट",
+            "भुगतान",
             "पिन डालें",
+            "ट्रांसफर",
+            "यूपीआई",
+            "ऑर्डर करें",
             // 3. Deleting personal media or critical data
             "delete photo",
             "delete video",
@@ -1400,7 +1657,12 @@ class DakshAccessibilityService : AccessibilityService() {
         )
 
         private val SENSITIVE_WORD_REGEX = Regex(
-            """\b(?:password|mpin|uninstall)\b""",
+            """\b(?:password|passcode|otp|cvv|mpin|tpin|upi|pin|pay|transfer|bhim|gpay|paytm|phonepe|uninstall)\b""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        private val SENSITIVE_SCREEN_PROMPT_REGEX = Regex(
+            """(?:\b(?:enter\s+otp|verify\s+otp|enter\s+upi\s+pin|enter\s+mpin|enter\s+pin|upi\s+pin|one\s+time\s+password|enter\s+cvv|card\s+number)\b|ओटीपी\s*डालें|पिन\s*डालें|यूपीआई\s*पिन|पेमेंट\s*पिन)""",
             RegexOption.IGNORE_CASE,
         )
 
@@ -1413,19 +1675,36 @@ class DakshAccessibilityService : AccessibilityService() {
             return SENSITIVE_WORD_REGEX.containsMatchIn(lower)
         }
 
+        fun isSensitiveScreenPrompt(raw: String): Boolean {
+            if (raw.isBlank()) return false
+            return SENSITIVE_SCREEN_PROMPT_REGEX.containsMatchIn(raw)
+        }
+
         private val CHROME_SKIP_TOKENS = listOf(
             "navigate up", "back", "search", "menu", "more options", "share",
             "home", "subscriptions", "shorts", "profile", "account", "notifications",
             "खोज", "सर्च", "वापस", "मेनू", "शेयर", "होम",
         )
 
-        private val YOUTUBE_SKIP_TOKENS = listOf(
-            "navigate up", "back", "search", "voice search", "microphone", "cast",
-            "menu", "more options", "action menu", "overflow", "filter", "chip",
-            "sort", "clear", "subscribe", "save to", "watch later", "share",
-            "home", "subscriptions", "library", "you", "account", "profile",
-            "notifications", "shorts", "sponsored", "ad ", "promoted",
+        private val YOUTUBE_SKIP_EXACT = setOf(
+            "home", "you", "library", "subscriptions", "shorts", "search", "voice search",
+            "navigate up", "back", "more options", "action menu", "subscribe", "subscribed",
+            "clear", "filter", "sort", "cast", "menu", "notifications", "account", "profile",
             "खोज", "सर्च", "वापस", "मेनू", "शेयर", "होम", "फिल्टर", "सब्सक्राइब",
+        )
+
+        private val YOUTUBE_SKIP_SUBSTRINGS = listOf(
+            "navigate up", "voice search", "microphone", "action menu", "more options",
+            "overflow", "save to", "watch later", "sponsored", "promoted", "filter chip",
+            "clear search", "search youtube",
+        )
+
+        private val YOUTUBE_AD_REGEX = Regex("\\b(ad|ads|sponsored|promoted)\\b", RegexOption.IGNORE_CASE)
+
+        private val YOUTUBE_VIDEO_HINT_TOKENS = listOf(
+            "views", "ago", "minute", "minutes", "second", "seconds", "hour", "hours",
+            "live", "watch", "official", "full movie", "full video", "film",
+            "मिनट", "घंटे", "बार देखा गया", "पहले", "फिल्म", "वीडियो",
         )
 
         @Volatile

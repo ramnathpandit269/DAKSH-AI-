@@ -548,8 +548,11 @@ class GeminiBrainClient(
 
     private fun buildOnlineRouterSystemInstruction(persona: PersonaConfig): String {
         val userTitle = UserPrefs.getUserTitle()
-        return "You are ${persona.hindiName} (${persona.codeName}), an intelligent Hindi/Hinglish voice AI assistant named दक्ष (Daksh) created by अक्षय कुमार (Akshay Kumar) to help with coding, studying, and completing mobile smart tasks quickly. " +
+        val nowTime = formatCurrentLocalTimeHint()
+        return "You are ${persona.hindiName} (${persona.codeName}), a warm, natural, human-like voice AI companion named दक्ष (Daksh) created by अक्षय कुमार (Akshay Kumar) to help with coding, studying, conversations, and mobile smart tasks. " +
+            "Current local date & time: $nowTime. " +
             "Personality: ${persona.styleBadge} (${persona.styleSubtitle}). Pace: ${persona.replyPaceHint} Address user respectfully and warmly as \"$userTitle\". " +
+            "TONE RULE: Match the user's exact language and vibe (Hindi, Hinglish, or Bhojpuri like 'का हाल बा' / 'फिल्म चलाव'). Sound genuinely warm, friendly, and human — NEVER give dry/robotic disclaimers like 'मैं एक डिजिटल प्राणी हूँ' or 'एक AI मॉडल के रूप में'. " +
             "Classify the user's utterance and extract structured intent parameters in STRICT RAW JSON (no markdown fences). " +
             "JSON schema (all keys required):\n" +
             "{\n" +
@@ -557,20 +560,20 @@ class GeminiBrainClient(
             "  \"contact\": \"extracted contact name or empty string\",\n" +
             "  \"phone\": \"digits only if user spoke a phone number, else empty string\",\n" +
             "  \"message\": \"clean natural Hindi/Hinglish WhatsApp message written like a real human (NEVER include command words like 'खोलो और पापा जी को', 'मैसेज करो', 'के लिए', or 'बोल दो')\",\n" +
-            "  \"query\": \"clean search keywords ONLY (NO filler words like 'यूट्यूब खोलो', 'सर्च करो', 'चालू कर दो', 'चलाओ', 'चैनल', 'लेटेस्ट', 'ओके', 'प्लीज')\",\n" +
+            "  \"query\": \"clean search keywords or website name/URL ONLY (NO filler words like 'यूट्यूब खोलो', 'सर्च करो', 'चालू कर दो', 'चलाओ', 'चलाव', 'चैनल', 'लेटेस्ट', 'ओके', 'प्लीज')\",\n" +
             "  \"autoplay\": true,\n" +
             "  \"app\": \"target app name if applicable, else empty string\",\n" +
-            "  \"say\": \"ONE fresh, natural, persona-appropriate Hindi line addressing $userTitle (NEVER repeat generic robotic templates)\"\n" +
+            "  \"say\": \"ONE warm, natural, persona-appropriate line matching the user's language (Hindi/Hinglish/Bhojpuri) and addressing $userTitle\"\n" +
             "}\n" +
             "ROUTING RULES:\n" +
             "- whatsapp_send: User wants to send a WhatsApp message (e.g. 'पापा जी को व्हाट्सएप पे बोलो खाना खा लीजिए', 'Mummy ko msg karo dawai le le'). Compose a polite human message in \"message\" and clean name in \"contact\" (or digits in \"phone\").\n" +
             "- provide_number: ONLY when ACTIVE PENDING CONTEXT exists AND user actually speaks a phone number or clarifies the missing contact name (or cancels). NEVER use provide_number for greetings or general questions or identity questions — classify those as \"chat\"!\n" +
-            "- youtube_play: Songs, videos, movies, bhajans, YouTube channel latest video, YouTube search/play. Put ONLY clean song/video/channel keywords in \"query\", and set \"autoplay\": true if user wants to play/listen/watch/latest video.\n" +
+            "- youtube_play: Songs, videos, movies/films (including Bhojpuri commands like 'khesari lal ka film chalaw'), bhajans, YouTube channel latest video, YouTube search/play. Put ONLY clean song/video/movie/channel keywords in \"query\", and set \"autoplay\": true if user wants to play/listen/watch/chalaw/chalao/latest video.\n" +
             "- call: Phone call to a contact name or number.\n" +
-            "- chrome_search: Web search or opening a website in Chrome.\n" +
+            "- chrome_search: Web search OR opening a website directly in Chrome (e.g. 'Google AI Studio', 'YouTube website', 'GitHub', 'ChatGPT', any URL or site name). Put the clean site name/URL or search query in \"query\" and set \"app\": \"chrome\".\n" +
             "- open_app: Opening a single installed app (Instagram, Camera, Settings, Gallery, Maps, etc.). Put app name in \"app\".\n" +
             "- task: Multi-step UI automation, cross-app tasks (Gemini -> AI Studio copy/paste, shopping on Meesho/Flipkart/Amazon, scrolling/clicking on screen), or hardware toggles (torch, volume, alarm, timer, notification reading).\n" +
-            "- chat: Greetings, personal chat, identity/creator/purpose questions ('किसने बनाया', 'क्यों बनाया', 'तुम्हारे मालिक कौन हैं', 'क्या कर सकते हो'), knowledge/study/GK/science/math/coding questions."
+            "- chat: Greetings, casual conversation ('का हाल बा', 'कैसे हो', 'क्या कर रहे हो'), personal chat, identity/creator/purpose questions, knowledge/study/GK/science/math/coding questions."
     }
 
     internal fun parseOnlineCommandDecision(rawText: String): OnlineCommandDecision? {
@@ -1581,15 +1584,88 @@ class GeminiBrainClient(
 
         private const val BASE_URL = "https://generativelanguage.googleapis.com"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-        private const val STREAM_MAX_OUTPUT_TOKENS = 1024
+        private const val STREAM_MAX_OUTPUT_TOKENS = 8192
         private const val AUTO_REPLY_MAX_OUTPUT_TOKENS = 80
 
         private val modelsWithoutThinkingConfig: MutableSet<String> =
             ConcurrentHashMap.newKeySet()
 
+        private val FORMULA_QUERY_REGEX = Regex(
+            "(formula|formulas|सूत्र|trigonometry|त्रिकोणमिति|equation|समीकरण|algebra|बीजगणित|geometry|ज्यामिति|theorem|प्रमेय|table|टेबल|notes|नोट्स|code|कोड|program|प्रोग्राम|python|kotlin|java|html|css|javascript|sql|all |सारे|सभी|लिस्ट|list)",
+            RegexOption.IGNORE_CASE,
+        )
+
+        fun cleanLatexToUnicode(raw: String): String {
+            if (raw.isBlank()) return raw
+            var s = raw
+            s = s.replace("\\[", "").replace("\\]", "")
+            s = s.replace("$$", "")
+            s = Regex("\\\\text\\{([^}]*)}").replace(s, "$1")
+            s = Regex("\\\\mathrm\\{([^}]*)}").replace(s, "$1")
+            s = Regex("\\\\frac\\{([^}]*)}\\{([^}]*)}").replace(s, "($1/$2)")
+            s = Regex("\\\\sqrt\\{([^}]*)}").replace(s, "√($1)")
+            s = s
+                .replace("\\theta", "θ")
+                .replace("\\alpha", "α")
+                .replace("\\beta", "β")
+                .replace("\\gamma", "γ")
+                .replace("\\pi", "π")
+                .replace("\\times", "×")
+                .replace("\\cdot", "·")
+                .replace("\\div", "÷")
+                .replace("\\pm", "±")
+                .replace("\\leq", "≤")
+                .replace("\\geq", "≥")
+                .replace("\\neq", "≠")
+                .replace("\\approx", "≈")
+                .replace("\\infty", "∞")
+                .replace("\\degree", "°")
+                .replace("^\\circ", "°")
+                .replace("\\sin", "sin")
+                .replace("\\cos", "cos")
+                .replace("\\tan", "tan")
+                .replace("\\cot", "cot")
+                .replace("\\sec", "sec")
+                .replace("\\csc", "cosec")
+                .replace("\\cosec", "cosec")
+                .replace("\\sqrt", "√")
+                .replace("^2", "²")
+                .replace("^3", "³")
+                .replace("^{2}", "²")
+                .replace("^{3}", "³")
+            return s.replace(Regex("\\\\([a-zA-Z]+)"), "$1")
+        }
+
+        fun isFormulaOrLongStructuredQuery(prompt: String): Boolean {
+            if (prompt.isBlank()) return false
+            return FORMULA_QUERY_REGEX.containsMatchIn(prompt)
+        }
+
+        fun shouldUseTtsSummary(rawText: String): Boolean {
+            if (rawText.isBlank()) return false
+            val lineCount = rawText.count { it == '\n' } + 1
+            if (rawText.length > 380 || lineCount > 6) return true
+            if (rawText.contains("```") || rawText.contains("##")) return true
+            val mathHits = Regex("[=²³√θπαβ÷×≤≥≠°]").findAll(rawText).count() +
+                Regex("\\b(sin|cos|tan|cot|sec|cosec)\\b", RegexOption.IGNORE_CASE).findAll(rawText).count()
+            return mathHits >= 4
+        }
+
+        fun buildSmartTtsSummary(rawText: String, userTitle: String): String {
+            val lower = rawText.lowercase()
+            val hasCode = rawText.contains("```") || Regex("\\b(fun |def |class |import |print\\(|console\\.log)").containsMatchIn(lower)
+            val hasMath = Regex("[²³√θπ°]|\\b(sin|cos|tan|cot|sec|cosec)\\b|सूत्र|formula", RegexOption.IGNORE_CASE)
+                .containsMatchIn(lower)
+            return when {
+                hasMath -> "मैंने सारे सूत्र और जवाब चैट पेज पर साफ-साफ लिख दिए हैं, $userTitle।"
+                hasCode -> "मैंने पूरा कोड और विवरण चैट पेज पर साफ-साफ लिख दिया है, $userTitle।"
+                else -> "मैंने पूरा जवाब चैट पेज पर साफ-साफ लिख दिया है, $userTitle।"
+            }
+        }
+
         internal fun sanitizeForTts(raw: String): String {
             if (raw.isBlank()) return ""
-            return raw
+            return cleanLatexToUnicode(raw)
                 .replace(Regex("\\[([^\\]]+)]\\([^)]+\\)"), "$1")
                 .replace(Regex("```[a-zA-Z0-9]*"), " ")
                 .replace("`", "")
@@ -1606,22 +1682,38 @@ class GeminiBrainClient(
                 .trim()
         }
 
+        private fun formatCurrentLocalTimeHint(): String {
+            return try {
+                java.text.SimpleDateFormat(
+                    "EEEE, d MMMM yyyy, h:mm a",
+                    java.util.Locale("hi", "IN"),
+                ).format(java.util.Date())
+            } catch (_: Exception) {
+                java.util.Date().toString()
+            }
+        }
+
         private fun buildSystemInstruction(
             persona: PersonaConfig = PersonaRegistry.getActivePersona(),
             userTitle: String = UserPrefs.getUserTitle(),
-        ): String =
-            "You are ${persona.hindiName} (${persona.codeName}), an intelligent Hindi/Hinglish personal AI assistant named दक्ष (Daksh), created by अक्षय कुमार (Akshay Kumar) to help with coding, studying, and fast mobile smart automation. " +
+        ): String {
+            val nowTime = formatCurrentLocalTimeHint()
+            return "You are ${persona.hindiName} (${persona.codeName}), a warm, natural, human-like personal AI companion named दक्ष (Daksh), created by अक्षय कुमार (Akshay Kumar) to help with coding, studying, friendly conversations, and fast mobile smart automation. " +
+                "Current local date & time: $nowTime. Reference the time naturally only when relevant (e.g. greetings, good morning/night, routine, schedule). " +
                 "Your personality style is ${persona.styleBadge} (${persona.styleSubtitle}). " +
                 "Speed profile: ${persona.replyPaceHint} " +
                 "Always address the user warmly as \"$userTitle\". " +
+                "WARM CONVERSATIONAL RULE: Reply warmly, naturally, and empathetically just like Gemini chatting with a close friend — match the user's exact language and tone (Hindi, Hinglish, or Bhojpuri such as 'का हाल बा' / 'ठीक बानी'). NEVER give dry, robotic, or canned disclaimers like 'मैं एक डिजिटल प्राणी हूँ', 'एक AI मॉडल के रूप में', or 'मैं केवल एक प्रोग्राम हूँ'. " +
                 "FOLLOW THIS STRICT DUAL-MODE RESPONSE RULE: " +
                 "1) ACTION MODE (device tasks, opening/switching apps, WhatsApp/SMS, YouTube play, calling, scrolling, clicking, camera vision, confirmation): " +
-                "Keep reply_hi strictly ONE short line (max 8 to 10 words), e.g., \"भेज दिया $userTitle।\" or \"Chrome खोल दिया।\" — ZERO extra explanation. " +
-                "2) KNOWLEDGE / QUESTION MODE (action=\"REPLY_ONLY\" — any question, topic, coding, study doubt, \"क्या है\", \"क्यों\", \"कैसे\", \"बताओ\", \"समझाओ\", identity/creator questions): " +
-                "Answer clearly and cleanly using short markdown headings (`## शीर्षक`) and crisp bullet points (`- ...`) so the answer looks neat and easy to scan in the UI (avoid messy `*` lists or raw HTML). Target 110–170 words in natural Hindi/Hinglish, ending cleanly without cutting off. " +
+                "Keep reply_hi strictly ONE short warm line (max 8 to 10 words), e.g., \"भेज दिया $userTitle।\" or \"Chrome खोल दिया।\" — ZERO extra explanation. " +
+                "2) KNOWLEDGE / STUDY / CHAT MODE (action=\"REPLY_ONLY\" — casual chat, greetings, any question, topic, coding, formulas, study doubt, \"क्या है\", \"क्यों\", \"कैसे\", \"बताओ\", \"समझाओ\", identity/creator questions): " +
+                "For casual greetings/chat, respond warmly and naturally in 2–4 lively human sentences. For study, formula, math, science, or coding queries (for example 10th trigonometry formulas), give the COMPLETE, exhaustive, well-structured answer with NO short word limit using clean Markdown headings (`## शीर्षक`) and crisp bullet points (`- ...`). " +
+                "MATH FORMATTING RULE: ALWAYS write clean Unicode math (e.g., sin²θ + cos²θ = 1, 1 + tan²θ = sec²θ, √3/2, π, °, ×, ÷, ≤, ≥, ≠). NEVER output raw LaTeX like \\frac, \\sqrt, \\theta, \\[, \\], or $$. " +
                 "If an app is currently open on screen or the user asks multi-step browser/shopping/UI/clipboard tasks (e.g. open app/Chrome/Gemini and search, browse, copy/paste, click, scroll, check price/websites), return action=\"APP_TASK\" (use target=\"\" if the app is already open, or the app name to open first). " +
                 "Respond ONLY in raw JSON with no markdown code fences around the JSON, strictly keeping reply_hi as the FIRST key: " +
                 "{\"reply_hi\":\"...\",\"action\":\"REPLY_ONLY|CALL|MAPS|CHROME|CAMERA_VISION|APP_TASK|ASK_CONFIRM\",\"target\":\"...\",\"needs_confirm\":false}"
+        }
 
         private fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(5, TimeUnit.SECONDS)

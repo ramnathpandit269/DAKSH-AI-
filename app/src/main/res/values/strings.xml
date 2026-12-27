@@ -76,6 +76,7 @@
     <string name="recent_task_empty">No autonomous tasks logged yet.</string>
     <string name="task_step_badge">STEP %1$d</string>
     <string name="nav_home">दक्ष</string>
+    <string name="nav_chat">चैट</string>
     <string name="nav_agent">एजेंट</string>
     <string name="nav_tasks">हिस्ट्री</string>
     <string name="nav_settings">सेटिंग्स</string>
@@ -146,4 +147,12 @@
     <string name="whatsapp_confirm_send_label">भेजने से पहले पूछें (Confirm Before Send)</string>
     <string name="whatsapp_confirm_send_desc">Toggle WhatsApp confirm before send</string>
     <string name="whatsapp_confirm_send_caption">चालू होने पर WhatsApp में मैसेज लिखकर तैयार रहेगा, अपने आप Send नहीं दबेगा।</string>
+    <string name="chat_screen_title">लाइव चैट</string>
+    <string name="chat_screen_subtitle">FULL ANSWERS &amp; LIVE TRANSCRIPT</string>
+    <string name="chat_live_empty_title">अभी कोई संदेश नहीं है</string>
+    <string name="chat_live_empty_subtitle">दक्ष से कुछ भी पूछें — सारे जवाब, सूत्र और एजेंट लॉग यहाँ साफ-साफ दिखेंगे।</string>
+    <string name="chat_clear_button">चैट साफ़ करें</string>
+    <string name="chat_copy_button">कॉपी</string>
+    <string name="chat_copied_toast">कॉपी हो गया</string>
+    <string name="chat_cleared_toast">चैट साफ़ हो गई</string>
 </resources>

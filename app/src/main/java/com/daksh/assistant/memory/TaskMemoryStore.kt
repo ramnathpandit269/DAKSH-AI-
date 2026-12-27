@@ -191,7 +191,7 @@ class TaskMemoryStore(context: Context) : SQLiteOpenHelper(
         val safeRole = if (role == ROLE_USER) ROLE_USER else ROLE_ASSISTANT
         val values = ContentValues().apply {
             put(COL_CHAT_ROLE, safeRole)
-            put(COL_CHAT_TEXT, cleaned.take(1000))
+            put(COL_CHAT_TEXT, cleaned.take(16_000))
             put(COL_CHAT_TIMESTAMP, System.currentTimeMillis())
         }
         try {
@@ -225,6 +225,15 @@ class TaskMemoryStore(context: Context) : SQLiteOpenHelper(
             }
         } catch (_: Exception) {
             emptyList()
+        }
+    }
+
+    fun clearChats() {
+        try {
+            writableDatabase.delete(TABLE_CHAT_HISTORY, null, null)
+            _chatUpdatedSeq.value = _chatUpdatedSeq.value + 1L
+        } catch (_: Exception) {
+            // Ignore cleanup failure.
         }
     }
 

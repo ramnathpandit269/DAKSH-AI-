@@ -17,9 +17,11 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.RocketLaunch
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.RocketLaunch
 import androidx.compose.material.icons.rounded.Settings
@@ -76,6 +78,12 @@ enum class DakshTab(
         unselectedIcon = Icons.Outlined.AutoAwesome,
         testTag = "nav_tab_home",
     ),
+    CHAT(
+        labelRes = R.string.nav_chat,
+        selectedIcon = Icons.Rounded.Forum,
+        unselectedIcon = Icons.Outlined.Forum,
+        testTag = "nav_tab_chat",
+    ),
     AGENT(
         labelRes = R.string.nav_agent,
         selectedIcon = Icons.Rounded.RocketLaunch,
@@ -105,6 +113,7 @@ fun DakshScreen(
     onSetPersonaVoice: (String, PersonaVoiceGender) -> Unit = { _, _ -> },
     tasks: List<TaskLogEntry>,
     chats: List<ChatHistoryEntry> = emptyList(),
+    onClearChatsClicked: () -> Unit = {},
     onToggleLiveMode: () -> Unit,
     onApiKeyChanged: (String) -> Unit,
     onToggleApiKeyVisibility: () -> Unit,
@@ -249,6 +258,14 @@ fun DakshScreen(
                             onTaskModeClicked = onStartTaskMode,
                         )
 
+                        DakshTab.CHAT -> ChatScreen(
+                            chats = chats,
+                            streamingReply = uiState.brainAction?.replyHi,
+                            isStreaming = uiState.isAskingBrain,
+                            activePersona = activePersona,
+                            onClearChatsClicked = onClearChatsClicked,
+                        )
+
                         DakshTab.AGENT -> AgentScreen(
                             timelineState = agentTimelineState,
                             inlineReplyInput = agentInlineReplyInput,
@@ -366,7 +383,7 @@ private fun DakshBottomNavBar(
                             style = MaterialTheme.typography.labelMedium.copy(
                                 fontFamily = NotoSansDevanagariFontFamily,
                                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                fontSize = 11.sp,
+                                fontSize = 10.5.sp,
                                 letterSpacing = 0.sp,
                             ),
                             maxLines = 1,
