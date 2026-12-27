@@ -44,6 +44,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -54,6 +55,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.daksh.assistant.brain.GeminiBrainClient
+import com.daksh.assistant.data.PersonaConfig
+import com.daksh.assistant.data.PersonaRegistry
 import com.daksh.assistant.ui.theme.EmeraldBorder
 import com.daksh.assistant.ui.theme.EmeraldGlowWash
 import com.daksh.assistant.ui.theme.EmeraldPrimary
@@ -74,6 +77,7 @@ import com.example.R
 @Composable
 fun HomeTabScreen(
     uiState: DakshUiState,
+    activePersona: PersonaConfig = PersonaRegistry.getActivePersona(),
     isLiveMode: Boolean,
     isTaskModeActive: Boolean = false,
     orbAmplitude: Float,
@@ -84,9 +88,12 @@ fun HomeTabScreen(
 ) {
     val orbMode = when {
         uiState.voiceError != null -> OrbMode.ERROR
-        uiState.isListening -> OrbMode.LISTENING
         uiState.isSpeaking -> OrbMode.SPEAKING
-        uiState.isAskingBrain -> OrbMode.THINKING
+        uiState.isListening -> OrbMode.LISTENING
+        uiState.isWakeBurst && uiState.cinematicOrbDance -> OrbMode.WAKE_BURST
+        uiState.isAskingBrain ||
+            uiState.brainStatus == GeminiBrainClient.STATUS_THINKING ||
+            uiState.brainStatus == GeminiBrainClient.STATUS_RETRYING -> OrbMode.THINKING
         isLiveMode -> OrbMode.LIVE
         else -> OrbMode.IDLE
     }
@@ -139,16 +146,16 @@ fun HomeTabScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        text = "दक्ष",
+                        text = activePersona.hindiName,
                         style = MaterialTheme.typography.headlineSmall.copy(
                             fontFamily = NotoSansDevanagariFontFamily,
                             fontWeight = FontWeight.Bold,
                             fontSize = 26.sp,
                         ),
-                        color = EmeraldPrimary,
+                        color = Color(activePersona.primaryColorHex),
                     )
                     Text(
-                        text = "DAKSH",
+                        text = activePersona.codeName,
                         style = MaterialTheme.typography.titleSmall.copy(
                             fontFamily = SpaceGroteskFontFamily,
                             fontWeight = FontWeight.Bold,
@@ -182,6 +189,9 @@ fun HomeTabScreen(
                 Daksh3DOrb(
                     mode = orbMode,
                     amplitude = orbAmplitude,
+                    persona = activePersona,
+                    cinematicDanceEnabled = uiState.cinematicOrbDance,
+                    lowBatteryMode = false,
                     modifier = Modifier
                         .fillMaxWidth(0.76f)
                         .widthIn(max = 290.dp)

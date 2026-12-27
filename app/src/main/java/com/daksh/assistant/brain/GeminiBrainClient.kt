@@ -2,6 +2,8 @@ package com.daksh.assistant.brain
 
 import android.util.Base64
 import com.daksh.assistant.data.GeminiModels
+import com.daksh.assistant.data.PersonaConfig
+import com.daksh.assistant.data.PersonaRegistry
 import com.daksh.assistant.data.SecurePrefsManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -31,6 +33,8 @@ class GeminiBrainClient(
     private val prefsManager: SecurePrefsManager,
     private val client: OkHttpClient = defaultHttpClient(),
 ) {
+
+    fun hasApiKey(): Boolean = prefsManager.getApiKey().trim().isNotEmpty()
 
     suspend fun askDaksh(
         userText: String,
@@ -130,6 +134,75 @@ class GeminiBrainClient(
         )
     }
 
+    suspend fun draftPersonalMessageReply(
+        appLabel: String,
+        senderName: String,
+        incomingMessage: String,
+    ): String? = withContext(Dispatchers.IO) {
+        val apiKey = prefsManager.getApiKey().trim()
+        if (apiKey.isEmpty()) return@withContext null
+
+        val systemInstructionText =
+            "You are drafting a 1-line personal reply on behalf of the user (Boss) for an incoming $appLabel message. " +
+                "Write ONLY 1 natural, polite, concise reply in Hindi or Hinglish matching the message tone (max 1-2 short sentences, no quotes, no prefix). " +
+                "STRICT SECURITY RULE: NEVER reveal, share, guess, or mention any OTP, PIN, password, CVV, bank detail, or confirm/approve any money transfer or payment. " +
+                "If the message asks for an OTP, PIN, password, or payment confirmation, politely decline and say you will check personally later."
+
+        val userPrompt =
+            "App: $appLabel\nSender: $senderName\nMessage: $incomingMessage\nReply:"
+
+        val basePayload = buildPlainTextPayloadJson(
+            systemInstructionText = systemInstructionText,
+            userText = userPrompt,
+            maxOutputTokens = AUTO_REPLY_MAX_OUTPUT_TOKENS,
+            temperature = 0.4,
+        ).toString()
+
+        val models = buildModelOrder(prefsManager.getSelectedModel())
+        var draftedReply: String? = null
+
+        for ((index, model) in models.withIndex()) {
+            val hasNext = index < models.lastIndex
+            var sameModel503Retried = false
+            while (true) {
+                when (val attempt = executePlainTextWithThinkingFallback(apiKey, model, basePayload)) {
+                    is RawAttemptResult.Success -> {
+                        draftedReply = sanitizeDraftReply(attempt.text)
+                        break
+                    }
+
+                    is RawAttemptResult.RateLimited -> {
+                        if (hasNext) {
+                            val backoffMs = BACKOFF_DELAYS_MS.getOrElse(index) { LAST_BACKOFF_MS }
+                            delay(backoffMs)
+                        }
+                        break
+                    }
+
+                    is RawAttemptResult.ServiceUnavailable -> {
+                        if (!sameModel503Retried) {
+                            sameModel503Retried = true
+                            delay(BACKOFF_DELAYS_MS[0])
+                            continue
+                        }
+                        if (hasNext) {
+                            delay(BACKOFF_DELAYS_MS.getOrElse(index) { LAST_BACKOFF_MS })
+                        }
+                        break
+                    }
+
+                    is RawAttemptResult.Timeout,
+                    is RawAttemptResult.FallbackableHttpError,
+                    -> break
+
+                    is RawAttemptResult.FatalError -> return@withContext null
+                }
+            }
+            if (!draftedReply.isNullOrBlank()) break
+        }
+        draftedReply?.takeIf { it.isNotBlank() }
+    }
+
     suspend fun askRawJson(
         systemInstructionText: String,
         userText: String,
@@ -143,37 +216,61 @@ class GeminiBrainClient(
         }
 
         val models = buildModelOrder(prefsManager.getSelectedModel())
-        val payload = buildCustomPayloadJson(systemInstructionText, userText).toString()
+        val basePayload = buildCustomPayloadJson(systemInstructionText, userText).toString()
         emitStatus(onStatus, STATUS_THINKING)
 
         var rawOutput: String? = null
         for ((index, model) in models.withIndex()) {
             val hasNext = index < models.lastIndex
-            when (val attempt = executeRawModelRequest(apiKey, model, payload)) {
-                is RawAttemptResult.Success -> {
-                    rawOutput = attempt.text
-                    break
-                }
-
-                is RawAttemptResult.RateLimited -> {
-                    if (hasNext) {
-                        val backoffMs = BACKOFF_DELAYS_MS.getOrElse(index) { LAST_BACKOFF_MS }
-                        emitStatus(onStatus, STATUS_RETRYING)
-                        delay(backoffMs)
+            var sameModel503Retried = false
+            var fatalAuthError = false
+            while (true) {
+                when (val attempt = executeRawModelWithThinkingFallback(apiKey, model, basePayload)) {
+                    is RawAttemptResult.Success -> {
+                        rawOutput = attempt.text
+                        break
                     }
-                }
 
-                is RawAttemptResult.Timeout -> {
-                    if (hasNext) {
-                        emitStatus(onStatus, STATUS_RETRYING)
+                    is RawAttemptResult.RateLimited -> {
+                        if (hasNext) {
+                            val backoffMs = BACKOFF_DELAYS_MS.getOrElse(index) { LAST_BACKOFF_MS }
+                            emitStatus(onStatus, STATUS_RETRYING)
+                            delay(backoffMs)
+                        }
+                        break
                     }
-                }
 
-                is RawAttemptResult.FatalError -> {
-                    rawOutput = null
-                    break
+                    is RawAttemptResult.ServiceUnavailable -> {
+                        if (!sameModel503Retried) {
+                            sameModel503Retried = true
+                            emitStatus(onStatus, STATUS_RETRYING)
+                            delay(BACKOFF_DELAYS_MS[0])
+                            continue
+                        }
+                        if (hasNext) {
+                            emitStatus(onStatus, STATUS_RETRYING)
+                            delay(BACKOFF_DELAYS_MS.getOrElse(index) { LAST_BACKOFF_MS })
+                        }
+                        break
+                    }
+
+                    is RawAttemptResult.Timeout,
+                    is RawAttemptResult.FallbackableHttpError,
+                    -> {
+                        if (hasNext) {
+                            emitStatus(onStatus, STATUS_RETRYING)
+                        }
+                        break
+                    }
+
+                    is RawAttemptResult.FatalError -> {
+                        rawOutput = null
+                        fatalAuthError = true
+                        break
+                    }
                 }
             }
+            if (rawOutput != null || fatalAuthError) break
         }
         emitRawResult(onResult, rawOutput)
     }
@@ -190,50 +287,84 @@ class GeminiBrainClient(
 
         for ((index, model) in models.withIndex()) {
             val hasNext = index < models.lastIndex
-            when (val attempt = executeModelRequest(apiKey, model, payloadJson)) {
-                is AttemptResult.Success -> {
-                    finalAction = attempt.action
-                    break
-                }
+            var sameModel503Retried = false
+            var shouldBreakModels = false
 
-                is AttemptResult.RateLimited -> {
-                    if (hasNext) {
-                        val backoffMs = BACKOFF_DELAYS_MS.getOrElse(index) { LAST_BACKOFF_MS }
-                        emitStatus(onStatus, STATUS_RETRYING)
-                        delay(backoffMs)
-                    } else {
+            while (true) {
+                when (val attempt = executeModelRequestWithThinkingFallback(apiKey, model, payloadJson)) {
+                    is AttemptResult.Success -> {
+                        finalAction = attempt.action
+                        shouldBreakModels = true
+                        break
+                    }
+
+                    is AttemptResult.RateLimited -> {
+                        if (hasNext) {
+                            val backoffMs = BACKOFF_DELAYS_MS.getOrElse(index) { LAST_BACKOFF_MS }
+                            emitStatus(onStatus, STATUS_RETRYING)
+                            delay(backoffMs)
+                        } else {
+                            finalAction = DakshAction(
+                                replyHi = OFFLINE_FRIENDLY_REPLY_HI,
+                                action = ACTION_REPLY_ONLY,
+                                target = "",
+                                needsConfirm = false,
+                            )
+                        }
+                        break
+                    }
+
+                    is AttemptResult.ServiceUnavailable -> {
+                        if (!sameModel503Retried) {
+                            sameModel503Retried = true
+                            emitStatus(onStatus, STATUS_RETRYING)
+                            delay(BACKOFF_DELAYS_MS[0])
+                            continue
+                        }
+                        if (hasNext) {
+                            val backoffMs = BACKOFF_DELAYS_MS.getOrElse(index) { LAST_BACKOFF_MS }
+                            emitStatus(onStatus, STATUS_RETRYING)
+                            delay(backoffMs)
+                        } else {
+                            finalAction = DakshAction(
+                                replyHi = OFFLINE_FRIENDLY_REPLY_HI,
+                                action = ACTION_REPLY_ONLY,
+                                target = "",
+                                needsConfirm = false,
+                            )
+                        }
+                        break
+                    }
+
+                    is AttemptResult.Timeout,
+                    is AttemptResult.FallbackableHttpError,
+                    -> {
+                        if (hasNext) {
+                            emitStatus(onStatus, STATUS_RETRYING)
+                        } else {
+                            finalAction = DakshAction(
+                                replyHi = OFFLINE_FRIENDLY_REPLY_HI,
+                                action = ACTION_REPLY_ONLY,
+                                target = "",
+                                needsConfirm = false,
+                            )
+                        }
+                        break
+                    }
+
+                    is AttemptResult.FatalError -> {
                         finalAction = DakshAction(
-                            replyHi = OFFLINE_FRIENDLY_REPLY_HI,
+                            replyHi = attempt.messageHi,
                             action = ACTION_REPLY_ONLY,
                             target = "",
                             needsConfirm = false,
                         )
+                        shouldBreakModels = true
+                        break
                     }
-                }
-
-                is AttemptResult.Timeout -> {
-                    if (hasNext) {
-                        emitStatus(onStatus, STATUS_RETRYING)
-                    } else {
-                        finalAction = DakshAction(
-                            replyHi = OFFLINE_FRIENDLY_REPLY_HI,
-                            action = ACTION_REPLY_ONLY,
-                            target = "",
-                            needsConfirm = false,
-                        )
-                    }
-                }
-
-                is AttemptResult.FatalError -> {
-                    finalAction = DakshAction(
-                        replyHi = attempt.messageHi,
-                        action = ACTION_REPLY_ONLY,
-                        target = attempt.errorCode?.let { "HTTP $it" }.orEmpty(),
-                        needsConfirm = false,
-                    )
-                    break
                 }
             }
+            if (shouldBreakModels) break
         }
 
         emitResult(
@@ -250,11 +381,37 @@ class GeminiBrainClient(
     internal fun buildModelOrder(savedModel: String): List<String> {
         val ordered = LinkedHashSet<String>()
         val trimmed = savedModel.trim()
-        if (trimmed.isNotEmpty() && trimmed in FALLBACK_MODELS) {
+        if (trimmed.isNotEmpty() && (trimmed in GeminiModels.supported || trimmed in GEMMA_4_FALLBACK_MODELS)) {
             ordered.add(trimmed)
         }
-        ordered.addAll(FALLBACK_MODELS)
+        ordered.add(GeminiModels.DEFAULT)
+        ordered.addAll(GEMMA_4_FALLBACK_MODELS)
         return ordered.toList()
+    }
+
+    private fun isGemma4Model(model: String): Boolean =
+        model.trim().startsWith("gemma-4", ignoreCase = true)
+
+    private fun preparePayloadForModel(
+        basePayloadJson: String,
+        model: String,
+        includeThinkingConfig: Boolean,
+    ): String {
+        if (!isGemma4Model(model)) return basePayloadJson
+        return try {
+            val root = JSONObject(basePayloadJson)
+            val genConfig = root.optJSONObject("generationConfig") ?: JSONObject().also {
+                root.put("generationConfig", it)
+            }
+            if (includeThinkingConfig) {
+                genConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", "minimal"))
+            } else {
+                genConfig.remove("thinkingConfig")
+            }
+            root.toString()
+        } catch (_: Exception) {
+            basePayloadJson
+        }
     }
 
     private suspend fun runStreamingWithFallback(
@@ -271,58 +428,91 @@ class GeminiBrainClient(
 
         for ((index, model) in models.withIndex()) {
             val hasNext = index < models.lastIndex
-            when (
-                val attempt = executeStreamingModelRequest(
+            var sameModel503Retried = false
+            var shouldBreakModels = false
+
+            while (true) {
+                val attempt = executeStreamingWithThinkingFallback(
                     apiKey = apiKey,
                     model = model,
-                    payloadJson = payloadJson,
+                    basePayloadJson = payloadJson,
                     onStreamReply = onStreamReply,
                     onSentenceChunk = onSentenceChunk,
                 )
-            ) {
-                is AttemptResult.Success -> {
-                    finalAction = attempt.action
-                    break
-                }
+                when (attempt) {
+                    is AttemptResult.Success -> {
+                        finalAction = attempt.action
+                        shouldBreakModels = true
+                        break
+                    }
 
-                is AttemptResult.RateLimited -> {
-                    if (hasNext) {
-                        val backoffMs = BACKOFF_DELAYS_MS.getOrElse(index) { LAST_BACKOFF_MS }
-                        emitStatus(onStatus, STATUS_RETRYING)
-                        delay(backoffMs)
-                    } else {
+                    is AttemptResult.RateLimited -> {
+                        if (hasNext) {
+                            val backoffMs = BACKOFF_DELAYS_MS.getOrElse(index) { LAST_BACKOFF_MS }
+                            emitStatus(onStatus, STATUS_RETRYING)
+                            delay(backoffMs)
+                        } else {
+                            finalAction = DakshAction(
+                                replyHi = OFFLINE_FRIENDLY_REPLY_HI,
+                                action = ACTION_REPLY_ONLY,
+                                target = "",
+                                needsConfirm = false,
+                            )
+                        }
+                        break
+                    }
+
+                    is AttemptResult.ServiceUnavailable -> {
+                        if (!sameModel503Retried) {
+                            sameModel503Retried = true
+                            emitStatus(onStatus, STATUS_RETRYING)
+                            delay(BACKOFF_DELAYS_MS[0])
+                            continue
+                        }
+                        if (hasNext) {
+                            val backoffMs = BACKOFF_DELAYS_MS.getOrElse(index) { LAST_BACKOFF_MS }
+                            emitStatus(onStatus, STATUS_RETRYING)
+                            delay(backoffMs)
+                        } else {
+                            finalAction = DakshAction(
+                                replyHi = OFFLINE_FRIENDLY_REPLY_HI,
+                                action = ACTION_REPLY_ONLY,
+                                target = "",
+                                needsConfirm = false,
+                            )
+                        }
+                        break
+                    }
+
+                    is AttemptResult.Timeout,
+                    is AttemptResult.FallbackableHttpError,
+                    -> {
+                        if (hasNext) {
+                            emitStatus(onStatus, STATUS_RETRYING)
+                        } else {
+                            finalAction = DakshAction(
+                                replyHi = OFFLINE_FRIENDLY_REPLY_HI,
+                                action = ACTION_REPLY_ONLY,
+                                target = "",
+                                needsConfirm = false,
+                            )
+                        }
+                        break
+                    }
+
+                    is AttemptResult.FatalError -> {
                         finalAction = DakshAction(
-                            replyHi = OFFLINE_FRIENDLY_REPLY_HI,
+                            replyHi = attempt.messageHi,
                             action = ACTION_REPLY_ONLY,
                             target = "",
                             needsConfirm = false,
                         )
+                        shouldBreakModels = true
+                        break
                     }
-                }
-
-                is AttemptResult.Timeout -> {
-                    if (hasNext) {
-                        emitStatus(onStatus, STATUS_RETRYING)
-                    } else {
-                        finalAction = DakshAction(
-                            replyHi = OFFLINE_FRIENDLY_REPLY_HI,
-                            action = ACTION_REPLY_ONLY,
-                            target = "",
-                            needsConfirm = false,
-                        )
-                    }
-                }
-
-                is AttemptResult.FatalError -> {
-                    finalAction = DakshAction(
-                        replyHi = attempt.messageHi,
-                        action = ACTION_REPLY_ONLY,
-                        target = attempt.errorCode?.let { "HTTP $it" }.orEmpty(),
-                        needsConfirm = false,
-                    )
-                    break
                 }
             }
+            if (shouldBreakModels) break
         }
 
         emitResult(
@@ -334,6 +524,46 @@ class GeminiBrainClient(
                 needsConfirm = false,
             ),
         )
+    }
+
+    private suspend fun executeStreamingWithThinkingFallback(
+        apiKey: String,
+        model: String,
+        basePayloadJson: String,
+        onStreamReply: ((String) -> Unit)?,
+        onSentenceChunk: ((sentence: String, isFirstSentence: Boolean) -> Unit)?,
+    ): AttemptResult {
+        val useThinking = isGemma4Model(model)
+        val firstPayload = preparePayloadForModel(
+            basePayloadJson = basePayloadJson,
+            model = model,
+            includeThinkingConfig = useThinking,
+        )
+        val firstAttempt = executeStreamingModelRequest(
+            apiKey = apiKey,
+            model = model,
+            payloadJson = firstPayload,
+            onStreamReply = onStreamReply,
+            onSentenceChunk = onSentenceChunk,
+        )
+        if (useThinking &&
+            firstAttempt is AttemptResult.FallbackableHttpError &&
+            firstAttempt.errorCode == HTTP_BAD_REQUEST
+        ) {
+            val cleanPayload = preparePayloadForModel(
+                basePayloadJson = basePayloadJson,
+                model = model,
+                includeThinkingConfig = false,
+            )
+            return executeStreamingModelRequest(
+                apiKey = apiKey,
+                model = model,
+                payloadJson = cleanPayload,
+                onStreamReply = onStreamReply,
+                onSentenceChunk = onSentenceChunk,
+            )
+        }
+        return firstAttempt
     }
 
     private suspend fun executeStreamingModelRequest(
@@ -359,12 +589,17 @@ class GeminiBrainClient(
             client.newCall(request).execute().use { response ->
                 when {
                     response.code == HTTP_TOO_MANY_REQUESTS -> return@withContext AttemptResult.RateLimited
+                    response.code == HTTP_SERVICE_UNAVAILABLE -> return@withContext AttemptResult.ServiceUnavailable
                     response.code == HTTP_REQUEST_TIMEOUT || response.code == HTTP_GATEWAY_TIMEOUT ->
                         return@withContext AttemptResult.Timeout
-                    !response.isSuccessful -> return@withContext AttemptResult.FatalError(
-                        errorCode = response.code,
-                        messageHi = OFFLINE_FRIENDLY_REPLY_HI,
-                    )
+                    response.code == HTTP_BAD_REQUEST || response.code == HTTP_NOT_FOUND ->
+                        return@withContext AttemptResult.FallbackableHttpError(response.code)
+                    response.code == HTTP_UNAUTHORIZED || response.code == HTTP_FORBIDDEN ->
+                        return@withContext AttemptResult.FatalError(
+                            errorCode = response.code,
+                            messageHi = OFFLINE_FRIENDLY_REPLY_HI,
+                        )
+                    !response.isSuccessful -> return@withContext AttemptResult.FallbackableHttpError(response.code)
                 }
 
                 val source = response.body?.source()
@@ -467,6 +702,32 @@ class GeminiBrainClient(
         }
     }
 
+    private suspend fun executeModelRequestWithThinkingFallback(
+        apiKey: String,
+        model: String,
+        basePayloadJson: String,
+    ): AttemptResult {
+        val useThinking = isGemma4Model(model)
+        val firstPayload = preparePayloadForModel(
+            basePayloadJson = basePayloadJson,
+            model = model,
+            includeThinkingConfig = useThinking,
+        )
+        val firstAttempt = executeModelRequest(apiKey, model, firstPayload)
+        if (useThinking &&
+            firstAttempt is AttemptResult.FallbackableHttpError &&
+            firstAttempt.errorCode == HTTP_BAD_REQUEST
+        ) {
+            val cleanPayload = preparePayloadForModel(
+                basePayloadJson = basePayloadJson,
+                model = model,
+                includeThinkingConfig = false,
+            )
+            return executeModelRequest(apiKey, model, cleanPayload)
+        }
+        return firstAttempt
+    }
+
     private suspend fun executeModelRequest(
         apiKey: String,
         model: String,
@@ -487,6 +748,7 @@ class GeminiBrainClient(
                 val rawBody = response.body?.string().orEmpty()
                 when {
                     response.code == HTTP_TOO_MANY_REQUESTS -> AttemptResult.RateLimited
+                    response.code == HTTP_SERVICE_UNAVAILABLE -> AttemptResult.ServiceUnavailable
                     response.code == HTTP_REQUEST_TIMEOUT || response.code == HTTP_GATEWAY_TIMEOUT ->
                         AttemptResult.Timeout
 
@@ -496,14 +758,17 @@ class GeminiBrainClient(
                         AttemptResult.Success(action)
                     }
 
-                    else -> {
-                        extractApiError(rawBody)
-                            .ifBlank { response.message.ifBlank { "Request failed" } }
+                    response.code == HTTP_BAD_REQUEST || response.code == HTTP_NOT_FOUND ->
+                        AttemptResult.FallbackableHttpError(response.code)
+
+                    response.code == HTTP_UNAUTHORIZED || response.code == HTTP_FORBIDDEN -> {
                         AttemptResult.FatalError(
                             errorCode = response.code,
                             messageHi = OFFLINE_FRIENDLY_REPLY_HI,
                         )
                     }
+
+                    else -> AttemptResult.FallbackableHttpError(response.code)
                 }
             }
         } catch (ce: CancellationException) {
@@ -531,7 +796,7 @@ class GeminiBrainClient(
     ): JSONObject {
         val systemInstruction = JSONObject().put(
             "parts",
-            JSONArray().put(JSONObject().put("text", SYSTEM_INSTRUCTION)),
+            JSONArray().put(JSONObject().put("text", buildSystemInstruction())),
         )
         val userContent = JSONObject()
             .put("role", "user")
@@ -547,6 +812,38 @@ class GeminiBrainClient(
             .put("contents", JSONArray().put(userContent))
             .put("generationConfig", generationConfig)
     }
+
+    private suspend fun executeRawModelWithThinkingFallback(
+        apiKey: String,
+        model: String,
+        basePayloadJson: String,
+    ): RawAttemptResult {
+        val useThinking = isGemma4Model(model)
+        val firstPayload = preparePayloadForModel(
+            basePayloadJson = basePayloadJson,
+            model = model,
+            includeThinkingConfig = useThinking,
+        )
+        val firstAttempt = executeRawModelRequest(apiKey, model, firstPayload)
+        if (useThinking &&
+            firstAttempt is RawAttemptResult.FallbackableHttpError &&
+            firstAttempt.errorCode == HTTP_BAD_REQUEST
+        ) {
+            val cleanPayload = preparePayloadForModel(
+                basePayloadJson = basePayloadJson,
+                model = model,
+                includeThinkingConfig = false,
+            )
+            return executeRawModelRequest(apiKey, model, cleanPayload)
+        }
+        return firstAttempt
+    }
+
+    private suspend fun executePlainTextWithThinkingFallback(
+        apiKey: String,
+        model: String,
+        basePayloadJson: String,
+    ): RawAttemptResult = executeRawModelWithThinkingFallback(apiKey, model, basePayloadJson)
 
     private suspend fun executeRawModelRequest(
         apiKey: String,
@@ -568,10 +865,15 @@ class GeminiBrainClient(
                 val rawBody = response.body?.string().orEmpty()
                 when {
                     response.code == HTTP_TOO_MANY_REQUESTS -> RawAttemptResult.RateLimited
+                    response.code == HTTP_SERVICE_UNAVAILABLE -> RawAttemptResult.ServiceUnavailable
                     response.code == HTTP_REQUEST_TIMEOUT || response.code == HTTP_GATEWAY_TIMEOUT ->
                         RawAttemptResult.Timeout
                     response.isSuccessful -> RawAttemptResult.Success(extractCandidateText(rawBody))
-                    else -> RawAttemptResult.FatalError
+                    response.code == HTTP_BAD_REQUEST || response.code == HTTP_NOT_FOUND ->
+                        RawAttemptResult.FallbackableHttpError(response.code)
+                    response.code == HTTP_UNAUTHORIZED || response.code == HTTP_FORBIDDEN ->
+                        RawAttemptResult.FatalError
+                    else -> RawAttemptResult.FallbackableHttpError(response.code)
                 }
             }
         } catch (ce: CancellationException) {
@@ -585,6 +887,39 @@ class GeminiBrainClient(
         } catch (_: Exception) {
             RawAttemptResult.FatalError
         }
+    }
+
+    private fun buildPlainTextPayloadJson(
+        systemInstructionText: String,
+        userText: String,
+        maxOutputTokens: Int,
+        temperature: Double,
+    ): JSONObject {
+        val systemInstruction = JSONObject().put(
+            "parts",
+            JSONArray().put(JSONObject().put("text", systemInstructionText)),
+        )
+        val userContent = JSONObject()
+            .put("role", "user")
+            .put("parts", JSONArray().put(JSONObject().put("text", userText)))
+        val generationConfig = JSONObject()
+            .put("temperature", temperature)
+            .put("maxOutputTokens", maxOutputTokens)
+
+        return JSONObject()
+            .put("system_instruction", systemInstruction)
+            .put("contents", JSONArray().put(userContent))
+            .put("generationConfig", generationConfig)
+    }
+
+    private fun sanitizeDraftReply(raw: String): String {
+        val stripped = stripCodeFences(raw)
+            .replace(Regex("""^(?:Reply|जवाब)\s*:\s*""", RegexOption.IGNORE_CASE), "")
+            .trim()
+            .trim('"', '“', '”')
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return stripped.take(180)
     }
 
     private fun buildCustomPayloadJson(systemInstructionText: String, userText: String): JSONObject {
@@ -615,14 +950,16 @@ class GeminiBrainClient(
     private sealed interface RawAttemptResult {
         data class Success(val text: String) : RawAttemptResult
         data object RateLimited : RawAttemptResult
+        data object ServiceUnavailable : RawAttemptResult
         data object Timeout : RawAttemptResult
+        data class FallbackableHttpError(val errorCode: Int) : RawAttemptResult
         data object FatalError : RawAttemptResult
     }
 
     private fun buildImagePayloadJson(prompt: String, jpegBytes: ByteArray): JSONObject {
         val systemInstruction = JSONObject().put(
             "parts",
-            JSONArray().put(JSONObject().put("text", SYSTEM_INSTRUCTION)),
+            JSONArray().put(JSONObject().put("text", buildSystemInstruction())),
         )
         val base64Data = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
         val inlineData = JSONObject()
@@ -908,7 +1245,9 @@ class GeminiBrainClient(
     private sealed interface AttemptResult {
         data class Success(val action: DakshAction) : AttemptResult
         data object RateLimited : AttemptResult
+        data object ServiceUnavailable : AttemptResult
         data object Timeout : AttemptResult
+        data class FallbackableHttpError(val errorCode: Int) : AttemptResult
         data class FatalError(val errorCode: Int?, val messageHi: String) : AttemptResult
     }
 
@@ -937,10 +1276,14 @@ class GeminiBrainClient(
             ACTION_ASK_CONFIRM,
         )
 
-        private val FALLBACK_MODELS = GeminiModels.supported
+        private val GEMMA_4_FALLBACK_MODELS = listOf(
+            "gemma-4-26b-a4b-it",
+            "gemma-4-31b-it",
+        )
         private val VISION_MODELS = listOf(
-            "gemini-3.8-flash",
-            "gemini-3.5-flash-lite",
+            GeminiModels.DEFAULT,
+            "gemma-4-26b-a4b-it",
+            "gemma-4-31b-it",
         )
         private const val DEFAULT_VISION_PROMPT =
             "सामने क्या दिख रहा है? संक्षेप में हिंदी में बताओ।"
@@ -948,20 +1291,29 @@ class GeminiBrainClient(
         private val BACKOFF_DELAYS_MS = longArrayOf(1500L, 3000L)
         private const val LAST_BACKOFF_MS = 3000L
 
+        private const val HTTP_BAD_REQUEST = 400
+        private const val HTTP_UNAUTHORIZED = 401
+        private const val HTTP_FORBIDDEN = 403
+        private const val HTTP_NOT_FOUND = 404
         private const val HTTP_REQUEST_TIMEOUT = 408
         private const val HTTP_TOO_MANY_REQUESTS = 429
+        private const val HTTP_SERVICE_UNAVAILABLE = 503
         private const val HTTP_GATEWAY_TIMEOUT = 504
 
         private const val BASE_URL = "https://generativelanguage.googleapis.com"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private const val STREAM_MAX_OUTPUT_TOKENS = 800
+        private const val AUTO_REPLY_MAX_OUTPUT_TOKENS = 80
 
-        private const val SYSTEM_INSTRUCTION =
-            "You are DAKSH (दक्ष), a sharp, respectful personal AI assistant. " +
+        private fun buildSystemInstruction(
+            persona: PersonaConfig = PersonaRegistry.getActivePersona(),
+        ): String =
+            "You are ${persona.hindiName} (${persona.codeName}), a loyal Hindi AI assistant created by Akshay Kumar Prajapati. " +
+                "Your personality style is ${persona.styleBadge} (${persona.styleSubtitle}). " +
                 "Always address the user as \"बॉस\" or \"सर\". " +
                 "For device, app, or UI action commands (CALL, MAPS, CHROME, CAMERA_VISION, APP_TASK, ASK_CONFIRM), keep reply_hi ultra-short (1 concise line). " +
                 "For study, explanation, coding, or informational questions (action=\"REPLY_ONLY\"), give a clear, complete, detailed answer in natural Hindi/Hinglish without cutting off mid-thought. " +
-                "If an app is currently open on screen or the user asks to click/type/search/open items/browse inside an app, return action=\"APP_TASK\" (use target=\"\" if the app is already open, or the app name to open first). " +
+                "If an app is currently open on screen or the user asks multi-step browser/shopping/UI tasks (e.g. open app/Chrome and search, browse, select size/color, click, scroll, check price/websites), return action=\"APP_TASK\" (use target=\"\" if the app is already open, or the app name to open first). " +
                 "Respond ONLY in raw JSON with no markdown code fences or extra text, strictly keeping reply_hi as the FIRST key: " +
                 "{\"reply_hi\":\"...\",\"action\":\"REPLY_ONLY|CALL|MAPS|CHROME|CAMERA_VISION|APP_TASK|ASK_CONFIRM\",\"target\":\"...\",\"needs_confirm\":false}"
 

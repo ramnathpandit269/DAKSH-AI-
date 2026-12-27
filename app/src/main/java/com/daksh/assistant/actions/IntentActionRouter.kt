@@ -20,6 +20,7 @@ import androidx.core.content.ContextCompat
 import com.daksh.assistant.automation.DakshAccessibilityService
 import com.daksh.assistant.brain.DakshAction
 import com.daksh.assistant.brain.GeminiBrainClient
+import com.daksh.assistant.memory.TaskMemoryStore
 import com.daksh.assistant.vision.CameraVisionHelper
 
 object IntentActionRouter {
@@ -133,6 +134,7 @@ object IntentActionRouter {
             LocalCommandParser.ACTION_GLOBAL_ACTION -> performAccessibilityGlobal(target)
             LocalCommandParser.ACTION_SET_ALARM -> handleSetAlarm(context, target)
             LocalCommandParser.ACTION_SET_TIMER -> handleSetTimer(context, target)
+            LocalCommandParser.ACTION_READ_NOTIFICATIONS -> handleReadNotifications(context)
             LocalCommandParser.ACTION_YOUTUBE_SEARCH -> return handleYouTubeSearch(
                 context = context,
                 rawTarget = target,
@@ -634,6 +636,118 @@ object IntentActionRouter {
             delayMs,
         )
     }
+
+    private fun handleReadNotifications(context: Context): String {
+        val logs = try {
+            TaskMemoryStore(context).use { store ->
+                store.getRecentNotificationLogs(limit = 5)
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+        if (logs.isEmpty()) {
+            return "अभी कोई नया पर्सनल मैसेज नहीं है बॉस।"
+        }
+        if (logs.size == 1) {
+            val item = logs[0]
+            val cleanText = item.messageText.replace(Regex("\\s+"), " ").trim()
+            val shortText = if (cleanText.length > 140) cleanText.take(140).trimEnd() + "…" else cleanText
+            return "बॉस, ${item.senderName} का ${item.appLabel} मैसेज आया है — $shortText।"
+        }
+        val itemsSummary = logs.mapIndexed { idx, item ->
+            val cleanText = item.messageText.replace(Regex("\\s+"), " ").trim()
+            val shortText = if (cleanText.length > 90) cleanText.take(90).trimEnd() + "…" else cleanText
+            "${idx + 1}. ${item.senderName} (${item.appLabel}): $shortText"
+        }.joinToString("। ")
+        return "बॉस, आपके ${logs.size} हाल के पर्सनल मैसेज हैं — $itemsSummary।"
+    }
+
+    fun fallbackWhatsAppDirectReply(
+        context: Context,
+        packageName: String,
+        senderName: String,
+        message: String,
+        sentSpeechReply: String,
+        onComplete: (handled: Boolean, speechReply: String?) -> Unit,
+    ) {
+        val isWhatsApp = packageName == WHATSAPP_PACKAGE || packageName == WHATSAPP_BUSINESS_PACKAGE
+        val cleanedMsg = message.trim()
+        if (!isWhatsApp || senderName.isBlank() || cleanedMsg.isEmpty()) {
+            onComplete(false, null)
+            return
+        }
+
+        val cleanedInputNumber = senderName.replace(Regex("[\\s\\-()]"), "")
+        val isDigits = cleanedInputNumber.matches(Regex("^\\+?\\d{7,15}$"))
+        val rawPhone = if (isDigits) {
+            cleanedInputNumber
+        } else {
+            val hasContactsPerm = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.READ_CONTACTS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasContactsPerm) {
+                onComplete(false, null)
+                return
+            }
+            lookupContactMatch(context, senderName)?.number
+        }
+
+        if (rawPhone.isNullOrBlank()) {
+            onComplete(false, null)
+            return
+        }
+
+        val normalizedDigits = normalizeIndianWhatsAppDigits(rawPhone)
+        if (normalizedDigits.length < 7) {
+            onComplete(false, null)
+            return
+        }
+
+        val waUri = Uri.parse(
+            "https://api.whatsapp.com/send?phone=$normalizedDigits&text=${Uri.encode(cleanedMsg)}",
+        )
+        val waIntent = Intent(Intent.ACTION_VIEW, waUri).apply {
+            setPackage(packageName)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        var launched = tryStartActivity(context, waIntent)
+        if (!launched && packageName != WHATSAPP_PACKAGE) {
+            val fallbackIntent = Intent(Intent.ACTION_VIEW, waUri).apply {
+                setPackage(WHATSAPP_PACKAGE)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            launched = tryStartActivity(context, fallbackIntent)
+        }
+        if (!launched) {
+            onComplete(false, null)
+            return
+        }
+
+        if (DakshAccessibilityService.instance == null) {
+            onComplete(
+                true,
+                "नोटिफिकेशन हट गया था बॉस, व्हाट्सएप पर मैसेज लिखकर खोल दिया है। कृपया Send दबा दीजिए।",
+            )
+            return
+        }
+
+        scheduleWhatsAppAutoSend(
+            displayName = senderName,
+            attempt = 1,
+            delayMs = WHATSAPP_SEND_INITIAL_DELAY_MS,
+            onAsyncReply = { asyncReply ->
+                val finalSpeech = if (asyncReply == "भेज दिया बॉस।") {
+                    sentSpeechReply
+                } else {
+                    asyncReply
+                }
+                onComplete(true, finalSpeech)
+            },
+        )
+    }
+
+    private const val WHATSAPP_BUSINESS_PACKAGE = "com.whatsapp.w4b"
 
     private fun normalizeIndianWhatsAppDigits(rawPhone: String): String {
         val digitsOnly = rawPhone.filter { it.isDigit() }

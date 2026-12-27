@@ -3,22 +3,30 @@ package com.daksh.assistant.ui
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.DashPathEffect
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RadialGradient
+import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.SweepGradient
+import android.graphics.Typeface
 import android.os.SystemClock
 import android.util.AttributeSet
 import android.view.View
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
+import com.daksh.assistant.data.PersonaConfig
+import com.daksh.assistant.data.PersonaPulseStyle
+import com.daksh.assistant.data.PersonaRegistry
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
 enum class OrbMode {
     IDLE,
+    WAKE_BURST,
     LISTENING,
     THINKING,
     SPEAKING,
@@ -33,6 +41,9 @@ class Daksh3DOrbView @JvmOverloads constructor(
 ) : View(context, attrs, defStyleAttr) {
 
     private var orbMode: OrbMode = OrbMode.IDLE
+    private var persona: PersonaConfig = PersonaRegistry.getActivePersona(context)
+    private var cinematicDanceEnabled: Boolean = PersonaRegistry.isCinematicOrbDanceEnabled(context)
+    private var lowBatteryMode: Boolean = false
     private var targetAmplitude: Float = 0f
     private var smoothedAmplitude: Float = 0f
 
@@ -40,6 +51,7 @@ class Daksh3DOrbView @JvmOverloads constructor(
     private var pitchRad: Double = 0.34
     private var lastFrameMs: Long = 0L
     private var timeSec: Double = 0.0
+    private var wakeBurstStartSec: Double = 0.0
     private var isAnimating: Boolean = false
 
     private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -59,15 +71,60 @@ class Daksh3DOrbView @JvmOverloads constructor(
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
     }
+    private val specialEffectPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.MITER
+    }
+    private val stardustPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val hudBracketPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.SQUARE
+    }
+    private val hudArcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val streakPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val eqWingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val coreLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+    }
 
-    // Cached shaders updated only when view dimensions change
+    // Reusable geometry & dash effects (zero per-frame allocation)
+    private val jaggedOuterPath = Path()
+    private val jaggedInnerPath = Path()
+    private val thunderArcPath = Path()
+    private val arcRect = RectF()
+    private val radarDashEffect = DashPathEffect(floatArrayOf(12f, 8f), 0f)
+    private val burstDashEffect = DashPathEffect(floatArrayOf(18f, 10f), 0f)
+    private val turbineDashEffect = DashPathEffect(floatArrayOf(28f, 12f, 8f, 12f), 0f)
+
+    // Precomputed warp streak angles for WAKE_BURST
+    private val warpStreakAngles = DoubleArray(24) { i -> (i * 15.0 + (i % 3) * 3.5) * PI / 180.0 }
+    private val warpStreakPhase = FloatArray(24) { i -> (i % 5) * 0.12f }
+
+    // Cached shaders rebuilt only on size/persona/mode-color change
     private var cachedWidth: Int = 0
     private var cachedHeight: Int = 0
+    private var cachedShaderModeIsError: Boolean = false
     private var sweepShader: SweepGradient? = null
+    private var thinkingSweepShader: SweepGradient? = null
+    private var haloGradient: RadialGradient? = null
+    private var coreGradient: RadialGradient? = null
 
-    // Precomputed 3D unit sphere particle lattice (zero per-frame allocation)
+    // Precomputed 3D unit sphere particle lattice
     private val particles: Array<SpherePoint> = buildFibonacciSphere(count = 132)
-    private val projectedBuffer = FloatArray(particles.size * 3) // x, y, z per particle
+    private val projectedBuffer = FloatArray(particles.size * 3)
     private val sortedIndices = IntArray(particles.size) { it }
 
     // Precomputed latitude/longitude ring unit coords
@@ -86,23 +143,39 @@ class Daksh3DOrbView @JvmOverloads constructor(
             lastFrameMs = now
             timeSec += dt
 
-            val speedMultiplier = when (orbMode) {
+            val baseSpeed = when (orbMode) {
                 OrbMode.IDLE -> 0.42
-                OrbMode.LISTENING -> 1.15
-                OrbMode.THINKING -> 1.55
-                OrbMode.SPEAKING -> 1.25
+                OrbMode.WAKE_BURST -> 2.85
+                OrbMode.LISTENING -> 1.25
+                OrbMode.THINKING -> if (cinematicDanceEnabled) 2.25 else 1.55
+                OrbMode.SPEAKING -> 1.35
                 OrbMode.LIVE -> 1.38
                 OrbMode.ERROR -> 0.65
             }
-            yawRad += dt * speedMultiplier
+            val styleSpeedFactor = when (persona.pulseStyle) {
+                PersonaPulseStyle.CALM_SMOOTH -> 1.0
+                PersonaPulseStyle.TECH_RADAR -> 1.22
+                PersonaPulseStyle.FLUID_WAVE -> 0.92
+                PersonaPulseStyle.AGGRESSIVE_JAGGED -> 1.48
+                PersonaPulseStyle.COSMIC_STARDUST -> 1.08
+                PersonaPulseStyle.EXTREME_THUNDER -> 1.62
+            }
+            yawRad += dt * baseSpeed * styleSpeedFactor
             pitchRad = 0.30 + sin(timeSec * 0.55) * 0.16
 
-            // Synthetic audio-envelope fallback when active without external RMS
             val syntheticWave = when (orbMode) {
-                OrbMode.IDLE -> (0.04 + 0.03 * sin(timeSec * 1.9)).toFloat()
+                OrbMode.IDLE -> when (persona.pulseStyle) {
+                    PersonaPulseStyle.AGGRESSIVE_JAGGED -> (0.09 + 0.07 * sin(timeSec * 9.5) + 0.03 * cos(timeSec * 21.0)).toFloat()
+                    PersonaPulseStyle.EXTREME_THUNDER -> (0.10 + 0.08 * sin(timeSec * 11.0) + 0.04 * sin(timeSec * 25.0)).toFloat()
+                    PersonaPulseStyle.TECH_RADAR -> (0.06 + 0.04 * sin(timeSec * 4.2)).toFloat()
+                    PersonaPulseStyle.FLUID_WAVE -> (0.07 + 0.05 * sin(timeSec * 2.6)).toFloat()
+                    PersonaPulseStyle.COSMIC_STARDUST -> (0.06 + 0.04 * sin(timeSec * 2.3)).toFloat()
+                    PersonaPulseStyle.CALM_SMOOTH -> (0.04 + 0.03 * sin(timeSec * 1.9)).toFloat()
+                }
+                OrbMode.WAKE_BURST -> 0.72f
                 OrbMode.LISTENING -> (0.34 + 0.24 * sin(timeSec * 9.5) + 0.12 * cos(timeSec * 14.3)).toFloat()
-                OrbMode.THINKING -> (0.24 + 0.16 * sin(timeSec * 6.2)).toFloat()
-                OrbMode.SPEAKING -> (0.42 + 0.28 * sin(timeSec * 11.4) + 0.15 * sin(timeSec * 17.8)).toFloat()
+                OrbMode.THINKING -> (0.32 + 0.18 * sin(timeSec * 7.4)).toFloat()
+                OrbMode.SPEAKING -> (0.44 + 0.28 * sin(timeSec * 11.4) + 0.16 * sin(timeSec * 17.8)).toFloat()
                 OrbMode.LIVE -> (0.36 + 0.22 * sin(timeSec * 7.8) + 0.14 * cos(timeSec * 12.6)).toFloat()
                 OrbMode.ERROR -> (0.12 + 0.08 * sin(timeSec * 8.0)).toFloat()
             }.coerceIn(0f, 1f)
@@ -117,7 +190,46 @@ class Daksh3DOrbView @JvmOverloads constructor(
 
     fun setMode(mode: OrbMode) {
         if (orbMode != mode) {
+            val wasError = orbMode == OrbMode.ERROR
+            val nowError = mode == OrbMode.ERROR
             orbMode = mode
+            if (mode == OrbMode.WAKE_BURST) {
+                wakeBurstStartSec = timeSec
+            }
+            if (wasError != nowError) {
+                rebuildCachedShaders(cachedWidth, cachedHeight)
+            }
+            invalidate()
+        }
+    }
+
+    fun triggerWakeBurst() {
+        wakeBurstStartSec = timeSec
+        if (orbMode != OrbMode.WAKE_BURST) {
+            setMode(OrbMode.WAKE_BURST)
+        } else {
+            invalidate()
+        }
+    }
+
+    fun setPersona(newPersona: PersonaConfig) {
+        if (persona != newPersona) {
+            persona = newPersona
+            rebuildCachedShaders(cachedWidth, cachedHeight)
+            invalidate()
+        }
+    }
+
+    fun setCinematicDanceEnabled(enabled: Boolean) {
+        if (cinematicDanceEnabled != enabled) {
+            cinematicDanceEnabled = enabled
+            invalidate()
+        }
+    }
+
+    fun setLowBatteryMode(lowBattery: Boolean) {
+        if (lowBatteryMode != lowBattery) {
+            lowBatteryMode = lowBattery
             invalidate()
         }
     }
@@ -161,22 +273,63 @@ class Daksh3DOrbView @JvmOverloads constructor(
         super.onSizeChanged(w, h, oldw, oldh)
         cachedWidth = w
         cachedHeight = h
-        if (w > 0 && h > 0) {
-            val cx = w / 2f
-            val cy = h / 2f
-            sweepShader = SweepGradient(
-                cx,
-                cy,
-                intArrayOf(
-                    COLOR_EMERALD,
-                    COLOR_MINT,
-                    COLOR_TEAL,
-                    Color.TRANSPARENT,
-                    COLOR_EMERALD,
-                ),
-                floatArrayOf(0f, 0.25f, 0.5f, 0.78f, 1f),
-            )
-        }
+        rebuildCachedShaders(w, h)
+    }
+
+    private fun rebuildCachedShaders(w: Int, h: Int) {
+        if (w <= 0 || h <= 0) return
+        val isError = orbMode == OrbMode.ERROR
+        cachedShaderModeIsError = isError
+        val primary = if (isError) COLOR_DANGER else persona.primaryColorHex
+        val secondary = if (isError) COLOR_AMBER else persona.secondaryColorHex
+        val accent = if (isError) COLOR_DANGER else persona.accentColorHex
+
+        // Centered at (0,0) so we can translate(cx, cy) with zero per-frame allocations
+        sweepShader = SweepGradient(
+            0f,
+            0f,
+            intArrayOf(primary, secondary, accent, Color.TRANSPARENT, primary),
+            floatArrayOf(0f, 0.26f, 0.52f, 0.80f, 1f),
+        )
+        thinkingSweepShader = SweepGradient(
+            0f,
+            0f,
+            intArrayOf(
+                Color.TRANSPARENT,
+                withAlpha(primary, 35),
+                withAlpha(secondary, 165),
+                withAlpha(accent, 235),
+                Color.TRANSPARENT,
+            ),
+            floatArrayOf(0f, 0.55f, 0.78f, 0.94f, 1f),
+        )
+        val halfMin = minOf(w, h) * 0.5f
+        haloGradient = RadialGradient(
+            0f,
+            0f,
+            halfMin.coerceAtLeast(1f),
+            intArrayOf(
+                withAlpha(primary, 130),
+                withAlpha(secondary, 58),
+                Color.TRANSPARENT,
+            ),
+            floatArrayOf(0f, 0.55f, 1f),
+            Shader.TileMode.CLAMP,
+        )
+        val coreBaseR = (minOf(w, h) * 0.19f).coerceAtLeast(1f)
+        coreGradient = RadialGradient(
+            -coreBaseR * 0.24f,
+            -coreBaseR * 0.24f,
+            coreBaseR * 1.25f,
+            intArrayOf(
+                withAlpha(Color.WHITE, 195),
+                withAlpha(secondary, 210),
+                withAlpha(primary, 118),
+                Color.TRANSPARENT,
+            ),
+            floatArrayOf(0f, 0.34f, 0.72f, 1f),
+            Shader.TileMode.CLAMP,
+        )
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -185,83 +338,142 @@ class Daksh3DOrbView @JvmOverloads constructor(
         val h = cachedHeight.takeIf { it > 0 } ?: height
         if (w <= 0 || h <= 0) return
 
-        val cx = w / 2f
-        val cy = h / 2f
-        val baseRadius = minOf(w, h) * 0.34f
+        val currentIsError = orbMode == OrbMode.ERROR
+        if (cachedShaderModeIsError != currentIsError || haloGradient == null) {
+            rebuildCachedShaders(w, h)
+        }
+
+        val density = resources.displayMetrics.density
         val amp = smoothedAmplitude
+
+        // Vibration / jitter offset for high-aggression & thunder styles
+        var jitterX = 0f
+        var jitterY = 0f
+        if (orbMode != OrbMode.ERROR && !lowBatteryMode) {
+            when (persona.pulseStyle) {
+                PersonaPulseStyle.AGGRESSIVE_JAGGED -> {
+                    val vibStrength = (1.1f + amp * 3.1f) * density
+                    jitterX = (sin(timeSec * 43.0) * vibStrength).toFloat()
+                    jitterY = (cos(timeSec * 51.0) * vibStrength).toFloat()
+                }
+                PersonaPulseStyle.EXTREME_THUNDER -> {
+                    val surge = if (sin(timeSec * 14.0) > 0.65) 1.7f else 0.7f
+                    val vibStrength = (0.7f + amp * 2.2f) * surge * density
+                    jitterX = (sin(timeSec * 39.0) * vibStrength).toFloat()
+                    jitterY = (cos(timeSec * 47.0) * vibStrength).toFloat()
+                }
+                else -> Unit
+            }
+        }
+
+        val cx = w / 2f + jitterX
+        val cy = h / 2f + jitterY
+        val baseRadius = minOf(w, h) * 0.34f
+        val effectiveMode = if (!cinematicDanceEnabled && orbMode == OrbMode.WAKE_BURST) {
+            OrbMode.THINKING
+        } else {
+            orbMode
+        }
         val dynamicRadius = baseRadius * (1f + amp * 0.14f)
 
-        val primaryColor = accentColorForMode(orbMode)
-        val secondaryColor = secondaryColorForMode(orbMode)
-        val density = resources.displayMetrics.density
+        val primaryColor = accentColorForMode(effectiveMode)
+        val secondaryColor = secondaryColorForMode(effectiveMode)
+        val accentColor = if (effectiveMode == OrbMode.ERROR) COLOR_DANGER else persona.accentColorHex
 
-        // 1. Ambient outer emerald-mint radial halo shader
-        val haloRadius = (minOf(w, h) * 0.5f) * (0.92f + amp * 0.08f)
-        haloPaint.shader = RadialGradient(
-            cx,
-            cy,
-            haloRadius,
-            intArrayOf(
-                withAlpha(primaryColor, (52 + amp * 65).toInt().coerceAtMost(140)),
-                withAlpha(secondaryColor, (22 + amp * 35).toInt().coerceAtMost(75)),
-                Color.TRANSPARENT,
-            ),
-            floatArrayOf(0f, 0.55f, 1f),
-            Shader.TileMode.CLAMP,
-        )
-        canvas.drawCircle(cx, cy, haloRadius, haloPaint)
-
-        // 2. Subtle rotating sweep orbital ring around sphere
-        val sweepR = baseRadius * (1.28f + amp * 0.08f)
-        shimmerRingPaint.shader = if (orbMode == OrbMode.ERROR) null else sweepShader
-        shimmerRingPaint.color = if (orbMode == OrbMode.ERROR) withAlpha(COLOR_DANGER, 150) else Color.WHITE
-        shimmerRingPaint.alpha = (110 + amp * 95).toInt().coerceAtMost(220)
-        shimmerRingPaint.strokeWidth = (1.6f + amp * 1.1f) * density
+        // 1. Ambient outer radial halo shader (zero per-frame allocation)
+        val haloScale = 0.90f + amp * 0.10f
+        val dimIdleFactor = if (cinematicDanceEnabled && effectiveMode == OrbMode.IDLE) 0.58f else 1f
+        haloPaint.shader = haloGradient
+        haloPaint.alpha = ((140 + amp * 110) * dimIdleFactor).toInt().coerceIn(45, 255)
         canvas.save()
-        canvas.rotate((timeSec * 36.0 * if (orbMode == OrbMode.THINKING) 2.2 else 1.0).toFloat(), cx, cy)
-        canvas.drawCircle(cx, cy, sweepR, shimmerRingPaint)
+        canvas.translate(cx, cy)
+        canvas.scale(haloScale, haloScale)
+        canvas.drawCircle(0f, 0f, minOf(w, h) * 0.5f, haloPaint)
         canvas.restore()
 
-        // 3. Secondary counter-tilted thin ring
-        outerRingPaint.color = withAlpha(COLOR_TEAL, (70 + amp * 80).toInt().coerceAtMost(175))
+        // 2. Classic persona outer accents (or lighter set in low-battery mode)
+        drawPersonaOuterAccents(
+            canvas = canvas,
+            cx = cx,
+            cy = cy,
+            baseRadius = baseRadius,
+            amp = amp,
+            primaryColor = primaryColor,
+            secondaryColor = secondaryColor,
+            accentColor = accentColor,
+            density = density,
+        )
+
+        // 3. Rotating sweep orbital ring around sphere (classic layer)
+        val sweepR = baseRadius * (1.28f + amp * 0.08f)
+        shimmerRingPaint.shader = if (effectiveMode == OrbMode.ERROR) null else sweepShader
+        shimmerRingPaint.color = if (effectiveMode == OrbMode.ERROR) withAlpha(COLOR_DANGER, 150) else Color.WHITE
+        shimmerRingPaint.alpha = ((112 + amp * 95) * dimIdleFactor).toInt().coerceIn(40, 225)
+        shimmerRingPaint.strokeWidth = (1.6f + amp * 1.1f) * density
+        canvas.save()
+        canvas.translate(cx, cy)
+        val spinSpeed = when (persona.pulseStyle) {
+            PersonaPulseStyle.TECH_RADAR -> 56.0
+            PersonaPulseStyle.AGGRESSIVE_JAGGED -> 64.0
+            PersonaPulseStyle.EXTREME_THUNDER -> 72.0
+            else -> 36.0
+        }
+        canvas.rotate((timeSec * spinSpeed * if (effectiveMode == OrbMode.THINKING) 2.1 else 1.0).toFloat())
+        canvas.drawCircle(0f, 0f, sweepR, shimmerRingPaint)
+        canvas.restore()
+
+        // 4. Secondary counter-tilted thin orbital ring
+        outerRingPaint.color = withAlpha(
+            accentColor,
+            ((72 + amp * 82) * dimIdleFactor).toInt().coerceIn(32, 185),
+        )
         outerRingPaint.strokeWidth = 1.1f * density
         canvas.save()
-        canvas.rotate(-(timeSec * 22.0).toFloat(), cx, cy)
+        canvas.rotate(-(timeSec * 24.0).toFloat(), cx, cy)
         canvas.scale(1.0f, 0.42f + amp * 0.14f, cx, cy)
         canvas.drawCircle(cx, cy, baseRadius * 1.38f, outerRingPaint)
         canvas.restore()
 
-        // 4. Inner translucent 3D glowing core sphere
+        // 5. Inner translucent 3D glowing core sphere (zero per-frame allocation)
         val coreR = dynamicRadius * (0.48f + amp * 0.12f)
-        corePaint.shader = RadialGradient(
-            cx - coreR * 0.25f,
-            cy - coreR * 0.25f,
-            coreR * 1.2f,
-            intArrayOf(
-                withAlpha(Color.WHITE, (90 + amp * 85).toInt().coerceAtMost(190)),
-                withAlpha(secondaryColor, (115 + amp * 75).toInt().coerceAtMost(210)),
-                withAlpha(primaryColor, (45 + amp * 50).toInt().coerceAtMost(120)),
-                Color.TRANSPARENT,
-            ),
-            floatArrayOf(0f, 0.34f, 0.72f, 1f),
-            Shader.TileMode.CLAMP,
-        )
-        canvas.drawCircle(cx, cy, coreR, corePaint)
+        val coreBaseRef = (minOf(w, h) * 0.19f).coerceAtLeast(1f)
+        val coreScale = (coreR / coreBaseRef).coerceAtLeast(0.2f)
+        corePaint.shader = coreGradient
+        corePaint.alpha = if (cinematicDanceEnabled && effectiveMode == OrbMode.IDLE) {
+            (135 + amp * 65).toInt().coerceIn(90, 200)
+        } else {
+            (185 + amp * 70).toInt().coerceIn(120, 255)
+        }
+        canvas.save()
+        canvas.translate(cx, cy)
+        canvas.scale(coreScale, coreScale)
+        canvas.drawCircle(0f, 0f, coreBaseRef, corePaint)
+        canvas.restore()
 
-        // 5. Rotating 3D latitude & longitude rings
+        // 6. Rotating 3D latitude & longitude rings
         val cosY = cos(yawRad)
         val sinY = sin(yawRad)
         val cosP = cos(pitchRad)
         val sinP = sin(pitchRad)
 
-        drawLatitudeRings(canvas, cx, cy, dynamicRadius, amp, cosY, sinY, cosP, sinP, primaryColor, density)
-        drawLongitudeRings(canvas, cx, cy, dynamicRadius, amp, cosY, sinY, cosP, sinP, secondaryColor, density)
+        if (!lowBatteryMode || !cinematicDanceEnabled || effectiveMode == OrbMode.IDLE) {
+            drawLatitudeRings(canvas, cx, cy, dynamicRadius, amp, cosY, sinY, cosP, sinP, primaryColor, density)
+            drawLongitudeRings(canvas, cx, cy, dynamicRadius, amp, cosY, sinY, cosP, sinP, secondaryColor, density)
+        }
 
-        // 6. Depth-sorted 3D glowing particle lattice
+        // 7. Depth-sorted 3D glowing particle lattice
         val focal = baseRadius * 3.6f
-        for (i in particles.indices) {
+        val fluidStyle = persona.pulseStyle == PersonaPulseStyle.FLUID_WAVE
+        val particleStep = if (lowBatteryMode) 2 else 1
+        var activeCount = 0
+        var i = 0
+        while (i < particles.size) {
             val pt = particles[i]
-            val ripple = 1.0 + amp * 0.18 * sin(timeSec * 8.5 + pt.phase)
+            val ripple = if (fluidStyle) {
+                1.0 + (0.06 + amp * 0.20) * sin(timeSec * 5.2 + pt.y * 4.0 + pt.phase)
+            } else {
+                1.0 + amp * 0.18 * sin(timeSec * 8.5 + pt.phase)
+            }
             val rx = pt.x * ripple
             val ry = pt.y * ripple
             val rz = pt.z * ripple
@@ -275,18 +487,19 @@ class Daksh3DOrbView @JvmOverloads constructor(
             val sx = cx + (x1.toFloat() * dynamicRadius) * depthScale
             val sy = cy + (y2.toFloat() * dynamicRadius) * depthScale
 
-            val offset = i * 3
+            val offset = activeCount * 3
             projectedBuffer[offset] = sx
             projectedBuffer[offset + 1] = sy
             projectedBuffer[offset + 2] = z2.toFloat()
-            sortedIndices[i] = i
+            sortedIndices[activeCount] = activeCount
+            activeCount += 1
+            i += particleStep
         }
 
-        // Insertion sort by Z depth (fast & zero allocation for 132 elements)
-        for (i in 1 until sortedIndices.size) {
-            val key = sortedIndices[i]
+        for (pIdx in 1 until activeCount) {
+            val key = sortedIndices[pIdx]
             val keyZ = projectedBuffer[key * 3 + 2]
-            var j = i - 1
+            var j = pIdx - 1
             while (j >= 0 && projectedBuffer[sortedIndices[j] * 3 + 2] > keyZ) {
                 sortedIndices[j + 1] = sortedIndices[j]
                 j -= 1
@@ -294,23 +507,699 @@ class Daksh3DOrbView @JvmOverloads constructor(
             sortedIndices[j + 1] = key
         }
 
-        for (k in sortedIndices.indices) {
+        val particleAlphaScale = if (cinematicDanceEnabled && effectiveMode == OrbMode.IDLE) 0.72f else 1f
+        for (k in 0 until activeCount) {
             val idx = sortedIndices[k]
             val offset = idx * 3
             val sx = projectedBuffer[offset]
             val sy = projectedBuffer[offset + 1]
             val zNorm = ((projectedBuffer[offset + 2] + 1f) * 0.5f).coerceIn(0f, 1f)
 
-            val alpha = (42 + zNorm * 195 + amp * 30).toInt().coerceIn(30, 255)
+            val alpha = ((42 + zNorm * 195 + amp * 30) * particleAlphaScale).toInt().coerceIn(26, 255)
             val radiusPx = (1.15f + zNorm * 2.4f + amp * 1.15f) * density
             val blendColor = when {
                 idx % 3 == 0 -> primaryColor
                 idx % 3 == 1 -> secondaryColor
-                else -> COLOR_TEAL
+                else -> accentColor
             }
 
             particlePaint.color = withAlpha(blendColor, alpha)
             canvas.drawCircle(sx, sy, radiusPx, particlePaint)
+        }
+
+        // 8. Cinematic HUD Orb Dance layer (only when cinematic_orb_dance is ON)
+        if (cinematicDanceEnabled) {
+            drawCinematicHudLayer(
+                canvas = canvas,
+                mode = effectiveMode,
+                cx = cx,
+                cy = cy,
+                baseRadius = baseRadius,
+                coreR = coreR,
+                amp = amp,
+                primaryColor = primaryColor,
+                secondaryColor = secondaryColor,
+                accentColor = accentColor,
+                density = density,
+            )
+        }
+    }
+
+    private fun drawCinematicHudLayer(
+        canvas: Canvas,
+        mode: OrbMode,
+        cx: Float,
+        cy: Float,
+        baseRadius: Float,
+        coreR: Float,
+        amp: Float,
+        primaryColor: Int,
+        secondaryColor: Int,
+        accentColor: Int,
+        density: Float,
+    ) {
+        when (mode) {
+            OrbMode.IDLE -> {
+                drawIdleEclipseAndBrackets(
+                    canvas = canvas,
+                    cx = cx,
+                    cy = cy,
+                    baseRadius = baseRadius,
+                    amp = amp,
+                    primaryColor = primaryColor,
+                    secondaryColor = secondaryColor,
+                    density = density,
+                )
+            }
+
+            OrbMode.WAKE_BURST -> {
+                drawWakeBurstHud(
+                    canvas = canvas,
+                    cx = cx,
+                    cy = cy,
+                    baseRadius = baseRadius,
+                    coreR = coreR,
+                    primaryColor = primaryColor,
+                    secondaryColor = secondaryColor,
+                    accentColor = accentColor,
+                    density = density,
+                )
+            }
+
+            OrbMode.THINKING -> {
+                drawThinkingTurbineShowtime(
+                    canvas = canvas,
+                    cx = cx,
+                    cy = cy,
+                    baseRadius = baseRadius,
+                    amp = amp,
+                    primaryColor = primaryColor,
+                    secondaryColor = secondaryColor,
+                    accentColor = accentColor,
+                    density = density,
+                )
+            }
+
+            OrbMode.LISTENING -> {
+                drawListeningArcReactor(
+                    canvas = canvas,
+                    cx = cx,
+                    cy = cy,
+                    baseRadius = baseRadius,
+                    amp = amp,
+                    primaryColor = primaryColor,
+                    secondaryColor = secondaryColor,
+                    accentColor = accentColor,
+                    density = density,
+                )
+            }
+
+            OrbMode.SPEAKING -> {
+                drawSpeakingEqualizerWingsAndLabel(
+                    canvas = canvas,
+                    cx = cx,
+                    cy = cy,
+                    baseRadius = baseRadius,
+                    coreR = coreR,
+                    amp = amp,
+                    primaryColor = primaryColor,
+                    secondaryColor = secondaryColor,
+                    accentColor = accentColor,
+                    density = density,
+                )
+            }
+
+            OrbMode.LIVE -> {
+                drawCornerHudBrackets(
+                    canvas = canvas,
+                    cx = cx,
+                    cy = cy,
+                    extent = baseRadius * (1.36f + amp * 0.08f),
+                    bracketLen = baseRadius * 0.24f,
+                    color = primaryColor,
+                    alpha = (125 + amp * 75).toInt().coerceIn(70, 210),
+                    strokeWidth = 1.6f * density,
+                )
+                drawArcSegments(
+                    canvas = canvas,
+                    cx = cx,
+                    cy = cy,
+                    radius = baseRadius * (1.32f + amp * 0.06f),
+                    startDeg = (timeSec * 65.0).toFloat(),
+                    sweepDeg = 70f,
+                    count = 3,
+                    color = secondaryColor,
+                    alpha = 155,
+                    strokeWidth = 1.8f * density,
+                )
+            }
+
+            OrbMode.ERROR -> {
+                drawCornerHudBrackets(
+                    canvas = canvas,
+                    cx = cx,
+                    cy = cy,
+                    extent = baseRadius * 1.38f,
+                    bracketLen = baseRadius * 0.25f,
+                    color = COLOR_DANGER,
+                    alpha = (145 + 90 * sin(timeSec * 10.0)).toInt().coerceIn(90, 240),
+                    strokeWidth = 1.9f * density,
+                )
+            }
+        }
+    }
+
+    private fun drawIdleEclipseAndBrackets(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        baseRadius: Float,
+        amp: Float,
+        primaryColor: Int,
+        secondaryColor: Int,
+        density: Float,
+    ) {
+        // 4 subtle corner HUD brackets "[ ]"
+        val breathe = (0.5f + 0.5f * sin(timeSec * 1.7)).toFloat()
+        drawCornerHudBrackets(
+            canvas = canvas,
+            cx = cx,
+            cy = cy,
+            extent = baseRadius * (1.34f + breathe * 0.04f),
+            bracketLen = baseRadius * 0.22f,
+            color = primaryColor,
+            alpha = (75 + breathe * 65).toInt().coerceIn(60, 155),
+            strokeWidth = 1.4f * density,
+        )
+
+        // Slow rotating eclipse ring (crescent highlight + faint opposing arc)
+        val eclipseR = baseRadius * (1.16f + amp * 0.04f)
+        val eclipseStart = (timeSec * 22.0).toFloat()
+        hudArcPaint.pathEffect = null
+        hudArcPaint.strokeWidth = 2.0f * density
+        hudArcPaint.color = withAlpha(secondaryColor, 140)
+        arcRect.set(cx - eclipseR, cy - eclipseR, cx + eclipseR, cy + eclipseR)
+        canvas.drawArc(arcRect, eclipseStart, 138f, false, hudArcPaint)
+
+        hudArcPaint.strokeWidth = 1.1f * density
+        hudArcPaint.color = withAlpha(primaryColor, 55)
+        canvas.drawArc(arcRect, eclipseStart + 185f, 95f, false, hudArcPaint)
+    }
+
+    private fun drawWakeBurstHud(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        baseRadius: Float,
+        coreR: Float,
+        primaryColor: Int,
+        secondaryColor: Int,
+        accentColor: Int,
+        density: Float,
+    ) {
+        // Normalized 1.0s burst progress (loops gently if held past 1s)
+        val elapsed = (timeSec - wakeBurstStartSec).coerceAtLeast(0.0)
+        val rawCycle = (elapsed % 1.0).toFloat()
+        val burstProgress = if (elapsed <= 1.0) elapsed.toFloat() else rawCycle
+        val fadeAlpha = (1f - burstProgress * 0.55f).coerceIn(0.25f, 1f)
+
+        // Radial warp-speed light streaks shooting outward
+        val streakCount = if (lowBatteryMode) 14 else warpStreakAngles.size
+        val step = if (lowBatteryMode) 2 else 1
+        var idx = 0
+        while (idx < warpStreakAngles.size && idx / step < streakCount) {
+            val angle = warpStreakAngles[idx]
+            val localP = ((burstProgress + warpStreakPhase[idx]) % 1.0f)
+            val innerR = coreR * 0.85f + baseRadius * (0.72f * localP)
+            val len = baseRadius * (0.28f + 0.44f * (1f - localP * 0.45f))
+            val outerR = (innerR + len).coerceAtMost(baseRadius * 1.56f)
+            val cosA = cos(angle).toFloat()
+            val sinA = sin(angle).toFloat()
+            val color = when {
+                idx % 3 == 0 -> Color.WHITE
+                idx % 3 == 1 -> secondaryColor
+                else -> primaryColor
+            }
+            streakPaint.strokeWidth = (1.3f + (1f - localP) * 1.7f) * density
+            streakPaint.color = withAlpha(color, (235 * (1f - localP * 0.65f) * fadeAlpha).toInt().coerceIn(30, 255))
+            canvas.drawLine(
+                cx + cosA * innerR,
+                cy + sinA * innerR,
+                cx + cosA * outerR,
+                cy + sinA * outerR,
+                streakPaint,
+            )
+            idx += step
+        }
+
+        // Expanding dashed/segmented HUD arcs
+        val ring1R = baseRadius * (0.68f + burstProgress * 0.84f)
+        hudArcPaint.pathEffect = burstDashEffect
+        hudArcPaint.strokeWidth = (2.2f * (1.15f - burstProgress * 0.5f)) * density
+        hudArcPaint.color = withAlpha(secondaryColor, (230 * (1f - burstProgress * 0.6f)).toInt().coerceIn(40, 245))
+        canvas.save()
+        canvas.rotate((timeSec * 120.0).toFloat(), cx, cy)
+        canvas.drawCircle(cx, cy, ring1R, hudArcPaint)
+        canvas.restore()
+
+        val ring2R = baseRadius * (0.52f + ((burstProgress + 0.35f) % 1.0f) * 0.92f)
+        hudArcPaint.pathEffect = null
+        drawArcSegments(
+            canvas = canvas,
+            cx = cx,
+            cy = cy,
+            radius = ring2R,
+            startDeg = -(timeSec * 145.0).toFloat(),
+            sweepDeg = 52f,
+            count = 4,
+            color = accentColor,
+            alpha = (215 * fadeAlpha).toInt().coerceIn(45, 235),
+            strokeWidth = 2.0f * density,
+        )
+    }
+
+    private fun drawThinkingTurbineShowtime(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        baseRadius: Float,
+        amp: Float,
+        primaryColor: Int,
+        secondaryColor: Int,
+        accentColor: Int,
+        density: Float,
+    ) {
+        // 1. Brief rotating HUD sweep cone
+        shimmerRingPaint.shader = thinkingSweepShader
+        shimmerRingPaint.color = Color.WHITE
+        shimmerRingPaint.alpha = 180
+        shimmerRingPaint.strokeWidth = (3.2f + amp * 1.4f) * density
+        canvas.save()
+        canvas.translate(cx, cy)
+        canvas.rotate((timeSec * 165.0).toFloat())
+        canvas.drawCircle(0f, 0f, baseRadius * 1.42f, shimmerRingPaint)
+        canvas.restore()
+        shimmerRingPaint.shader = null
+
+        // 2. Dynamic spinning 3D tilted perspective ellipse coils + orbiting energy sparks
+        val coilCount = if (lowBatteryMode) 2 else 3
+        val coilAngles = floatArrayOf(28f, -34f, 84f)
+        val coilSpeeds = doubleArrayOf(96.0, -118.0, 142.0)
+        val coilSquash = floatArrayOf(0.40f, 0.36f, 0.44f)
+        val coilRadii = floatArrayOf(1.38f, 1.32f, 1.26f)
+        val coilColors = intArrayOf(primaryColor, secondaryColor, accentColor)
+
+        for (c in 0 until coilCount) {
+            val tiltDeg = coilAngles[c] + (timeSec * coilSpeeds[c] * 0.28).toFloat()
+            val rx = baseRadius * (coilRadii[c] + amp * 0.06f)
+            val squash = coilSquash[c] + (0.06f * sin(timeSec * 3.5 + c)).toFloat()
+            val ry = rx * squash
+            val coilColor = coilColors[c]
+
+            canvas.save()
+            canvas.translate(cx, cy)
+            canvas.rotate(tiltDeg)
+
+            // Outer turbine ellipse coil
+            hudArcPaint.pathEffect = if (c == 1) turbineDashEffect else null
+            hudArcPaint.strokeWidth = (1.7f + amp * 0.6f) * density
+            hudArcPaint.color = withAlpha(coilColor, (155 + amp * 65).toInt().coerceAtMost(235))
+            arcRect.set(-rx, -ry, rx, ry)
+            canvas.drawOval(arcRect, hudArcPaint)
+
+            // Inner glowing turbine counter-arc on the same tilted plane
+            hudArcPaint.pathEffect = null
+            hudArcPaint.strokeWidth = 2.1f * density
+            hudArcPaint.color = withAlpha(Color.WHITE, 145)
+            val arcSpin = (timeSec * coilSpeeds[c] * 1.4).toFloat()
+            canvas.drawArc(arcRect, arcSpin, 64f, false, hudArcPaint)
+            canvas.drawArc(arcRect, arcSpin + 180f, 64f, false, hudArcPaint)
+
+            // Orbiting energy sparks along this 3D tilted ellipse
+            val sparksPerCoil = if (lowBatteryMode) 2 else 3
+            for (s in 0 until sparksPerCoil) {
+                val sparkTheta = timeSec * (2.6 + c * 0.65) * (if (c % 2 == 0) 1.0 else -1.0) +
+                    s * (2.0 * PI / sparksPerCoil)
+                val sx = (cos(sparkTheta) * rx).toFloat()
+                val sy = (sin(sparkTheta) * ry).toFloat()
+
+                if (!lowBatteryMode) {
+                    val tailTheta = sparkTheta - (if (c % 2 == 0) 0.22 else -0.22)
+                    val tx = (cos(tailTheta) * rx).toFloat()
+                    val ty = (sin(tailTheta) * ry).toFloat()
+                    stardustPaint.color = withAlpha(coilColor, 145)
+                    canvas.drawCircle(tx, ty, 2.2f * density, stardustPaint)
+                }
+
+                stardustPaint.color = withAlpha(coilColor, 225)
+                canvas.drawCircle(sx, sy, (3.4f + amp * 1.1f) * density, stardustPaint)
+                stardustPaint.color = Color.WHITE
+                canvas.drawCircle(sx, sy, 1.6f * density, stardustPaint)
+            }
+
+            canvas.restore()
+        }
+        hudArcPaint.pathEffect = null
+
+        // 3. Inner turbine blades rotating rapidly
+        drawArcSegments(
+            canvas = canvas,
+            cx = cx,
+            cy = cy,
+            radius = baseRadius * 0.84f,
+            startDeg = -(timeSec * 195.0).toFloat(),
+            sweepDeg = 28f,
+            count = 6,
+            color = accentColor,
+            alpha = 195,
+            strokeWidth = 2.0f * density,
+        )
+    }
+
+    private fun drawListeningArcReactor(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        baseRadius: Float,
+        amp: Float,
+        primaryColor: Int,
+        secondaryColor: Int,
+        accentColor: Int,
+        density: Float,
+    ) {
+        // Inward pulse compression with live mic amplitude
+        val inwardScale = 1f - amp * 0.14f
+        val outerReactorR = baseRadius * 1.40f * inwardScale
+        val innerReactorR = baseRadius * 1.14f * (1f - amp * 0.08f)
+
+        // Outer CW counter-rotating arc-reactor ring
+        drawArcSegments(
+            canvas = canvas,
+            cx = cx,
+            cy = cy,
+            radius = outerReactorR,
+            startDeg = (timeSec * 82.0).toFloat(),
+            sweepDeg = 64f,
+            count = 4,
+            color = secondaryColor,
+            alpha = (175 + amp * 75).toInt().coerceIn(130, 250),
+            strokeWidth = (2.3f + amp * 1.1f) * density,
+        )
+
+        // Inner CCW arc-reactor ring
+        drawArcSegments(
+            canvas = canvas,
+            cx = cx,
+            cy = cy,
+            radius = innerReactorR,
+            startDeg = -(timeSec * 112.0).toFloat(),
+            sweepDeg = 38f,
+            count = 6,
+            color = primaryColor,
+            alpha = (165 + amp * 80).toInt().coerceIn(120, 245),
+            strokeWidth = (1.8f + amp * 0.8f) * density,
+        )
+
+        // Inward energy tick lines pulsing with mic amplitude
+        if (!lowBatteryMode) {
+            hudBracketPaint.strokeWidth = 1.4f * density
+            hudBracketPaint.color = withAlpha(accentColor, (130 + amp * 105).toInt().coerceAtMost(235))
+            for (t in 0 until 8) {
+                val angle = (t * 45.0 - timeSec * 36.0) * PI / 180.0
+                val rOut = outerReactorR + 4f * density
+                val rIn = outerReactorR - (5f + amp * 10f) * density
+                val cosA = cos(angle).toFloat()
+                val sinA = sin(angle).toFloat()
+                canvas.drawLine(cx + cosA * rIn, cy + sinA * rIn, cx + cosA * rOut, cy + sinA * rOut, hudBracketPaint)
+            }
+        }
+    }
+
+    private fun drawSpeakingEqualizerWingsAndLabel(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        baseRadius: Float,
+        coreR: Float,
+        amp: Float,
+        primaryColor: Int,
+        secondaryColor: Int,
+        accentColor: Int,
+        density: Float,
+    ) {
+        // Symmetrical left/right sci-fi equalizer wing arcs fanning outward with speech beat
+        val wingCount = if (lowBatteryMode) 3 else 5
+        for (wIdx in 0 until wingCount) {
+            val beat = (0.5f + 0.5f * sin(timeSec * 13.5 - wIdx * 0.9)).toFloat()
+            val dynamicLift = amp * (0.45f + 0.55f * beat)
+            val r = baseRadius * (1.10f + wIdx * 0.115f + dynamicLift * 0.14f)
+            val span = (56f - wIdx * 7.5f + amp * 14f).coerceIn(18f, 74f)
+            val wingColor = when (wIdx % 3) {
+                0 -> secondaryColor
+                1 -> primaryColor
+                else -> accentColor
+            }
+            val alpha = ((215 - wIdx * 24) * (0.55f + 0.45f * dynamicLift)).toInt().coerceIn(70, 245)
+            eqWingPaint.strokeWidth = (2.8f - wIdx * 0.35f + amp * 1.1f).coerceAtLeast(1.1f) * density
+            eqWingPaint.color = withAlpha(wingColor, alpha)
+            arcRect.set(cx - r, cy - r, cx + r, cy + r)
+
+            // Right wing (centered at 0 deg)
+            canvas.drawArc(arcRect, -span * 0.5f, span, false, eqWingPaint)
+            // Left wing (centered at 180 deg)
+            canvas.drawArc(arcRect, 180f - span * 0.5f, span, false, eqWingPaint)
+        }
+
+        // Subtle active persona label inside the core ("DAKSH", "JARVIS", "MAYA", "ULTRON", "NOVA", "RUDRA")
+        val label = persona.codeName
+        if (label.isNotBlank() && coreR >= 16f) {
+            val textSizePx = (coreR * 0.40f).coerceIn(9f * density, 18f * density)
+            coreLabelPaint.textSize = textSizePx
+            val textWidth = coreLabelPaint.measureText(label)
+            val maxCoreWidth = coreR * 1.62f
+            if (textWidth > maxCoreWidth && textWidth > 0f) {
+                coreLabelPaint.textSize = textSizePx * (maxCoreWidth / textWidth)
+            }
+            val fm = coreLabelPaint.fontMetrics
+            val textY = cy - (fm.ascent + fm.descent) * 0.5f
+
+            // Subtle glow backdrop for readability over 3D sphere lattice
+            coreLabelPaint.setShadowLayer(6f * density, 0f, 0f, withAlpha(primaryColor, 210))
+            coreLabelPaint.color = withAlpha(Color.WHITE, (205 + amp * 40).toInt().coerceIn(185, 248))
+            canvas.drawText(label, cx, textY, coreLabelPaint)
+            coreLabelPaint.clearShadowLayer()
+        }
+    }
+
+    private fun drawCornerHudBrackets(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        extent: Float,
+        bracketLen: Float,
+        color: Int,
+        alpha: Int,
+        strokeWidth: Float,
+    ) {
+        hudBracketPaint.strokeWidth = strokeWidth
+        hudBracketPaint.color = withAlpha(color, alpha)
+
+        val left = cx - extent
+        val right = cx + extent
+        val top = cy - extent
+        val bottom = cy + extent
+
+        // Top-Left
+        canvas.drawLine(left, top, left + bracketLen, top, hudBracketPaint)
+        canvas.drawLine(left, top, left, top + bracketLen, hudBracketPaint)
+        // Top-Right
+        canvas.drawLine(right, top, right - bracketLen, top, hudBracketPaint)
+        canvas.drawLine(right, top, right, top + bracketLen, hudBracketPaint)
+        // Bottom-Left
+        canvas.drawLine(left, bottom, left + bracketLen, bottom, hudBracketPaint)
+        canvas.drawLine(left, bottom, left, bottom - bracketLen, hudBracketPaint)
+        // Bottom-Right
+        canvas.drawLine(right, bottom, right - bracketLen, bottom, hudBracketPaint)
+        canvas.drawLine(right, bottom, right, bottom - bracketLen, hudBracketPaint)
+    }
+
+    private fun drawArcSegments(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        radius: Float,
+        startDeg: Float,
+        sweepDeg: Float,
+        count: Int,
+        color: Int,
+        alpha: Int,
+        strokeWidth: Float,
+    ) {
+        hudArcPaint.pathEffect = null
+        hudArcPaint.strokeWidth = strokeWidth
+        hudArcPaint.color = withAlpha(color, alpha)
+        arcRect.set(cx - radius, cy - radius, cx + radius, cy + radius)
+        val stepDeg = 360f / count.coerceAtLeast(1)
+        for (i in 0 until count) {
+            canvas.drawArc(arcRect, startDeg + i * stepDeg, sweepDeg, false, hudArcPaint)
+        }
+    }
+
+    private fun drawPersonaOuterAccents(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        baseRadius: Float,
+        amp: Float,
+        primaryColor: Int,
+        secondaryColor: Int,
+        accentColor: Int,
+        density: Float,
+    ) {
+        when (persona.pulseStyle) {
+            PersonaPulseStyle.CALM_SMOOTH -> Unit
+
+            PersonaPulseStyle.TECH_RADAR -> {
+                specialEffectPaint.pathEffect = radarDashEffect
+                specialEffectPaint.strokeWidth = 1.5f * density
+                specialEffectPaint.color = withAlpha(primaryColor, (120 + amp * 90).toInt().coerceAtMost(230))
+                canvas.save()
+                canvas.rotate((timeSec * 48.0).toFloat(), cx, cy)
+                canvas.drawCircle(cx, cy, baseRadius * 1.44f, specialEffectPaint)
+                canvas.restore()
+
+                specialEffectPaint.pathEffect = null
+                specialEffectPaint.strokeWidth = 1.1f * density
+                specialEffectPaint.color = withAlpha(secondaryColor, (90 + amp * 70).toInt().coerceAtMost(195))
+                val tickCount = if (lowBatteryMode) 4 else 8
+                val angleStep = 360.0 / tickCount
+                for (i in 0 until tickCount) {
+                    val angle = (i * angleStep + timeSec * 18.0) * PI / 180.0
+                    val r1 = baseRadius * 1.35f
+                    val r2 = baseRadius * (1.49f + amp * 0.08f)
+                    canvas.drawLine(
+                        cx + (cos(angle) * r1).toFloat(),
+                        cy + (sin(angle) * r1).toFloat(),
+                        cx + (cos(angle) * r2).toFloat(),
+                        cy + (sin(angle) * r2).toFloat(),
+                        specialEffectPaint,
+                    )
+                }
+            }
+
+            PersonaPulseStyle.FLUID_WAVE -> {
+                specialEffectPaint.pathEffect = null
+                specialEffectPaint.strokeWidth = (1.6f + amp * 0.9f) * density
+                jaggedOuterPath.reset()
+                val steps = if (lowBatteryMode) 28 else 48
+                val baseWaveR = baseRadius * (1.35f + amp * 0.09f)
+                for (i in 0..steps) {
+                    val a = (i.toDouble() / steps) * 2.0 * PI
+                    val waveOffset = sin(a * 4.0 - timeSec * 4.8) * (3.5f + amp * 6.0f) * density
+                    val r = baseWaveR + waveOffset.toFloat()
+                    val px = cx + (cos(a) * r).toFloat()
+                    val py = cy + (sin(a) * r).toFloat()
+                    if (i == 0) jaggedOuterPath.moveTo(px, py) else jaggedOuterPath.lineTo(px, py)
+                }
+                jaggedOuterPath.close()
+                specialEffectPaint.color = withAlpha(secondaryColor, (105 + amp * 95).toInt().coerceAtMost(220))
+                canvas.drawPath(jaggedOuterPath, specialEffectPaint)
+            }
+
+            PersonaPulseStyle.AGGRESSIVE_JAGGED -> {
+                specialEffectPaint.pathEffect = null
+                val teeth = if (lowBatteryMode) 16 else 24
+                val outerR = baseRadius * (1.44f + amp * 0.14f)
+                val spikeAmp = (4.5f + amp * 8.0f) * density
+
+                jaggedOuterPath.reset()
+                for (i in 0 until teeth) {
+                    val a = (i.toDouble() / teeth) * 2.0 * PI + timeSec * 1.4
+                    val spike = if (i % 2 == 0) spikeAmp else -spikeAmp * 0.55f
+                    val r = outerR + spike
+                    val px = cx + (cos(a) * r).toFloat()
+                    val py = cy + (sin(a) * r).toFloat()
+                    if (i == 0) jaggedOuterPath.moveTo(px, py) else jaggedOuterPath.lineTo(px, py)
+                }
+                jaggedOuterPath.close()
+                specialEffectPaint.strokeWidth = (1.6f + amp * 1.0f) * density
+                specialEffectPaint.color = withAlpha(primaryColor, (145 + amp * 95).toInt().coerceAtMost(245))
+                canvas.drawPath(jaggedOuterPath, specialEffectPaint)
+
+                if (!lowBatteryMode) {
+                    jaggedInnerPath.reset()
+                    val innerR = baseRadius * (1.26f + amp * 0.08f)
+                    val innerSpike = (3.0f + amp * 5.2f) * density
+                    for (i in 0 until 18) {
+                        val a = (i.toDouble() / 18) * 2.0 * PI - timeSec * 2.1
+                        val spike = if (i % 2 == 0) innerSpike else -innerSpike * 0.6f
+                        val r = innerR + spike
+                        val px = cx + (cos(a) * r).toFloat()
+                        val py = cy + (sin(a) * r).toFloat()
+                        if (i == 0) jaggedInnerPath.moveTo(px, py) else jaggedInnerPath.lineTo(px, py)
+                    }
+                    jaggedInnerPath.close()
+                    specialEffectPaint.strokeWidth = 1.2f * density
+                    specialEffectPaint.color = withAlpha(accentColor, (120 + amp * 90).toInt().coerceAtMost(230))
+                    canvas.drawPath(jaggedInnerPath, specialEffectPaint)
+                }
+            }
+
+            PersonaPulseStyle.COSMIC_STARDUST -> {
+                val starCount = if (lowBatteryMode) 8 else 16
+                for (i in 0 until starCount) {
+                    val orbitSpeed = 0.7 + (i % 3) * 0.35
+                    val angle = timeSec * orbitSpeed + i * (2.0 * PI / starCount)
+                    val orbitRx = baseRadius * (1.30f + (i % 4) * 0.08f + amp * 0.08f)
+                    val orbitRy = orbitRx * (0.42f + (i % 2) * 0.25f)
+                    val tilt = (i * 27.0) * PI / 180.0
+
+                    val lx = cos(angle) * orbitRx
+                    val ly = sin(angle) * orbitRy
+                    val rx = lx * cos(tilt) - ly * sin(tilt)
+                    val ry = lx * sin(tilt) + ly * cos(tilt)
+
+                    val twinkle = (0.55 + 0.45 * sin(timeSec * 5.0 + i * 1.3)).toFloat()
+                    val dotColor = if (i % 2 == 0) secondaryColor else primaryColor
+                    stardustPaint.color = withAlpha(dotColor, ((125 + amp * 110) * twinkle).toInt().coerceIn(50, 255))
+                    canvas.drawCircle(
+                        cx + rx.toFloat(),
+                        cy + ry.toFloat(),
+                        (1.4f + (i % 3) * 0.55f + amp * 0.7f) * density,
+                        stardustPaint,
+                    )
+                }
+            }
+
+            PersonaPulseStyle.EXTREME_THUNDER -> {
+                specialEffectPaint.pathEffect = null
+                specialEffectPaint.strokeWidth = (1.8f + amp * 1.2f) * density
+                val bolts = if (lowBatteryMode) 2 else 3
+                for (b in 0 until bolts) {
+                    thunderArcPath.reset()
+                    val startAngle = timeSec * 2.8 + b * (2.0 * PI / bolts)
+                    val arcSpan = 0.95 + amp * 0.4
+                    val segs = 7
+                    for (s in 0..segs) {
+                        val frac = s.toDouble() / segs
+                        val a = startAngle + frac * arcSpan
+                        val jag = if (s == 0 || s == segs) {
+                            0f
+                        } else {
+                            (sin(timeSec * 36.0 + s * 2.9 + b * 4.1) * (4.0f + amp * 8.0f) * density).toFloat()
+                        }
+                        val r = baseRadius * (1.36f + amp * 0.1f) + jag
+                        val px = cx + (cos(a) * r).toFloat()
+                        val py = cy + (sin(a) * r).toFloat()
+                        if (s == 0) thunderArcPath.moveTo(px, py) else thunderArcPath.lineTo(px, py)
+                    }
+                    specialEffectPaint.color = withAlpha(
+                        if (b % 2 == 0) accentColor else secondaryColor,
+                        (145 + amp * 95).toInt().coerceAtMost(250),
+                    )
+                    canvas.drawPath(thunderArcPath, specialEffectPaint)
+                }
+            }
         }
     }
 
@@ -409,21 +1298,26 @@ class Daksh3DOrbView @JvmOverloads constructor(
     }
 
     private fun accentColorForMode(mode: OrbMode): Int = when (mode) {
-        OrbMode.IDLE -> COLOR_EMERALD
-        OrbMode.LISTENING -> COLOR_MINT
-        OrbMode.THINKING -> COLOR_TEAL
-        OrbMode.SPEAKING -> COLOR_EMERALD
-        OrbMode.LIVE -> COLOR_MINT
         OrbMode.ERROR -> COLOR_DANGER
+        OrbMode.WAKE_BURST,
+        OrbMode.THINKING,
+        -> persona.accentColorHex
+        OrbMode.LISTENING -> persona.secondaryColorHex
+        OrbMode.IDLE,
+        OrbMode.SPEAKING,
+        OrbMode.LIVE,
+        -> persona.primaryColorHex
     }
 
     private fun secondaryColorForMode(mode: OrbMode): Int = when (mode) {
-        OrbMode.IDLE -> COLOR_MINT
-        OrbMode.LISTENING -> COLOR_AMBER
-        OrbMode.THINKING -> COLOR_EMERALD
-        OrbMode.SPEAKING -> COLOR_MINT
-        OrbMode.LIVE -> COLOR_EMERALD
         OrbMode.ERROR -> COLOR_AMBER
+        OrbMode.LISTENING -> persona.primaryColorHex
+        OrbMode.IDLE,
+        OrbMode.WAKE_BURST,
+        OrbMode.THINKING,
+        OrbMode.SPEAKING,
+        OrbMode.LIVE,
+        -> persona.secondaryColorHex
     }
 
     private fun withAlpha(color: Int, alpha: Int): Int =
@@ -452,9 +1346,6 @@ class Daksh3DOrbView @JvmOverloads constructor(
     )
 
     companion object {
-        private val COLOR_EMERALD = Color.parseColor("#00E676")
-        private val COLOR_MINT = Color.parseColor("#1DE9B6")
-        private val COLOR_TEAL = Color.parseColor("#00BFA5")
         private val COLOR_AMBER = Color.parseColor("#FFB74D")
         private val COLOR_DANGER = Color.parseColor("#FF5252")
     }
@@ -464,11 +1355,23 @@ class Daksh3DOrbView @JvmOverloads constructor(
 fun Daksh3DOrb(
     mode: OrbMode,
     amplitude: Float,
+    persona: PersonaConfig = PersonaRegistry.getActivePersona(),
+    cinematicDanceEnabled: Boolean = PersonaRegistry.isCinematicOrbDanceEnabled(),
+    lowBatteryMode: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     AndroidView(
-        factory = { ctx -> Daksh3DOrbView(ctx) },
+        factory = { ctx ->
+            Daksh3DOrbView(ctx).apply {
+                setPersona(persona)
+                setCinematicDanceEnabled(cinematicDanceEnabled)
+                setLowBatteryMode(lowBatteryMode)
+            }
+        },
         update = { view ->
+            view.setPersona(persona)
+            view.setCinematicDanceEnabled(cinematicDanceEnabled)
+            view.setLowBatteryMode(lowBatteryMode)
             view.setMode(mode)
             view.setAmplitude(amplitude)
         },

@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -103,6 +104,8 @@ import com.daksh.assistant.brain.DakshAction
 import com.daksh.assistant.brain.GeminiBrainClient
 import com.daksh.assistant.data.ConnectionResult
 import com.daksh.assistant.data.GeminiModels
+import com.daksh.assistant.data.PersonaConfig
+import com.daksh.assistant.data.PersonaRegistry
 import com.daksh.assistant.memory.TaskLogEntry
 import com.daksh.assistant.memory.TaskMemoryStore
 import com.daksh.assistant.ui.theme.AmberWash
@@ -129,6 +132,8 @@ import com.example.R
 @Composable
 fun SettingsTabScreen(
     uiState: DakshUiState,
+    activePersona: PersonaConfig = PersonaRegistry.getActivePersona(),
+    onOpenPersonaGallery: () -> Unit = {},
     onApiKeyChanged: (String) -> Unit,
     onToggleApiKeyVisibility: () -> Unit,
     onModelSelected: (String) -> Unit,
@@ -145,6 +150,8 @@ fun SettingsTabScreen(
     hasPhoneContactsPermission: Boolean,
     hasCameraPermission: Boolean,
     isAccessibilityEnabled: Boolean,
+    isNotificationListenerEnabled: Boolean = false,
+    autoReadNotifications: Boolean = true,
     isOverlayServiceRunning: Boolean,
     recentTaskLog: TaskLogEntry?,
     onRequestOverlayPermission: () -> Unit,
@@ -152,10 +159,13 @@ fun SettingsTabScreen(
     onRequestPhoneContactsPermission: () -> Unit,
     onRequestCameraPermission: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
+    onOpenNotificationListenerSettings: () -> Unit = {},
+    onToggleAutoReadNotifications: (Boolean) -> Unit = {},
     onTestCameraVision: () -> Unit,
     onStartOverlayService: () -> Unit,
     onStopOverlayService: () -> Unit,
     onClearTtsError: () -> Unit = {},
+    onToggleCinematicOrbDance: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val focusManager = LocalFocusManager.current
@@ -178,6 +188,20 @@ fun SettingsTabScreen(
             SettingsHeaderRow(
                 reactorState = uiState.reactorState,
                 selectedModel = uiState.selectedModel,
+            )
+
+            PersonaGalleryLauncherButton(
+                activePersona = activePersona,
+                onClick = {
+                    focusManager.clearFocus()
+                    onOpenPersonaGallery()
+                },
+            )
+
+            CinematicOrbDanceToggleCard(
+                enabled = uiState.cinematicOrbDance,
+                activePersona = activePersona,
+                onToggle = onToggleCinematicOrbDance,
             )
 
             ApiConfigPanel(
@@ -236,6 +260,13 @@ fun SettingsTabScreen(
                     focusManager.clearFocus()
                     onSpeakButtonClicked()
                 },
+            )
+
+            NotificationAlertPanel(
+                isNotificationListenerEnabled = isNotificationListenerEnabled,
+                autoReadNotifications = autoReadNotifications,
+                onOpenNotificationListenerSettings = onOpenNotificationListenerSettings,
+                onToggleAutoReadNotifications = onToggleAutoReadNotifications,
             )
 
             OverlayServicePanel(
@@ -1557,9 +1588,16 @@ private fun RecentTaskLogLine(entry: TaskLogEntry?) {
             )
             if (entry != null) {
                 val badgeColor = when (entry.status) {
-                    TaskMemoryStore.STATUS_DONE -> SignalEmerald
-                    TaskMemoryStore.STATUS_PAUSED_CONFIRM -> SignalAmber
-                    TaskMemoryStore.STATUS_RUNNING -> NeonMint
+                    TaskMemoryStore.STATUS_DONE,
+                    TaskMemoryStore.STATUS_COMPLETED,
+                    -> SignalEmerald
+                    TaskMemoryStore.STATUS_PAUSED_CONFIRM,
+                    TaskMemoryStore.STATUS_NEED_USER_INPUT,
+                    -> SignalAmber
+                    TaskMemoryStore.STATUS_RUNNING,
+                    TaskMemoryStore.STATUS_THINKING,
+                    TaskMemoryStore.STATUS_ACTING,
+                    -> NeonMint
                     else -> SignalDanger
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1646,6 +1684,296 @@ private fun PermissionActionRow(
             },
             accentColor = badgeColor,
             textColor = badgeColor,
+        )
+    }
+}
+
+@Composable
+private fun NotificationAlertPanel(
+    isNotificationListenerEnabled: Boolean,
+    autoReadNotifications: Boolean,
+    onOpenNotificationListenerSettings: () -> Unit,
+    onToggleAutoReadNotifications: (Boolean) -> Unit,
+) {
+    val badgeAccent = if (isNotificationListenerEnabled) SignalEmerald else SignalAmber
+    val badgeText = stringResource(
+        if (isNotificationListenerEnabled) R.string.permission_granted else R.string.status_off,
+    )
+    val switchDesc = stringResource(R.string.auto_read_notifications_desc)
+
+    HudPanel(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("notification_alert_panel"),
+        borderColor = if (isNotificationListenerEnabled) SignalEmerald.copy(alpha = 0.36f) else EmeraldSubtleBorder,
+        accentColor = if (isNotificationListenerEnabled) SignalEmerald else EmeraldPrimary,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(width = 3.dp, height = 14.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(badgeAccent),
+                )
+                Text(
+                    text = stringResource(R.string.section_notification_alert),
+                    style = MaterialTheme.typography.titleSmall.copy(
+                        fontFamily = NotoSansDevanagariFontFamily,
+                    ),
+                    color = TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            HudMetaBadge(
+                text = "${stringResource(R.string.notification_access_label)} $badgeText",
+                accentColor = badgeAccent,
+                textColor = badgeAccent,
+                modifier = Modifier.testTag("notification_listener_status_badge"),
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        OutlinedButton(
+            onClick = onOpenNotificationListenerSettings,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("open_notification_listener_settings_button"),
+            shape = RoundedCornerShape(10.dp),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+            border = BorderStroke(
+                width = 1.dp,
+                color = if (isNotificationListenerEnabled) SignalEmerald.copy(alpha = 0.42f) else EmeraldBorder,
+            ),
+            colors = ButtonDefaults.outlinedButtonColors(
+                containerColor = EmeraldGlowWash.copy(alpha = 0.35f),
+                contentColor = NeonMint,
+            ),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.NotificationsNone,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = stringResource(R.string.open_notification_listener_button),
+                style = MaterialTheme.typography.labelLarge.copy(
+                    fontFamily = NotoSansDevanagariFontFamily,
+                ),
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(InputSurface.copy(alpha = 0.78f))
+                .border(1.dp, EmeraldSubtleBorder, RoundedCornerShape(10.dp))
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = stringResource(R.string.auto_read_notifications_label),
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontFamily = NotoSansDevanagariFontFamily,
+                    fontWeight = FontWeight.Medium,
+                ),
+                color = if (autoReadNotifications) TextPrimary else TextSecondary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp),
+            )
+            Switch(
+                checked = autoReadNotifications,
+                onCheckedChange = onToggleAutoReadNotifications,
+                modifier = Modifier
+                    .semantics { contentDescription = switchDesc }
+                    .testTag("auto_read_notifications_switch"),
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = VoidBlack,
+                    checkedTrackColor = EmeraldPrimary,
+                    uncheckedThumbColor = TextSecondary,
+                    uncheckedTrackColor = PanelElevated,
+                    uncheckedBorderColor = EmeraldSubtleBorder,
+                ),
+            )
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Text(
+            text = stringResource(R.string.notification_alert_caption),
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = NotoSansDevanagariFontFamily,
+            ),
+            color = TextMuted,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.testTag("notification_alert_caption"),
+        )
+    }
+}
+
+@Composable
+private fun PersonaGalleryLauncherButton(
+    activePersona: PersonaConfig,
+    onClick: () -> Unit,
+) {
+    val personaAccent = Color(activePersona.primaryColorHex)
+    OutlinedButton(
+        onClick = onClick,
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .testTag("choose_persona_button"),
+        shape = RoundedCornerShape(14.dp),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+        border = BorderStroke(1.2.dp, personaAccent.copy(alpha = 0.55f)),
+        colors = ButtonDefaults.outlinedButtonColors(
+            containerColor = personaAccent.copy(alpha = 0.12f),
+            contentColor = TextPrimary,
+        ),
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.AutoAwesome,
+            contentDescription = null,
+            tint = personaAccent,
+            modifier = Modifier.size(20.dp),
+        )
+        Spacer(modifier = Modifier.width(10.dp))
+        Text(
+            text = stringResource(R.string.choose_persona_button),
+            style = MaterialTheme.typography.titleSmall.copy(
+                fontFamily = NotoSansDevanagariFontFamily,
+                fontWeight = FontWeight.SemiBold,
+            ),
+            color = TextPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .background(personaAccent.copy(alpha = 0.16f))
+                .border(1.dp, personaAccent.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                .padding(horizontal = 8.dp, vertical = 3.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(personaAccent),
+            )
+            Text(
+                text = activePersona.hindiName,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = NotoSansDevanagariFontFamily,
+                    fontWeight = FontWeight.Bold,
+                ),
+                color = personaAccent,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun CinematicOrbDanceToggleCard(
+    enabled: Boolean,
+    activePersona: PersonaConfig,
+    onToggle: (Boolean) -> Unit,
+) {
+    val accent = Color(activePersona.primaryColorHex)
+    val switchDesc = stringResource(R.string.cinematic_orb_dance_desc)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(InputSurface.copy(alpha = 0.78f))
+            .border(
+                width = 1.dp,
+                color = if (enabled) accent.copy(alpha = 0.45f) else EmeraldSubtleBorder,
+                shape = RoundedCornerShape(14.dp),
+            )
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .testTag("cinematic_orb_dance_card"),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.AutoAwesome,
+                    contentDescription = null,
+                    tint = if (enabled) accent else TextMuted,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = stringResource(R.string.cinematic_orb_dance_label),
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontFamily = NotoSansDevanagariFontFamily,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    color = if (enabled) TextPrimary else TextSecondary,
+                )
+            }
+            Switch(
+                checked = enabled,
+                onCheckedChange = onToggle,
+                modifier = Modifier
+                    .semantics { contentDescription = switchDesc }
+                    .testTag("cinematic_orb_dance_switch"),
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = VoidBlack,
+                    checkedTrackColor = accent,
+                    uncheckedThumbColor = TextSecondary,
+                    uncheckedTrackColor = PanelElevated,
+                    uncheckedBorderColor = EmeraldSubtleBorder,
+                ),
+            )
+        }
+        Text(
+            text = stringResource(R.string.cinematic_orb_dance_caption),
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = NotoSansDevanagariFontFamily,
+                lineHeight = 16.sp,
+            ),
+            color = TextMuted,
+            modifier = Modifier.testTag("cinematic_orb_dance_caption"),
         )
     }
 }

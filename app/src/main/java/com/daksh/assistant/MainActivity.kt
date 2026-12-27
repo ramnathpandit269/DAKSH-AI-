@@ -30,6 +30,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.daksh.assistant.agent.DakshTaskLoop
 import com.daksh.assistant.automation.DakshAccessibilityService
 import com.daksh.assistant.memory.TaskMemoryStore
+import com.daksh.assistant.notifications.DakshNotificationListener
+import com.daksh.assistant.notifications.NotificationPrefs
 import com.daksh.assistant.ui.DakshScreen
 import com.daksh.assistant.ui.DakshViewModel
 import com.daksh.assistant.ui.FloatingDakshService
@@ -51,6 +53,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             DakshTheme {
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+                val activePersona by viewModel.activePersona.collectAsStateWithLifecycle()
+                val personaVoices by viewModel.personaVoices.collectAsStateWithLifecycle()
                 val isOverlayRunning by FloatingDakshService.isRunning.collectAsStateWithLifecycle()
                 val isTaskModeActive by FloatingDakshService.isTaskModeActive.collectAsStateWithLifecycle()
                 val liveTaskUpdate by DakshTaskLoop.latestTaskUpdate.collectAsStateWithLifecycle()
@@ -71,6 +75,12 @@ class MainActivity : ComponentActivity() {
                 }
                 var isAccessibilityEnabled by remember {
                     mutableStateOf(DakshAccessibilityService.isEnabledInSettings(this))
+                }
+                var isNotificationListenerEnabled by remember {
+                    mutableStateOf(DakshNotificationListener.isEnabledInSettings(this))
+                }
+                var autoReadNotifications by remember {
+                    mutableStateOf(NotificationPrefs.isAutoReadEnabled(this))
                 }
                 var recentTasks by remember {
                     mutableStateOf(taskMemoryStore.getRecentTasks(limit = 20))
@@ -110,21 +120,35 @@ class MainActivity : ComponentActivity() {
                 val lifecycleOwner = LocalLifecycleOwner.current
                 DisposableEffect(lifecycleOwner) {
                     val observer = LifecycleEventObserver { _, event ->
-                        if (event == Lifecycle.Event.ON_RESUME) {
-                            hasOverlayPermission = FloatingDakshService.canDrawOverlay(this@MainActivity)
-                            hasNotificationPermission = checkNotificationPermission()
-                            hasPhoneContactsPermission = checkPhoneContactsPermission()
-                            hasCameraPermission = checkCameraPermission()
-                            isAccessibilityEnabled = DakshAccessibilityService.isEnabledInSettings(this@MainActivity)
-                            val updatedList = taskMemoryStore.getRecentTasks(limit = 20)
-                            recentTasks = updatedList
-                            recentChats = taskMemoryStore.getRecentChats(limit = 80)
-                            recentTaskLog = taskMemoryStore.getLastActiveTask()
-                                ?: updatedList.firstOrNull()
+                        when (event) {
+                            Lifecycle.Event.ON_RESUME -> {
+                                viewModel.setAppForeground(true)
+                                hasOverlayPermission = FloatingDakshService.canDrawOverlay(this@MainActivity)
+                                hasNotificationPermission = checkNotificationPermission()
+                                hasPhoneContactsPermission = checkPhoneContactsPermission()
+                                hasCameraPermission = checkCameraPermission()
+                                isAccessibilityEnabled = DakshAccessibilityService.isEnabledInSettings(this@MainActivity)
+                                isNotificationListenerEnabled = DakshNotificationListener.isEnabledInSettings(this@MainActivity)
+                                autoReadNotifications = NotificationPrefs.isAutoReadEnabled(this@MainActivity)
+                                val updatedList = taskMemoryStore.getRecentTasks(limit = 20)
+                                recentTasks = updatedList
+                                recentChats = taskMemoryStore.getRecentChats(limit = 80)
+                                recentTaskLog = taskMemoryStore.getLastActiveTask()
+                                    ?: updatedList.firstOrNull()
+                            }
+
+                            Lifecycle.Event.ON_PAUSE -> {
+                                viewModel.setAppForeground(false)
+                            }
+
+                            else -> Unit
                         }
                     }
                     lifecycleOwner.lifecycle.addObserver(observer)
-                    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+                    onDispose {
+                        viewModel.setAppForeground(false)
+                        lifecycleOwner.lifecycle.removeObserver(observer)
+                    }
                 }
 
                 val displayedTaskLog = liveTaskUpdate ?: recentTaskLog
@@ -207,6 +231,10 @@ class MainActivity : ComponentActivity() {
 
                 DakshScreen(
                     uiState = uiState,
+                    activePersona = activePersona,
+                    personaVoices = personaVoices,
+                    onSelectPersona = viewModel::onSelectPersona,
+                    onSetPersonaVoice = viewModel::onSetPersonaVoice,
                     tasks = recentTasks,
                     chats = recentChats,
                     onToggleLiveMode = {
@@ -243,6 +271,8 @@ class MainActivity : ComponentActivity() {
                     hasPhoneContactsPermission = hasPhoneContactsPermission,
                     hasCameraPermission = hasCameraPermission,
                     isAccessibilityEnabled = isAccessibilityEnabled,
+                    isNotificationListenerEnabled = isNotificationListenerEnabled,
+                    autoReadNotifications = autoReadNotifications,
                     isOverlayServiceRunning = isOverlayRunning,
                     recentTaskLog = displayedTaskLog,
                     onRequestOverlayPermission = { openOverlaySettings() },
@@ -266,6 +296,11 @@ class MainActivity : ComponentActivity() {
                         cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                     },
                     onOpenAccessibilitySettings = { openAccessibilitySettings() },
+                    onOpenNotificationListenerSettings = { openNotificationListenerSettings() },
+                    onToggleAutoReadNotifications = { enabled ->
+                        NotificationPrefs.setAutoReadEnabled(this, enabled)
+                        autoReadNotifications = enabled
+                    },
                     onTestCameraVision = {
                         if (checkCameraPermission()) {
                             CameraVisionHelper.launchCapture(
@@ -317,6 +352,7 @@ class MainActivity : ComponentActivity() {
                     },
                     isTaskModeActive = isTaskModeActive,
                     onClearTtsError = viewModel::onClearTtsError,
+                    onToggleCinematicOrbDance = viewModel::onToggleCinematicOrbDance,
                 )
             }
         }
@@ -371,6 +407,18 @@ class MainActivity : ComponentActivity() {
             Toast.makeText(
                 this,
                 "सर, Accessibility सेटिंग्स नहीं खुल सकीं।",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
+
+    private fun openNotificationListenerSettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+        } catch (_: Exception) {
+            Toast.makeText(
+                this,
+                "सर, Notification Access सेटिंग्स नहीं खुल सकीं।",
                 Toast.LENGTH_SHORT,
             ).show()
         }

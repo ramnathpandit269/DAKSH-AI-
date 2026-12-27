@@ -106,4 +106,20 @@
     <string name="task_button_label">TASK</string>
     <string name="task_button_active_desc">Interactive task mode active</string>
     <string name="task_button_idle_desc">Start interactive task mode</string>
+    <string name="section_notification_alert">नोटिफिकेशन अलर्ट</string>
+    <string name="notification_access_label">Notification Access</string>
+    <string name="open_notification_listener_button">परमिशन खोलें</string>
+    <string name="auto_read_notifications_label">नए पर्सनल मैसेज बोलकर सुनाओ</string>
+    <string name="auto_read_notifications_desc">Toggle spoken announcements for new personal messages</string>
+    <string name="notification_alert_caption">ग्रुप और चैनल अपने आप बंद रहेंगे।</string>
+    <string name="choose_persona_button">AI बबल व अवतार चुनें</string>
+    <string name="persona_gallery_title">AI बबल व अवतार</string>
+    <string name="persona_gallery_subtitle">अवतार और आवाज़ चुनें</string>
+    <string name="persona_voice_male">पुरुष</string>
+    <string name="persona_voice_female">महिला</string>
+    <string name="persona_selected_desc">सक्रिय अवतार</string>
+    <string name="back_button_desc">वापस जाएँ</string>
+    <string name="cinematic_orb_dance_label">सिनेमैटिक HUD एनिमेशन (डांस मोड)</string>
+    <string name="cinematic_orb_dance_desc">Toggle cinematic HUD orb dance animations</string>
+    <string name="cinematic_orb_dance_caption">सवाल का जवाब लाते वक्त और बोलते वक्त 3D रिंग एनिमेशन चलेगा। बंद करने पर नॉर्मल पल्स मोड रहेगा।</string>
 </resources>

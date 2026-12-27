@@ -2,6 +2,7 @@ package com.daksh.assistant.actions
 
 import com.daksh.assistant.brain.DakshAction
 import com.daksh.assistant.brain.GeminiBrainClient
+import com.daksh.assistant.data.PersonaRegistry
 
 data class LocalCommand(
     val action: DakshAction,
@@ -29,13 +30,14 @@ object LocalCommandParser {
     const val ACTION_IN_APP_SCROLL = "IN_APP_SCROLL"
     const val ACTION_IN_APP_SEARCH = "IN_APP_SEARCH"
     const val ACTION_IN_APP_CLICK_FIRST = "IN_APP_CLICK_FIRST"
+    const val ACTION_READ_NOTIFICATIONS = "READ_NOTIFICATIONS"
     const val WHATSAPP_TARGET_SEPARATOR = "||"
     const val YOUTUBE_AUTOPLAY_MARKER = "||AUTOPLAY"
 
-    private const val IDENTITY_REPLY_HI =
-        "मेरा नाम दक्ष है, आपका पर्सनल AI असिस्टेंट।"
     private const val CREATOR_REPLY_HI =
         "मुझे अक्षय कुमार प्रजापति ने बनाया है।"
+    private const val PURPOSE_REPLY_HI =
+        "ताकि मैं पढ़ाई, आपके प्रोजेक्ट और रोज़ के काम तेज़ी और आसानी से पूरा कर सकूँ।"
 
     fun bestMatchingCandidate(candidates: List<String>): Pair<String, LocalCommand?> {
         val cleanedList = candidates.map { it.trim() }.filter { it.isNotEmpty() }
@@ -66,11 +68,12 @@ object LocalCommandParser {
         val latin = transliterateDevanagariToLatin(lower)
         val norm = normalizeName(normalizedInput)
 
-        // 0. Identity & Creator (0-API instant replies)
+        // 0. Identity, Creator & Purpose (0-API instant replies)
         if (isIdentityQuestion(lower, latin)) {
+            val activePersona = PersonaRegistry.getActivePersona()
             return LocalCommand(
                 action = DakshAction(
-                    replyHi = IDENTITY_REPLY_HI,
+                    replyHi = "मैं ${activePersona.hindiName} हूँ बॉस!",
                     action = GeminiBrainClient.ACTION_REPLY_ONLY,
                     target = "",
                     needsConfirm = false,
@@ -82,6 +85,17 @@ object LocalCommandParser {
             return LocalCommand(
                 action = DakshAction(
                     replyHi = CREATOR_REPLY_HI,
+                    action = GeminiBrainClient.ACTION_REPLY_ONLY,
+                    target = "",
+                    needsConfirm = false,
+                ),
+                shouldMinimize = false,
+            )
+        }
+        if (isPurposeQuestion(lower, latin)) {
+            return LocalCommand(
+                action = DakshAction(
+                    replyHi = PURPOSE_REPLY_HI,
                     action = GeminiBrainClient.ACTION_REPLY_ONLY,
                     target = "",
                     needsConfirm = false,
@@ -179,6 +193,19 @@ object LocalCommandParser {
                 action = DakshAction(
                     replyHi = "जी बॉस, ठीक है।",
                     action = ACTION_DISMISS_FOLLOW_UP,
+                    target = "",
+                    needsConfirm = false,
+                ),
+                shouldMinimize = false,
+            )
+        }
+
+        // 3.6 On-Demand Personal Notification Check (0-API, checked BEFORE global shade pull)
+        if (isReadNotificationsCommand(lower, latin)) {
+            return LocalCommand(
+                action = DakshAction(
+                    replyHi = "जी बॉस, पर्सनल मैसेज चेक कर रहा हूँ।",
+                    action = ACTION_READ_NOTIFICATIONS,
                     target = "",
                     needsConfirm = false,
                 ),
@@ -299,6 +326,20 @@ object LocalCommandParser {
                     },
                     action = ACTION_YOUTUBE_SEARCH,
                     target = if (autoPlay) "$query$YOUTUBE_AUTOPLAY_MARKER" else query,
+                    needsConfirm = false,
+                ),
+                shouldMinimize = true,
+            )
+        }
+
+        // 6.95 Multi-Step App / E-Commerce / Browser Smart Task (e.g., "Meesho खोलो और ब्लैक हुडी सर्च करो", "Chrome खोलो और ...")
+        parseMultiStepAppTask(normalizedInput, lower, latin)?.let { appTarget ->
+            val displayApp = getDisplayNameForApp(appTarget)
+            return LocalCommand(
+                action = DakshAction(
+                    replyHi = "बॉस, $displayApp खोल रहा हूँ।",
+                    action = GeminiBrainClient.ACTION_APP_TASK,
+                    target = appTarget,
                     needsConfirm = false,
                 ),
                 shouldMinimize = true,
@@ -450,6 +491,9 @@ object LocalCommandParser {
             "आप कौन हैं",
             "तू कौन है",
             "तुम क्या हो",
+            "अपना नाम बताओ",
+            "अपना नाम बता",
+            "तुम्हारा नाम बताओ",
             "तुम्हारा नाम क्या",
             "आपका नाम क्या",
             "तेरा नाम क्या",
@@ -460,10 +504,14 @@ object LocalCommandParser {
             "who are you",
             "what is your name",
             "whats your name",
+            "tell me your name",
             "tell me about yourself",
             "tum kaun ho",
             "aap kaun ho",
             "aap kaun hain",
+            "apna naam batao",
+            "apna naam bata",
+            "tumhara naam batao",
             "tumhara naam kya",
             "aapka naam kya",
         )
@@ -491,6 +539,32 @@ object LocalCommandParser {
             "aapko kisne banaya",
             "tujhe kisne banaya",
             "kisne banaya",
+        )
+        return hiMatch || enMatch
+    }
+
+    private fun isPurposeQuestion(lower: String, latin: String): Boolean {
+        val hiMatch = hasAny(
+            lower,
+            "क्यों बनाया",
+            "तुम्हें क्यों बनाया",
+            "तुम्हे क्यों बनाया",
+            "तुमको क्यों बनाया",
+            "आपको क्यों बनाया",
+            "तुझे क्यों बनाया",
+            "किसलिए बनाया",
+            "तुम्हारा काम क्या है",
+        )
+        val enMatch = hasAny(
+            latin,
+            "why were you made",
+            "why were you created",
+            "why were you built",
+            "why did he make you",
+            "kyon banaya",
+            "kyu banaya",
+            "kyun banaya",
+            "kisliye banaya",
         )
         return hiMatch || enMatch
     }
@@ -554,6 +628,83 @@ object LocalCommandParser {
         else -> null
     }
 
+    private fun isReadNotificationsCommand(lower: String, latin: String): Boolean {
+        val isSendIntent = hasAny(
+            lower,
+            "को मैसेज करो", "को मेसेज करो", "को मैसेज भेज", "को मेसेज भेज",
+            "को लिखो", "लिख दो", "टाइप करो",
+        ) || hasAny(
+            latin,
+            "ko message karo", "ko maisej karo", "ko message bhej", "send message to",
+        )
+        if (isSendIntent) return false
+
+        val directHi = hasAny(
+            lower,
+            "कोई मैसेज आया",
+            "कोई मेसेज आया",
+            "कोई नया मैसेज",
+            "कोई नया मेसेज",
+            "नया मैसेज आया",
+            "छूटा हुआ मैसेज",
+            "छूटा हुआ मेसेज",
+            "छूटे हुए मैसेज",
+            "छूटे हुए मेसेज",
+            "मिस हुआ मैसेज",
+            "मिस हुए मैसेज",
+            "नोटिफिकेशन पढ़",
+            "नोटिफिकेशन सुना",
+            "नोटिफ़िकेशन पढ़",
+            "नोटिफ़िकेशन सुना",
+            "मैसेज पढ़",
+            "मेसेज पढ़",
+            "मैसेज सुना",
+            "मेसेज सुना",
+            "किसका मैसेज आया",
+            "किसका मेसेज आया",
+            "किस किस का मैसेज",
+            "मैसेज किसका आया",
+            "नोटिफिकेशन चेक",
+            "मैसेज चेक",
+        )
+        if (directHi) return true
+
+        val directEn = hasAny(
+            latin,
+            "koi message aaya",
+            "koi maisej aaya",
+            "koi mesej aaya",
+            "koi naya message",
+            "chhoota hua",
+            "chhuta hua",
+            "notification padh",
+            "notifikeshan padh",
+            "notification suna",
+            "notifikeshan suna",
+            "read notification",
+            "read notifications",
+            "read missed message",
+            "read messages",
+            "missed message",
+            "missed messages",
+            "any message",
+            "any new message",
+            "kiska message",
+            "kiska maisej",
+            "kiska mesej",
+            "message padho",
+            "maisej padho",
+            "message sunao",
+        )
+        if (directEn) return true
+
+        val mentionsChatApp = hasAny(lower, "व्हाट्सएप", "इंस्टाग्राम") ||
+            hasAny(latin, "whatsapp", "instagram")
+        val asksIncomingMsg = hasAny(lower, "मैसेज आया", "मेसेज आया", "किसका मैसेज", "कोई मैसेज") ||
+            hasAny(latin, "message aaya", "maisej aaya", "kiska message", "koi message")
+        return mentionsChatApp && asksIncomingMsg
+    }
+
     private fun detectSettingsPanel(lower: String, latin: String): String? {
         val wantsSettings = hasAny(lower, "सेटिंग", "खोलो", "ऑन", "चालू", "दिखाओ") ||
             hasAny(latin, "setting", "open", "show", "kholo", "dikhao", "turn on")
@@ -607,6 +758,107 @@ object LocalCommandParser {
             hasAny(latin, *keywordsEn.toTypedArray())
         val hasConnector = lower.contains(" और ") || latin.contains(" and ") || latin.contains(" aur ")
         return hasAction && hasConnector
+    }
+
+    private fun parseMultiStepAppTask(raw: String, lower: String, latin: String): String? {
+        if (isYouTubeOrMediaCommand(lower, latin)) return null
+        val mentionsWhatsApp = hasAny(lower, "व्हाट्सएप", "व्हाट्सऐप", "वाट्सएप") ||
+            hasAny(latin, "whatsapp")
+        if (mentionsWhatsApp) return null
+
+        val matchedApp = TASK_APP_TARGETS.firstOrNull { appKey ->
+            Regex("""\b${Regex.escape(appKey)}\b""", RegexOption.IGNORE_CASE).containsMatchIn(latin)
+        } ?: return null
+
+        val hasTaskAction = hasAny(
+            lower,
+            "सर्च", "ढूंढ", "खोज", "खरीद", "ऑर्डर", "बुक", "क्लिक", "स्क्रॉल",
+            "दिखा", "कंपेयर", "चेक", "प्राइस", "साइज", "कार्ट",
+        ) || hasAny(
+            latin,
+            "search", "find", "dhundo", "khojo", "buy", "order", "book", "click",
+            "scroll", "compare", "check", "price", "size", "cart", "dikhao",
+        ) || Regex("""https?://\S+|\b[a-z0-9-]+\.(?:com|in|org|net)\b""", RegexOption.IGNORE_CASE)
+            .containsMatchIn(raw)
+
+        if (!hasTaskAction) return null
+
+        val hasConnector = lower.contains(" और ") || lower.contains(" फिर ") ||
+            latin.contains(" and ") || latin.contains(" aur ") || latin.contains(" then ")
+        val hasPrep = hasAny(lower, " पर ", " पे ", " में ") ||
+            Regex("""\b(?:on|in|par|pe|mein)\b""", RegexOption.IGNORE_CASE).containsMatchIn(latin)
+        val hasOpenTrigger = hasAny(lower, "खोल", "ओपन", "चला") ||
+            hasAny(latin, "open", "launch", "khol")
+
+        val isShoppingApp = matchedApp in ECOMMERCE_APP_TARGETS
+        return when {
+            matchedApp == "chrome" && (hasConnector || (hasOpenTrigger && hasTaskAction)) -> "chrome"
+            matchedApp != "chrome" && (hasConnector || (isShoppingApp && (hasOpenTrigger || hasPrep))) -> matchedApp
+            else -> null
+        }
+    }
+
+    fun getDisplayNameForApp(appKey: String): String {
+        val cleaned = appKey.trim()
+        if (cleaned.isEmpty()) return "App"
+        val normalized = normalizeName(cleaned)
+        return CANONICAL_DISPLAY_NAMES[normalized]
+            ?: CANONICAL_DISPLAY_NAMES[cleaned.lowercase()]
+            ?: cleaned.replaceFirstChar { it.uppercase() }
+    }
+
+    fun extractSearchQueryForAppTask(rawGoal: String, targetApp: String): String? {
+        val normalized = normalizeHindiSttTypos(rawGoal.trim())
+        if (normalized.isEmpty()) return null
+        val lower = normalized.lowercase()
+        val latin = transliterateDevanagariToLatin(lower)
+
+        val urlMatch = Regex("""https?://\S+""", RegexOption.IGNORE_CASE).find(normalized)
+        if (urlMatch != null) return urlMatch.value
+
+        val domainMatch = Regex("""\b([a-z0-9-]+\.(?:com|in|org|net|co\.in))\b""", RegexOption.IGNORE_CASE)
+            .find(normalized)
+        if (domainMatch != null && !lower.contains("सर्च") && !latin.contains("search")) {
+            return "https://${domainMatch.groupValues[1]}"
+        }
+
+        val hasSearchIntent = hasAny(lower, "सर्च", "ढूंढ", "खोज", "दिखाओ", "दिखा") ||
+            hasAny(latin, "search", "find", "dhundo", "khojo", "dikhao", "show")
+        if (!hasSearchIntent) return null
+
+        // Focus on the segment up to "सर्च करो" / "search" so trailing steps like "और पहला खोलो" don't pollute query
+        val searchCutRegex = Regex(
+            """(?:सर्च\s*(?:करो|कर\s*दो|कर)|ढूंढो|खोजो|search(?:\s*for)?|find)""",
+            RegexOption.IGNORE_CASE,
+        )
+        val searchMatch = searchCutRegex.find(normalized)
+        var slice = if (searchMatch != null && searchMatch.range.first > 3) {
+            normalized.substring(0, searchMatch.range.first)
+        } else {
+            normalized
+        }
+
+        val appNorm = normalizeName(targetApp)
+        if (appNorm.isNotEmpty()) {
+            slice = slice.replace(Regex("""\b${Regex.escape(appNorm)}\b""", RegexOption.IGNORE_CASE), " ")
+        }
+        if (targetApp.isNotBlank()) {
+            slice = slice.replace(Regex("""\b${Regex.escape(targetApp.trim())}\b""", RegexOption.IGNORE_CASE), " ")
+        }
+
+        val cleaned = slice
+            .replace(
+                Regex("(हे दक्ष|दक्ष|मेरे लिए|कृपया|प्लीज़|प्लीज|जरा|क्रोम|गूगल|ब्राउज़र|ब्राउजर|ऐप|एप|खोल दो|खोलिए|खोलो|खोल|ओपन करो|ओपन|सर्च करो|सर्च कर दो|सर्च|ढूंढो|खोजो|दिखाओ|दिखा|कर दो|करो|और|पर|पे|में|को|की|का|के)", RegexOption.IGNORE_CASE),
+                " ",
+            )
+            .replace(
+                Regex("\\b(hey daksh|daksh|please|for me|chrome|google|browser|app|open|launch|kholo|khol do|khol|search|find|dhundo|khojo|show|dikhao|karo|kar do|and|aur|then|on|in|par|pe|mein|for|to)\\b", RegexOption.IGNORE_CASE),
+                " ",
+            )
+            .replace(Regex("[.,!?;:'\"|।]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return cleaned.takeIf { it.length >= 2 }
     }
 
     private fun parseCallTarget(raw: String, lower: String): String? {
@@ -993,6 +1245,18 @@ object LocalCommandParser {
         "पेटीएम" to "paytm",
         "मीशो" to "meesho",
         "मिशो" to "meesho",
+        "मिंत्रा" to "myntra",
+        "मिन्त्रा" to "myntra",
+        "अजियो" to "ajio",
+        "आजियो" to "ajio",
+        "नायका" to "nykaa",
+        "स्नैपडील" to "snapdeal",
+        "जियोमार्ट" to "jiomart",
+        "बिगबास्केट" to "bigbasket",
+        "मेकमाईट्रिप" to "makemytrip",
+        "आईआरसीटीसी" to "irctc",
+        "बुकमायशो" to "bookmyshow",
+        "शॉप्सी" to "shopsy",
         "फेसबुक" to "facebook",
         "फेसबूक" to "facebook",
         "फेस बुक" to "facebook",
@@ -1128,6 +1392,18 @@ object LocalCommandParser {
         "अमज़ोन" to "amazon",
         "स्नेपचैट" to "snapchat",
         "मिशो" to "meesho",
+        "मिंत्रा" to "myntra",
+        "मिन्त्रा" to "myntra",
+        "अजियो" to "ajio",
+        "आजियो" to "ajio",
+        "नायका" to "nykaa",
+        "स्नैपडील" to "snapdeal",
+        "जियोमार्ट" to "jiomart",
+        "बिगबास्केट" to "bigbasket",
+        "मेकमाईट्रिप" to "makemytrip",
+        "आईआरसीटीसी" to "irctc",
+        "बुकमायशो" to "bookmyshow",
+        "शॉप्सी" to "shopsy",
     )
         .sortedByDescending { it.first.length }
         .map { (typo, canonical) ->
@@ -1138,11 +1414,27 @@ object LocalCommandParser {
             regex to canonical
         }
 
+    private val ECOMMERCE_APP_TARGETS = setOf(
+        "meesho", "amazon", "flipkart", "myntra", "ajio", "nykaa",
+        "snapdeal", "jiomart", "bigbasket", "shopsy", "swiggy",
+        "zomato", "zepto", "blinkit",
+    )
+
+    private val TASK_APP_TARGETS = listOf(
+        "meesho", "amazon", "flipkart", "myntra", "ajio", "nykaa",
+        "snapdeal", "jiomart", "bigbasket", "shopsy", "swiggy", "zomato",
+        "zepto", "blinkit", "chrome", "makemytrip", "irctc", "bookmyshow",
+        "ola", "uber", "rapido", "instagram", "facebook", "telegram",
+        "spotify", "netflix", "hotstar",
+    )
+
     private val CANONICAL_APP_TARGETS = listOf(
         "whatsapp", "instagram", "youtube", "telegram", "paytm", "phonepe",
         "gpay", "googlepay", "facebook", "snapchat", "twitter", "chrome",
         "maps", "spotify", "netflix", "hotstar", "flipkart", "amazon",
-        "meesho", "zomato", "swiggy", "zepto", "blinkit", "gmail",
+        "meesho", "myntra", "ajio", "nykaa", "snapdeal", "jiomart",
+        "bigbasket", "shopsy", "makemytrip", "irctc", "bookmyshow",
+        "zomato", "swiggy", "zepto", "blinkit", "gmail",
         "drive", "gallery", "camera", "calculator", "calendar", "settings",
         "ola", "uber", "rapido",
     )
@@ -1167,6 +1459,16 @@ object LocalCommandParser {
         "flipkart" to "Flipkart",
         "amazon" to "Amazon",
         "meesho" to "Meesho",
+        "myntra" to "Myntra",
+        "ajio" to "Ajio",
+        "nykaa" to "Nykaa",
+        "snapdeal" to "Snapdeal",
+        "jiomart" to "JioMart",
+        "bigbasket" to "BigBasket",
+        "shopsy" to "Shopsy",
+        "makemytrip" to "MakeMyTrip",
+        "irctc" to "IRCTC",
+        "bookmyshow" to "BookMyShow",
         "zomato" to "Zomato",
         "swiggy" to "Swiggy",
         "zepto" to "Zepto",

@@ -2,7 +2,6 @@ package com.daksh.assistant.ui
 
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.PixelFormat
@@ -16,6 +15,8 @@ import android.view.WindowManager
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
+import com.daksh.assistant.data.PersonaConfig
+import com.daksh.assistant.data.PersonaRegistry
 import kotlin.math.sin
 
 class EdgeGlowOverlayView @JvmOverloads constructor(
@@ -24,6 +25,7 @@ class EdgeGlowOverlayView @JvmOverloads constructor(
     defStyleAttr: Int = 0,
 ) : View(context, attrs, defStyleAttr) {
 
+    private var persona: PersonaConfig = PersonaRegistry.getActivePersona(context)
     private var glowActive: Boolean = false
     private var targetAlphaFactor: Float = 0f
     private var currentAlphaFactor: Float = 0f
@@ -93,6 +95,14 @@ class EdgeGlowOverlayView @JvmOverloads constructor(
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
     }
 
+    fun setPersona(newPersona: PersonaConfig) {
+        if (persona != newPersona) {
+            persona = newPersona
+            rebuildSweepShader(cachedWidth, cachedHeight)
+            invalidate()
+        }
+    }
+
     fun setGlowVisible(visible: Boolean) {
         glowActive = visible
         targetAlphaFactor = if (visible) 1f else 0f
@@ -142,23 +152,26 @@ class EdgeGlowOverlayView @JvmOverloads constructor(
         super.onSizeChanged(w, h, oldw, oldh)
         cachedWidth = w
         cachedHeight = h
-        if (w > 0 && h > 0) {
-            sweepShader = SweepGradient(
-                w * 0.5f,
-                h * 0.5f,
-                intArrayOf(
-                    COLOR_EMERALD,
-                    COLOR_CYAN,
-                    COLOR_ELECTRIC_BLUE,
-                    COLOR_PURPLE,
-                    COLOR_MINT,
-                    COLOR_EMERALD,
-                ),
-                floatArrayOf(0f, 0.20f, 0.42f, 0.64f, 0.84f, 1f),
-            )
-            glowPaint.shader = sweepShader
-            rimPaint.shader = sweepShader
-        }
+        rebuildSweepShader(w, h)
+    }
+
+    private fun rebuildSweepShader(w: Int, h: Int) {
+        if (w <= 0 || h <= 0) return
+        val shader = SweepGradient(
+            w * 0.5f,
+            h * 0.5f,
+            intArrayOf(
+                persona.primaryColorHex,
+                persona.secondaryColorHex,
+                persona.accentColorHex,
+                persona.secondaryColorHex,
+                persona.primaryColorHex,
+            ),
+            floatArrayOf(0f, 0.25f, 0.52f, 0.78f, 1f),
+        )
+        sweepShader = shader
+        glowPaint.shader = shader
+        rimPaint.shader = shader
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -202,11 +215,6 @@ class EdgeGlowOverlayView @JvmOverloads constructor(
 
     companion object {
         private const val GLOW_PASSES = 6
-        private val COLOR_EMERALD = Color.parseColor("#00E676")
-        private val COLOR_CYAN = Color.parseColor("#00E5FF")
-        private val COLOR_ELECTRIC_BLUE = Color.parseColor("#2979FF")
-        private val COLOR_PURPLE = Color.parseColor("#D500F9")
-        private val COLOR_MINT = Color.parseColor("#1DE9B6")
 
         fun createOverlayLayoutParams(overlayType: Int): WindowManager.LayoutParams =
             WindowManager.LayoutParams(
@@ -234,11 +242,17 @@ class EdgeGlowOverlayView @JvmOverloads constructor(
 fun DakshEdgeGlowFrame(
     active: Boolean,
     amplitude: Float,
+    persona: PersonaConfig = PersonaRegistry.getActivePersona(),
     modifier: Modifier = Modifier,
 ) {
     AndroidView(
-        factory = { ctx -> EdgeGlowOverlayView(ctx) },
+        factory = { ctx ->
+            EdgeGlowOverlayView(ctx).apply {
+                setPersona(persona)
+            }
+        },
         update = { view ->
+            view.setPersona(persona)
             view.setGlowVisible(active)
             view.setAmplitude(amplitude)
         },

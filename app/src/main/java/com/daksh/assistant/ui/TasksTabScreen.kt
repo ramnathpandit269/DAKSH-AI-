@@ -342,9 +342,16 @@ private fun ChatHistoryCard(entry: ChatHistoryEntry) {
 @Composable
 private fun TaskLogCard(entry: TaskLogEntry) {
     val badgeColor = when (entry.status) {
-        TaskMemoryStore.STATUS_DONE -> SignalEmerald
-        TaskMemoryStore.STATUS_PAUSED_CONFIRM -> SignalAmber
-        TaskMemoryStore.STATUS_RUNNING -> NeonMint
+        TaskMemoryStore.STATUS_DONE,
+        TaskMemoryStore.STATUS_COMPLETED,
+        -> SignalEmerald
+        TaskMemoryStore.STATUS_PAUSED_CONFIRM,
+        TaskMemoryStore.STATUS_NEED_USER_INPUT,
+        -> SignalAmber
+        TaskMemoryStore.STATUS_RUNNING,
+        TaskMemoryStore.STATUS_THINKING,
+        TaskMemoryStore.STATUS_ACTING,
+        -> NeonMint
         else -> SignalDanger
     }
 

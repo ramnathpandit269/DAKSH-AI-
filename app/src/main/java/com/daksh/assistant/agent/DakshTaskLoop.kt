@@ -2,13 +2,17 @@ package com.daksh.assistant.agent
 
 import android.content.Context
 import com.daksh.assistant.actions.IntentActionRouter
+import com.daksh.assistant.actions.LocalCommandParser
 import com.daksh.assistant.automation.DakshAccessibilityService
 import com.daksh.assistant.brain.DakshAction
 import com.daksh.assistant.brain.GeminiBrainClient
+import com.daksh.assistant.data.PersonaConfig
+import com.daksh.assistant.data.PersonaRegistry
 import com.daksh.assistant.memory.TaskLogEntry
 import com.daksh.assistant.memory.TaskMemoryStore
 import com.daksh.assistant.voice.FillerVoiceEngine
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -20,6 +24,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
@@ -31,17 +36,40 @@ class DakshTaskLoop(
     private val memoryStore: TaskMemoryStore = TaskMemoryStore(context),
 ) {
 
+    enum class TaskStatus {
+        IDLE,
+        THINKING,
+        ACTING,
+        NEED_USER_INPUT,
+        COMPLETED,
+        BLOCKED_SENSITIVE,
+    }
+
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val isCancelled = AtomicBoolean(false)
+    private val isPausedForSteer = AtomicBoolean(false)
     private val pendingSteeringInstructions = ConcurrentLinkedQueue<String>()
 
+    private val _taskStatus = MutableStateFlow(TaskStatus.IDLE)
+    val taskStatus: StateFlow<TaskStatus> = _taskStatus.asStateFlow()
+
+    @Volatile
+    private var pendingUserInputDeferred: CompletableDeferred<String?>? = null
     private var activeJob: Job? = null
     private var activeTaskId: Long = -1L
     private var currentStepNumber: Int = 0
     private var lastApiCallAtMs: Long = 0L
+    private var lastSpokenNarration: String = ""
 
     fun isRunning(): Boolean = activeJob?.isActive == true
+
+    fun isWaitingForUserInput(): Boolean =
+        _taskStatus.value == TaskStatus.NEED_USER_INPUT && pendingUserInputDeferred?.isActive == true
+
+    fun setPausedForSteer(paused: Boolean) {
+        isPausedForSteer.set(paused)
+    }
 
     fun steerGoal(instruction: String) {
         val cleaned = instruction.trim()
@@ -49,10 +77,28 @@ class DakshTaskLoop(
         pendingSteeringInstructions.add(cleaned)
     }
 
+    fun submitUserInput(answer: String) {
+        val cleaned = answer.trim()
+        val deferred = pendingUserInputDeferred
+        pendingUserInputDeferred = null
+        if (deferred != null && deferred.isActive) {
+            deferred.complete(cleaned.takeIf { it.isNotEmpty() })
+        }
+    }
+
+    fun cancelUserInput() {
+        val deferred = pendingUserInputDeferred
+        pendingUserInputDeferred = null
+        if (deferred != null && deferred.isActive) {
+            deferred.complete(null)
+        }
+    }
+
     fun start(
         goal: String,
         initialTargetApp: String = "",
         onHudUpdate: (String) -> Unit,
+        onNeedUserInput: ((question: String) -> Unit)? = null,
         onTaskFinished: ((completedCleanly: Boolean) -> Unit)? = null,
     ) {
         val cleanedGoal = goal.trim()
@@ -60,12 +106,15 @@ class DakshTaskLoop(
 
         stopTask()
         isCancelled.set(false)
+        isPausedForSteer.set(false)
         pendingSteeringInstructions.clear()
         currentStepNumber = 0
         lastApiCallAtMs = 0L
+        lastSpokenNarration = ""
 
         val taskId = memoryStore.startTask(cleanedGoal)
         activeTaskId = taskId
+        setStatus(TaskStatus.THINKING)
         publishLatestTask(taskId)
 
         activeJob = scope.launch {
@@ -74,6 +123,7 @@ class DakshTaskLoop(
                 goal = cleanedGoal,
                 initialTargetApp = initialTargetApp.trim(),
                 onHudUpdate = onHudUpdate,
+                onNeedUserInput = onNeedUserInput,
                 onTaskFinished = onTaskFinished,
             )
         }
@@ -81,7 +131,11 @@ class DakshTaskLoop(
 
     fun stopTask() {
         isCancelled.set(true)
+        isPausedForSteer.set(false)
         pendingSteeringInstructions.clear()
+        pendingUserInputDeferred?.cancel()
+        pendingUserInputDeferred = null
+
         val jobToCancel = activeJob
         activeJob = null
         jobToCancel?.cancel()
@@ -97,6 +151,7 @@ class DakshTaskLoop(
             publishLatestTask(idToStop)
         }
         activeTaskId = -1L
+        setStatus(TaskStatus.IDLE)
     }
 
     private suspend fun runLoop(
@@ -104,6 +159,7 @@ class DakshTaskLoop(
         goal: String,
         initialTargetApp: String,
         onHudUpdate: (String) -> Unit,
+        onNeedUserInput: ((question: String) -> Unit)?,
         onTaskFinished: ((completedCleanly: Boolean) -> Unit)?,
     ) {
         val history = mutableListOf<String>()
@@ -112,45 +168,142 @@ class DakshTaskLoop(
         var lastErrorNote = ""
 
         try {
-            // Optional initial app launch if Gemini passed a specific target app
+            // Smart Mic Rule: Keep mic OFF while opening apps, clicking, loading, or scrolling
+            voice.stopListening()
+
+            val inlineQuery = LocalCommandParser.extractSearchQueryForAppTask(goal, initialTargetApp)
+            val isChromeLaunch = initialTargetApp.equals("chrome", ignoreCase = true) ||
+                initialTargetApp.equals("browser", ignoreCase = true)
+            val displayApp = LocalCommandParser.getDisplayNameForApp(initialTargetApp)
+
             if (initialTargetApp.isNotEmpty()) {
-                val launchMsg = IntentActionRouter.execute(
-                    context = appContext,
-                    action = DakshAction(
-                        replyHi = "जी बॉस, $initialTargetApp खोल रहा हूँ।",
-                        action = GeminiBrainClient.ACTION_APP_TASK,
-                        target = initialTargetApp,
-                        needsConfirm = false,
-                    ),
-                    userPrompt = goal,
-                )
-                history.add("OPEN_APP('$initialTargetApp') -> $launchMsg")
-                updateMemory(taskId, 0, "OPEN_APP $initialTargetApp", TaskMemoryStore.STATUS_RUNNING)
-                postHud(onHudUpdate, launchMsg)
-                delay(INITIAL_APP_SETTLE_MS)
+                setStatus(TaskStatus.ACTING)
+                if (isChromeLaunch && !inlineQuery.isNullOrBlank()) {
+                    val launchMsg = IntentActionRouter.execute(
+                        context = appContext,
+                        action = DakshAction(
+                            replyHi = "बॉस, Chrome खोल दिया, अब $inlineQuery सर्च कर रहा हूँ।",
+                            action = GeminiBrainClient.ACTION_CHROME,
+                            target = inlineQuery,
+                            needsConfirm = false,
+                        ),
+                        userPrompt = goal,
+                    )
+                    val narration = "बॉस, Chrome खोल दिया, अब $inlineQuery सर्च कर रहा हूँ।"
+                    history.add("OPEN_CHROME('$inlineQuery') -> $launchMsg")
+                    updateMemory(taskId, 0, "Chrome: $inlineQuery", TaskMemoryStore.STATUS_ACTING)
+                    postHud(onHudUpdate, narration)
+                    speakStepNarration(narration)
+                    delay(INITIAL_APP_SETTLE_MS)
+                } else {
+                    val launchMsg = IntentActionRouter.execute(
+                        context = appContext,
+                        action = DakshAction(
+                            replyHi = "जी बॉस, $displayApp खोल रहा हूँ।",
+                            action = GeminiBrainClient.ACTION_APP_TASK,
+                            target = initialTargetApp,
+                            needsConfirm = false,
+                        ),
+                        userPrompt = goal,
+                    )
+                    val launchFailed = launchMsg.contains("इंस्टॉल नहीं") ||
+                        launchMsg.contains("खुल नहीं सका") ||
+                        launchMsg.contains("साफ़ नहीं मिला")
+                    if (launchFailed) {
+                        updateMemory(taskId, 0, launchMsg, TaskMemoryStore.STATUS_STOPPED)
+                        activeTaskId = -1L
+                        setStatus(TaskStatus.IDLE)
+                        postHud(onHudUpdate, launchMsg)
+                        voice.speakAndAwait(launchMsg)
+                        notifyFinished(onTaskFinished, false)
+                        return
+                    }
+                    val openNarration = if (!inlineQuery.isNullOrBlank()) {
+                        "बॉस, $displayApp खोल दिया, अब $inlineQuery सर्च कर रहा हूँ।"
+                    } else {
+                        "बॉस, $displayApp खोल दिया, अब स्क्रीन देख रहा हूँ।"
+                    }
+                    history.add("OPEN_APP('$displayApp') -> $launchMsg")
+                    updateMemory(taskId, 0, "OPEN_APP $displayApp", TaskMemoryStore.STATUS_ACTING)
+                    postHud(onHudUpdate, openNarration)
+                    speakStepNarration(openNarration)
+                    delay(INITIAL_APP_SETTLE_MS)
+                }
             }
 
-            if (DakshAccessibilityService.instance == null) {
-                val msg = "बॉस, ऑटो क्लिकिंग के लिए Accessibility Service चालू करें।"
+            val initialService = DakshAccessibilityService.instance
+            if (initialService == null) {
+                val msg = "बॉस, ऑटो क्लिकिंग के लिए Settings में Accessibility Service चालू करें।"
                 updateMemory(taskId, 0, "Waiting for AccessibilityService", TaskMemoryStore.STATUS_PAUSED_CONFIRM)
+                activeTaskId = -1L
+                setStatus(TaskStatus.IDLE)
                 postHud(onHudUpdate, msg)
-                voice.speakFinal(msg) { onTaskFinished?.invoke(false) }
+                voice.speakAndAwait(msg)
+                notifyFinished(onTaskFinished, false)
+                return
+            }
+
+            // Fast first-step in-app search for shopping/browse tasks (e.g. "Meesho खोलो और ब्लैक हुडी सर्च करो")
+            if (!isChromeLaunch && !inlineQuery.isNullOrBlank() && !isCancelled.get()) {
+                val searchOk = performInAppSearchAwait(initialService, inlineQuery)
+                if (searchOk) {
+                    val searchedMsg = "$displayApp खोल दिया, $inlineQuery सर्च कर दिया बॉस।"
+                    history.add("IN_APP_SEARCH('$inlineQuery') -> OK")
+                    updateMemory(taskId, 0, "Search '$inlineQuery'", TaskMemoryStore.STATUS_ACTING)
+                    postHud(onHudUpdate, searchedMsg)
+                    speakStepNarration(searchedMsg)
+                    delay(INITIAL_APP_SETTLE_MS)
+                    if (!brain.hasApiKey()) {
+                        updateMemory(taskId, 1, "Search completed offline", TaskMemoryStore.STATUS_COMPLETED)
+                        activeTaskId = -1L
+                        setStatus(TaskStatus.COMPLETED)
+                        voice.speakAndAwait(searchedMsg)
+                        notifyFinished(onTaskFinished, true)
+                        return
+                    }
+                }
+            }
+
+            if (!brain.hasApiKey()) {
+                if (isChromeLaunch && !inlineQuery.isNullOrBlank()) {
+                    val doneMsg = "बॉस, Chrome खोल दिया, $inlineQuery सर्च कर दिया।"
+                    updateMemory(taskId, 1, "Chrome search opened", TaskMemoryStore.STATUS_COMPLETED)
+                    activeTaskId = -1L
+                    setStatus(TaskStatus.COMPLETED)
+                    postHud(onHudUpdate, doneMsg)
+                    voice.speakAndAwait(doneMsg)
+                    notifyFinished(onTaskFinished, true)
+                    return
+                }
+                val noKeyMsg = "बॉस, ऐप खोल दिया है। आगे के स्मार्ट स्टेप्स के लिए Settings में Gemini API Key सेव करें।"
+                updateMemory(taskId, 0, "API key required for screen loop", TaskMemoryStore.STATUS_STOPPED)
+                activeTaskId = -1L
+                setStatus(TaskStatus.IDLE)
+                postHud(onHudUpdate, noKeyMsg)
+                voice.speakAndAwait(noKeyMsg)
+                notifyFinished(onTaskFinished, false)
                 return
             }
 
             for (step in 1..MAX_STEPS) {
+                waitWhilePausedForSteer()
                 if (isCancelled.get() || !scope.isActive) {
                     markStopped(taskId, step - 1, "Cancelled")
                     return
                 }
                 currentStepNumber = step
+                // Keep microphone OFF during screen reading, AI thinking, clicking, loading, and scrolling
+                voice.stopListening()
 
                 val service = DakshAccessibilityService.instance
                 if (service == null) {
                     val msg = "सर, Accessibility Service बंद हो गई है। कृपया दोबारा चालू करें।"
                     updateMemory(taskId, step, "AccessibilityService lost", TaskMemoryStore.STATUS_PAUSED_CONFIRM)
+                    activeTaskId = -1L
+                    setStatus(TaskStatus.IDLE)
                     postHud(onHudUpdate, msg)
-                    voice.speakFinal(msg) { onTaskFinished?.invoke(false) }
+                    voice.speakAndAwait(msg)
+                    notifyFinished(onTaskFinished, false)
                     return
                 }
 
@@ -158,26 +311,27 @@ class DakshTaskLoop(
                     val steer = pendingSteeringInstructions.poll() ?: break
                     activeGoal = "$goal | User steering: $steer"
                     history.add("USER STEERING -> $steer")
-                    updateMemory(taskId, step, "STEER: ${steer.take(32)}", TaskMemoryStore.STATUS_RUNNING)
+                    updateMemory(taskId, step, "STEER: ${steer.take(32)}", TaskMemoryStore.STATUS_THINKING)
                     consecutiveFailures = 0
                 }
 
-                // Step b: Read compact screen elements (max 40 nodes, zero screenshots)
+                setStatus(TaskStatus.THINKING)
+                updateMemory(taskId, step, "THINKING", TaskMemoryStore.STATUS_THINKING)
+
                 val screenDump = service.dumpScreenElements()
 
-                // Step c: Enforce minimum 3.5-second spacing between Gemini API calls
                 val elapsed = System.currentTimeMillis() - lastApiCallAtMs
                 if (lastApiCallAtMs > 0L && elapsed < MIN_API_SPACING_MS) {
-                    val waitMs = MIN_API_SPACING_MS - elapsed
-                    delay(waitMs)
+                    delay(MIN_API_SPACING_MS - elapsed)
                 }
 
+                waitWhilePausedForSteer()
                 if (isCancelled.get()) {
                     markStopped(taskId, step, "Cancelled before API call")
                     return
                 }
 
-                // Step d: Ask GeminiBrainClient for next ReAct step JSON
+                val persona = PersonaRegistry.getActivePersona(appContext)
                 val stepPrompt = buildStepPrompt(
                     goal = activeGoal,
                     step = step,
@@ -190,7 +344,7 @@ class DakshTaskLoop(
 
                 var rawJsonResponse: String? = null
                 brain.askRawJson(
-                    systemInstructionText = REACT_SYSTEM_INSTRUCTION,
+                    systemInstructionText = buildTaskSystemInstruction(persona),
                     userText = stepPrompt,
                     onStatus = { status ->
                         if (status == GeminiBrainClient.STATUS_RETRYING) {
@@ -202,135 +356,225 @@ class DakshTaskLoop(
                     },
                 )
 
+                waitWhilePausedForSteer()
                 if (isCancelled.get()) {
                     markStopped(taskId, step, "Cancelled after API call")
                     return
                 }
 
-                val decision = parseReActStep(rawJsonResponse)
+                val decision = parseStepDecision(rawJsonResponse)
                 if (decision == null) {
                     consecutiveFailures += 1
                     lastErrorNote = "Previous model response was empty or invalid JSON."
-                    updateMemory(taskId, step, "Invalid step JSON (retry)", TaskMemoryStore.STATUS_RUNNING)
+                    updateMemory(taskId, step, "Invalid step JSON (retry)", TaskMemoryStore.STATUS_THINKING)
                     if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
                         val failMsg = "बॉस, आगे का कदम तय नहीं हो सका। कृपया दोबारा कोशिश करें।"
                         updateMemory(taskId, step, "Failed after retries", TaskMemoryStore.STATUS_STOPPED)
+                        activeTaskId = -1L
+                        setStatus(TaskStatus.IDLE)
                         postHud(onHudUpdate, failMsg)
-                        voice.speakFinal(failMsg) { onTaskFinished?.invoke(false) }
+                        voice.speakAndAwait(failMsg)
+                        notifyFinished(onTaskFinished, false)
                         return
                     }
                     delay(RETRY_WAIT_MS)
                     continue
                 }
 
-                val hudThought = decision.thoughtHi.ifBlank { "कदम $step चल रहा है..." }
-                postHud(onHudUpdate, hudThought)
+                val hudSay = decision.say.ifBlank { "कदम $step चल रहा है..." }
+                postHud(onHudUpdate, hudSay)
 
-                // Step e: Execute op via AccessibilityService or IntentActionRouter
-                when (decision.op) {
-                    OP_DONE -> {
-                        val doneSummary = decision.thoughtHi.ifBlank { "जी बॉस, आपका काम पूरा हो गया है।" }
-                        updateMemory(taskId, step, "DONE", TaskMemoryStore.STATUS_DONE)
+                // Hard in-screen safety lock before executing any step
+                if (decision.action == ACTION_BLOCKED || isDecisionSensitive(decision)) {
+                    triggerBlockedSensitive(taskId, step, onHudUpdate, onTaskFinished)
+                    return
+                }
+
+                when (decision.action) {
+                    ACTION_DONE -> {
+                        val doneSummary = decision.say.ifBlank { "जी बॉस, आपका काम पूरा हो गया है।" }
+                        updateMemory(taskId, step, "DONE", TaskMemoryStore.STATUS_COMPLETED)
+                        memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, doneSummary)
                         activeTaskId = -1L
+                        setStatus(TaskStatus.COMPLETED)
                         postHud(onHudUpdate, doneSummary)
-                        voice.speakFinal(doneSummary) { onTaskFinished?.invoke(true) }
+                        voice.speakAndAwait(doneSummary)
+                        notifyFinished(onTaskFinished, true)
                         return
                     }
 
-                    OP_ASK_USER -> {
-                        val askMsg = decision.thoughtHi.ifBlank { "बॉस, कृपया आगे क्या करना है बता दीजिए।" }
-                        updateMemory(taskId, step, "ASK_USER", TaskMemoryStore.STATUS_PAUSED_CONFIRM)
-                        activeTaskId = -1L
-                        postHud(onHudUpdate, askMsg)
-                        voice.speakFinal(askMsg) { onTaskFinished?.invoke(false) }
-                        return
-                    }
+                    ACTION_ASK_USER -> {
+                        val question = decision.say.ifBlank { "बॉस, आगे कौन-सा विकल्प चुनूँ?" }
+                        setStatus(TaskStatus.NEED_USER_INPUT)
+                        updateMemory(taskId, step, "ASK_USER: ${question.take(40)}", TaskMemoryStore.STATUS_NEED_USER_INPUT)
+                        memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, question)
+                        postHud(onHudUpdate, question)
 
-                    OP_CLICK -> {
-                        val clickResult = service.clickNodeSafe(decision.index)
-                        if (clickResult == DakshAccessibilityService.RESULT_BLOCKED_SENSITIVE) {
-                            updateMemory(
-                                taskId,
-                                step,
-                                "BLOCKED_SENSITIVE idx=${decision.index}",
-                                TaskMemoryStore.STATUS_PAUSED_CONFIRM,
-                            )
-                            activeTaskId = -1L
-                            postHud(onHudUpdate, SENSITIVE_STOP_MESSAGE_HI)
-                            voice.speakFinal(SENSITIVE_STOP_MESSAGE_HI) { onTaskFinished?.invoke(false) }
+                        // Smart Mic Rule: Wait until TTS COMPLETES speaking before turning ON mic!
+                        voice.speakAndAwait(question)
+
+                        if (isCancelled.get() || !scope.isActive) {
+                            markStopped(taskId, step, "Cancelled during question")
                             return
                         }
-                        if (clickResult == DakshAccessibilityService.RESULT_CLICKED) {
-                            consecutiveFailures = 0
-                            history.add("CLICK[${decision.index}] -> OK")
-                            updateMemory(taskId, step, "CLICK [${decision.index}]", TaskMemoryStore.STATUS_RUNNING)
-                        } else {
+
+                        if (onNeedUserInput == null) {
+                            activeTaskId = -1L
+                            notifyFinished(onTaskFinished, false)
+                            return
+                        }
+
+                        val deferred = CompletableDeferred<String?>()
+                        pendingUserInputDeferred = deferred
+                        withContext(Dispatchers.Main) {
+                            if (!isCancelled.get()) {
+                                onNeedUserInput(question)
+                            } else if (deferred.isActive) {
+                                deferred.complete(null)
+                            }
+                        }
+
+                        val userReply = try {
+                            deferred.await()
+                        } finally {
+                            pendingUserInputDeferred = null
+                        }
+
+                        if (isCancelled.get() || userReply.isNullOrBlank()) {
+                            markStopped(taskId, step, "User ended input")
+                            notifyFinished(onTaskFinished, false)
+                            return
+                        }
+
+                        // Turn mic OFF cleanly, record user's choice, and resume loop!
+                        voice.stopListening()
+                        consecutiveFailures = 0
+                        activeGoal = "$goal | Latest user choice: $userReply"
+                        history.add("ASK_USER('$question') -> USER CHOICE: '$userReply'")
+                        setStatus(TaskStatus.THINKING)
+                        updateMemory(taskId, step, "CHOICE: ${userReply.take(32)}", TaskMemoryStore.STATUS_THINKING)
+                        delay(450L)
+                        continue
+                    }
+
+                    ACTION_CLICK -> {
+                        setStatus(TaskStatus.ACTING)
+                        val resolvedIdx = resolveTargetIndex(service, decision.target)
+                        if (resolvedIdx == null) {
                             consecutiveFailures += 1
-                            lastErrorNote = "CLICK[${decision.index}] failed ($clickResult); tried alternate move."
-                            history.add("CLICK[${decision.index}] -> $clickResult")
-                            updateMemory(taskId, step, "CLICK [${decision.index}] FAILED ($clickResult)", TaskMemoryStore.STATUS_RUNNING)
+                            lastErrorNote = "Target '${decision.target}' was not found on screen."
+                            history.add("CLICK('${decision.target}') -> NOT_FOUND")
+                            updateMemory(taskId, step, "Target not found", TaskMemoryStore.STATUS_ACTING)
                             attemptAlternateRecovery(service, consecutiveFailures)
+                        } else {
+                            if (service.isSensitiveNodeAt(resolvedIdx)) {
+                                triggerBlockedSensitive(taskId, step, onHudUpdate, onTaskFinished)
+                                return
+                            }
+                            speakStepNarration(decision.say)
+                            val clickResult = service.clickNodeSafe(resolvedIdx)
+                            if (clickResult == DakshAccessibilityService.RESULT_BLOCKED_SENSITIVE) {
+                                triggerBlockedSensitive(taskId, step, onHudUpdate, onTaskFinished)
+                                return
+                            }
+                            if (clickResult == DakshAccessibilityService.RESULT_CLICKED) {
+                                consecutiveFailures = 0
+                                history.add("CLICK[$resolvedIdx '${decision.target}'] -> OK")
+                                updateMemory(taskId, step, decision.say.ifBlank { "CLICK [$resolvedIdx]" }, TaskMemoryStore.STATUS_ACTING)
+                            } else {
+                                consecutiveFailures += 1
+                                lastErrorNote = "CLICK[$resolvedIdx] failed ($clickResult); tried alternate move."
+                                history.add("CLICK[$resolvedIdx] -> $clickResult")
+                                updateMemory(taskId, step, "CLICK [$resolvedIdx] FAILED", TaskMemoryStore.STATUS_ACTING)
+                                attemptAlternateRecovery(service, consecutiveFailures)
+                            }
                         }
                     }
 
-                    OP_TYPE -> {
-                        val ok = service.typeText(decision.index, decision.text)
-                        if (ok) {
-                            consecutiveFailures = 0
-                            history.add("TYPE[${decision.index}, '${decision.text.take(24)}'] -> OK")
-                            updateMemory(taskId, step, "TYPE [${decision.index}] '${decision.text.take(30)}'", TaskMemoryStore.STATUS_RUNNING)
-                        } else {
+                    ACTION_TYPE -> {
+                        setStatus(TaskStatus.ACTING)
+                        val resolvedIdx = resolveTargetIndex(service, decision.target)
+                        if (resolvedIdx == null) {
                             consecutiveFailures += 1
-                            lastErrorNote = "TYPE[${decision.index}] failed; waiting and retrying."
-                            history.add("TYPE[${decision.index}] -> FAILED")
-                            updateMemory(taskId, step, "TYPE [${decision.index}] FAILED", TaskMemoryStore.STATUS_RUNNING)
+                            lastErrorNote = "Editable field '${decision.target}' not found on screen."
+                            history.add("TYPE('${decision.target}') -> NOT_FOUND")
+                            updateMemory(taskId, step, "Input field not found", TaskMemoryStore.STATUS_ACTING)
                             attemptAlternateRecovery(service, consecutiveFailures)
+                        } else {
+                            if (service.isSensitiveNodeAt(resolvedIdx)) {
+                                triggerBlockedSensitive(taskId, step, onHudUpdate, onTaskFinished)
+                                return
+                            }
+                            speakStepNarration(decision.say)
+                            val shouldSubmit = service.isSearchField(resolvedIdx) ||
+                                looksLikeSearchIntent(activeGoal, decision.say)
+                            val ok = service.typeText(resolvedIdx, decision.text, submit = shouldSubmit)
+                            if (ok) {
+                                if (shouldSubmit) {
+                                    delay(450L)
+                                    withContext(Dispatchers.Main) {
+                                        service.tryClickSubmitSearchOnScreen()
+                                    }
+                                }
+                                consecutiveFailures = 0
+                                history.add("TYPE[$resolvedIdx, '${decision.text.take(24)}'] -> OK")
+                                updateMemory(taskId, step, decision.say.ifBlank { "TYPE '${decision.text.take(24)}'" }, TaskMemoryStore.STATUS_ACTING)
+                            } else {
+                                consecutiveFailures += 1
+                                lastErrorNote = "TYPE[$resolvedIdx] failed; waiting and retrying."
+                                history.add("TYPE[$resolvedIdx] -> FAILED")
+                                updateMemory(taskId, step, "TYPE FAILED", TaskMemoryStore.STATUS_ACTING)
+                                attemptAlternateRecovery(service, consecutiveFailures)
+                            }
                         }
                     }
 
-                    OP_SCROLL_DOWN -> {
-                        val ok = service.scroll("DOWN")
+                    ACTION_SCROLL -> {
+                        setStatus(TaskStatus.ACTING)
+                        val dir = if (decision.target.contains("up", ignoreCase = true) ||
+                            decision.target.contains("ऊपर")
+                        ) {
+                            "UP"
+                        } else {
+                            "DOWN"
+                        }
+                        speakStepNarration(decision.say)
+                        val ok = service.scroll(dir)
                         consecutiveFailures = if (ok) 0 else consecutiveFailures + 1
-                        history.add("SCROLL_DOWN -> ${if (ok) "OK" else "FAILED"}")
-                        updateMemory(taskId, step, "SCROLL_DOWN", TaskMemoryStore.STATUS_RUNNING)
+                        history.add("SCROLL_$dir -> ${if (ok) "OK" else "FAILED"}")
+                        updateMemory(taskId, step, decision.say.ifBlank { "SCROLL_$dir" }, TaskMemoryStore.STATUS_ACTING)
                         if (!ok) {
-                            lastErrorNote = "SCROLL_DOWN failed."
+                            lastErrorNote = "SCROLL_$dir failed."
                             delay(RETRY_WAIT_MS)
                         }
                     }
 
-                    OP_SCROLL_UP -> {
-                        val ok = service.scroll("UP")
-                        consecutiveFailures = if (ok) 0 else consecutiveFailures + 1
-                        history.add("SCROLL_UP -> ${if (ok) "OK" else "FAILED"}")
-                        updateMemory(taskId, step, "SCROLL_UP", TaskMemoryStore.STATUS_RUNNING)
-                        if (!ok) {
-                            lastErrorNote = "SCROLL_UP failed."
-                            delay(RETRY_WAIT_MS)
-                        }
-                    }
-
-                    OP_BACK -> {
+                    ACTION_BACK -> {
+                        setStatus(TaskStatus.ACTING)
+                        speakStepNarration(decision.say)
                         val ok = service.performGlobal("BACK")
                         consecutiveFailures = if (ok) 0 else consecutiveFailures + 1
                         history.add("BACK -> ${if (ok) "OK" else "FAILED"}")
-                        updateMemory(taskId, step, "BACK", TaskMemoryStore.STATUS_RUNNING)
+                        updateMemory(taskId, step, decision.say.ifBlank { "BACK" }, TaskMemoryStore.STATUS_ACTING)
                     }
 
-                    OP_OPEN_APP -> {
+                    ACTION_OPEN_APP -> {
+                        setStatus(TaskStatus.ACTING)
+                        val appToOpen = decision.target.ifBlank { decision.text }
+                        speakStepNarration(decision.say)
                         val msg = IntentActionRouter.execute(
                             context = appContext,
                             action = DakshAction(
-                                replyHi = hudThought,
+                                replyHi = hudSay,
                                 action = GeminiBrainClient.ACTION_APP_TASK,
-                                target = decision.text,
+                                target = appToOpen,
                                 needsConfirm = false,
                             ),
                             userPrompt = goal,
                         )
                         consecutiveFailures = 0
-                        history.add("OPEN_APP('${decision.text}') -> $msg")
-                        updateMemory(taskId, step, "OPEN_APP ${decision.text}", TaskMemoryStore.STATUS_RUNNING)
+                        history.add("OPEN_APP('$appToOpen') -> $msg")
+                        updateMemory(taskId, step, decision.say.ifBlank { "OPEN_APP $appToOpen" }, TaskMemoryStore.STATUS_ACTING)
                         delay(INITIAL_APP_SETTLE_MS)
                     }
                 }
@@ -339,29 +583,106 @@ class DakshTaskLoop(
                     val failMsg = "बॉस, लगातार कई बार प्रयास करने पर भी यह कदम पूरा नहीं हुआ। कृपया स्क्रीन देख लें।"
                     updateMemory(taskId, step, "Stopped after max failures", TaskMemoryStore.STATUS_STOPPED)
                     activeTaskId = -1L
+                    setStatus(TaskStatus.IDLE)
                     postHud(onHudUpdate, failMsg)
-                    voice.speakFinal(failMsg) { onTaskFinished?.invoke(false) }
+                    voice.speakAndAwait(failMsg)
+                    notifyFinished(onTaskFinished, false)
                     return
                 }
 
                 delay(STEP_UI_SETTLE_MS)
             }
 
-            // Reached max 12 steps safely
             val limitMsg = "बॉस, सुरक्षा के लिए $MAX_STEPS कदम के बाद रुक गया हूँ।"
             updateMemory(taskId, MAX_STEPS, "Reached max step limit", TaskMemoryStore.STATUS_STOPPED)
             activeTaskId = -1L
+            setStatus(TaskStatus.IDLE)
             postHud(onHudUpdate, limitMsg)
-            voice.speakFinal(limitMsg) { onTaskFinished?.invoke(false) }
+            voice.speakAndAwait(limitMsg)
+            notifyFinished(onTaskFinished, false)
         } catch (_: CancellationException) {
             markStopped(taskId, currentStepNumber, "Cancelled")
         } catch (e: Exception) {
             val errMsg = "सर, टास्क लूप में त्रुटि आई: ${e.localizedMessage ?: "error"}"
             updateMemory(taskId, currentStepNumber, "Error: ${e.localizedMessage.orEmpty()}", TaskMemoryStore.STATUS_STOPPED)
             activeTaskId = -1L
+            setStatus(TaskStatus.IDLE)
             postHud(onHudUpdate, errMsg)
-            voice.speakFinal(errMsg) { onTaskFinished?.invoke(false) }
+            voice.speakAndAwait(errMsg)
+            notifyFinished(onTaskFinished, false)
         }
+    }
+
+    private suspend fun triggerBlockedSensitive(
+        taskId: Long,
+        step: Int,
+        onHudUpdate: (String) -> Unit,
+        onTaskFinished: ((completedCleanly: Boolean) -> Unit)?,
+    ) {
+        setStatus(TaskStatus.BLOCKED_SENSITIVE)
+        updateMemory(
+            taskId,
+            step,
+            "BLOCKED_SENSITIVE",
+            TaskMemoryStore.STATUS_BLOCKED_SENSITIVE,
+        )
+        memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, SENSITIVE_STOP_MESSAGE_HI)
+        activeTaskId = -1L
+        postHud(onHudUpdate, SENSITIVE_STOP_MESSAGE_HI)
+        voice.speakAndAwait(SENSITIVE_STOP_MESSAGE_HI)
+        notifyFinished(onTaskFinished, false)
+    }
+
+    private suspend fun performInAppSearchAwait(
+        service: DakshAccessibilityService,
+        query: String,
+    ): Boolean {
+        val deferred = CompletableDeferred<Boolean>()
+        withContext(Dispatchers.Main) {
+            try {
+                service.searchInCurrentApp(query) { ok ->
+                    if (deferred.isActive) {
+                        deferred.complete(ok)
+                    }
+                }
+            } catch (_: Exception) {
+                if (deferred.isActive) deferred.complete(false)
+            }
+        }
+        return withTimeoutOrNull(2600L) { deferred.await() } == true
+    }
+
+    private suspend fun waitWhilePausedForSteer() {
+        while (isPausedForSteer.get() && !isCancelled.get() && scope.isActive) {
+            delay(120L)
+        }
+    }
+
+    private fun speakStepNarration(say: String) {
+        val cleaned = say.trim()
+        if (cleaned.isEmpty() || cleaned == lastSpokenNarration) return
+        lastSpokenNarration = cleaned
+        voice.speakNarration(cleaned)
+    }
+
+    private fun resolveTargetIndex(service: DakshAccessibilityService, target: String): Int? {
+        val cleaned = target.trim()
+        if (cleaned.isEmpty()) return null
+        return service.findIndexedNodeByTarget(cleaned)
+    }
+
+    private fun isDecisionSensitive(decision: StepDecision): Boolean {
+        if (decision.action != ACTION_CLICK && decision.action != ACTION_TYPE) return false
+        return DakshAccessibilityService.isSensitiveActionText(decision.target) ||
+            DakshAccessibilityService.isSensitiveActionText(decision.text)
+    }
+
+    private fun looksLikeSearchIntent(goal: String, say: String): Boolean {
+        val combined = "$goal $say".lowercase()
+        return combined.contains("search") ||
+            combined.contains("सर्च") ||
+            combined.contains("ढूंढ") ||
+            combined.contains("खोज")
     }
 
     private suspend fun attemptAlternateRecovery(
@@ -381,7 +702,7 @@ class DakshTaskLoop(
         history: List<String>,
         lastError: String,
     ): String {
-        val recentHistory = history.takeLast(3).joinToString(" | ").ifBlank { "none" }
+        val recentHistory = history.takeLast(4).joinToString(" | ").ifBlank { "none" }
         return buildString {
             appendLine("Goal: $goal")
             appendLine("Step: $step/$MAX_STEPS")
@@ -394,7 +715,18 @@ class DakshTaskLoop(
         }
     }
 
-    internal fun parseReActStep(rawText: String?): ReActStep? {
+    private fun buildTaskSystemInstruction(persona: PersonaConfig): String =
+        "You are ${persona.hindiName} (${persona.codeName}), an interactive Hindi/Hinglish Android UI assistant. " +
+            "Personality: ${persona.styleBadge} (${persona.styleSubtitle}). Address user as \"बॉस\" or \"सर\". " +
+            "Execute the user's goal step by step on the visible screen. " +
+            "Whenever the screen shows user choices (e.g. clothing size S/M/L/XL, color, variant, price options, website/result choice, or missing form info), DO NOT guess — return action=\"ask_user\" and ask naturally in 1 short Hindi sentence in \"say\" (example: \"बॉस, यहाँ कीमत ₹499 है। कौन-सा साइज चुनूँ?\"). " +
+            "CRITICAL SAFETY LOCK: NEVER click or type into Pay, Buy Now, Place Order, Checkout, UPI, Bank PIN, OTP, or CAPTCHA screens; immediately return action=\"blocked\" with say=\"बॉस, पेमेंट/आखिरी कन्फ़र्मेशन आप खुद कर दें।\". " +
+            "For every action, write a short natural 1-line Hindi narration in \"say\". " +
+            "For \"target\", pass the numeric element index (e.g. \"5\") or exact visible label, or \"DOWN\"/\"UP\" for scroll. " +
+            "Respond ONLY in raw JSON with no markdown fences matching this exact schema: " +
+            "{\"action\":\"click|type|scroll|back|ask_user|done|blocked\",\"target\":\"...\",\"text\":\"...\",\"say\":\"short 1-line Hindi narration\"}"
+
+    internal fun parseStepDecision(rawText: String?): StepDecision? {
         if (rawText.isNullOrBlank()) return null
         var cleaned = rawText.trim()
         if (cleaned.startsWith("```")) {
@@ -414,17 +746,45 @@ class DakshTaskLoop(
 
         return try {
             val obj = JSONObject(cleaned.substring(start, end + 1))
-            val op = obj.optString("op", "").trim().uppercase()
-            if (op !in ALLOWED_OPS) return null
-            ReActStep(
-                thoughtHi = obj.optString("thought_hi", "").trim(),
-                op = op,
-                index = obj.optInt("index", 0),
-                text = obj.optString("text", "").trim(),
+            val rawAction = obj.optString("action", "")
+                .ifBlank { obj.optString("op", "") }
+                .trim()
+                .lowercase()
+            val rawTarget = obj.optString("target", "").trim()
+            val legacyIndex = if (obj.has("index")) obj.optInt("index", 0) else 0
+            val text = obj.optString("text", "").trim()
+            val say = obj.optString("say", "")
+                .ifBlank { obj.optString("thought_hi", "") }
+                .trim()
+
+            val (normalizedAction, normalizedTarget) = when (rawAction) {
+                "click" -> ACTION_CLICK to (rawTarget.ifBlank { if (legacyIndex > 0) legacyIndex.toString() else "" })
+                "type" -> ACTION_TYPE to (rawTarget.ifBlank { if (legacyIndex > 0) legacyIndex.toString() else "" })
+                "scroll" -> ACTION_SCROLL to (rawTarget.ifBlank { "DOWN" })
+                "scroll_down" -> ACTION_SCROLL to "DOWN"
+                "scroll_up" -> ACTION_SCROLL to "UP"
+                "back" -> ACTION_BACK to ""
+                "open_app" -> ACTION_OPEN_APP to rawTarget
+                "ask_user" -> ACTION_ASK_USER to rawTarget
+                "done" -> ACTION_DONE to rawTarget
+                "blocked" -> ACTION_BLOCKED to rawTarget
+                else -> return null
+            }
+
+            StepDecision(
+                action = normalizedAction,
+                target = normalizedTarget,
+                text = text,
+                say = say,
             )
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun setStatus(status: TaskStatus) {
+        _taskStatus.value = status
+        _activeTaskStatus.value = status
     }
 
     private fun updateMemory(taskId: Long, step: Int, lastAction: String, status: String) {
@@ -436,6 +796,7 @@ class DakshTaskLoop(
         memoryStore.updateStep(taskId, step, reason, TaskMemoryStore.STATUS_STOPPED)
         publishLatestTask(taskId)
         activeTaskId = -1L
+        setStatus(TaskStatus.IDLE)
     }
 
     private fun publishLatestTask(taskId: Long) {
@@ -451,51 +812,47 @@ class DakshTaskLoop(
         }
     }
 
-    internal data class ReActStep(
-        val thoughtHi: String,
-        val op: String,
-        val index: Int,
+    private suspend fun notifyFinished(
+        onTaskFinished: ((completedCleanly: Boolean) -> Unit)?,
+        completedCleanly: Boolean,
+    ) {
+        if (onTaskFinished == null) return
+        withContext(Dispatchers.Main) {
+            onTaskFinished(completedCleanly)
+        }
+    }
+
+    internal data class StepDecision(
+        val action: String,
+        val target: String,
         val text: String,
+        val say: String,
     )
 
     companion object {
         private const val MAX_STEPS = 12
         private const val MAX_CONSECUTIVE_FAILURES = 3
-        private const val MIN_API_SPACING_MS = 3500L
-        private const val RETRY_WAIT_MS = 2000L
+        private const val MIN_API_SPACING_MS = 3200L
+        private const val RETRY_WAIT_MS = 1800L
         private const val INITIAL_APP_SETTLE_MS = 1800L
         private const val STEP_UI_SETTLE_MS = 900L
 
-        private const val OP_CLICK = "CLICK"
-        private const val OP_TYPE = "TYPE"
-        private const val OP_SCROLL_DOWN = "SCROLL_DOWN"
-        private const val OP_SCROLL_UP = "SCROLL_UP"
-        private const val OP_BACK = "BACK"
-        private const val OP_OPEN_APP = "OPEN_APP"
-        private const val OP_DONE = "DONE"
-        private const val OP_ASK_USER = "ASK_USER"
+        private const val ACTION_CLICK = "click"
+        private const val ACTION_TYPE = "type"
+        private const val ACTION_SCROLL = "scroll"
+        private const val ACTION_BACK = "back"
+        private const val ACTION_OPEN_APP = "open_app"
+        private const val ACTION_ASK_USER = "ask_user"
+        private const val ACTION_DONE = "done"
+        private const val ACTION_BLOCKED = "blocked"
 
-        private val ALLOWED_OPS = setOf(
-            OP_CLICK,
-            OP_TYPE,
-            OP_SCROLL_DOWN,
-            OP_SCROLL_UP,
-            OP_BACK,
-            OP_OPEN_APP,
-            OP_DONE,
-            OP_ASK_USER,
-        )
-
-        private const val SENSITIVE_STOP_MESSAGE_HI =
-            "बॉस, आगे पेमेंट या ज़रूरी बटन है। आप खुद चेक करके कन्फ़र्म कर दीजिए।"
-
-        private const val REACT_SYSTEM_INSTRUCTION =
-            "You are DAKSH (दक्ष), an autonomous Android UI assistant operating step by step. " +
-                "Never click payment, UPI, PIN, OTP, or final order confirmation buttons; instead return op='ASK_USER'. " +
-                "Respond ONLY in raw JSON with no markdown fences, matching this exact schema: " +
-                "{\"thought_hi\":\"short respectful Hindi/Hinglish status calling user बॉस/सर\",\"op\":\"CLICK|TYPE|SCROLL_DOWN|SCROLL_UP|BACK|OPEN_APP|DONE|ASK_USER\",\"index\":0,\"text\":\"\"}"
+        const val SENSITIVE_STOP_MESSAGE_HI =
+            "बॉस, पेमेंट/आखिरी कन्फ़र्मेशन आप खुद कर दें।"
 
         private val _latestTaskUpdate = MutableStateFlow<TaskLogEntry?>(null)
         val latestTaskUpdate: StateFlow<TaskLogEntry?> = _latestTaskUpdate.asStateFlow()
+
+        private val _activeTaskStatus = MutableStateFlow(TaskStatus.IDLE)
+        val activeTaskStatus: StateFlow<TaskStatus> = _activeTaskStatus.asStateFlow()
     }
 }

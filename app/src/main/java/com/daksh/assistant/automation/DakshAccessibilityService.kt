@@ -48,10 +48,11 @@ class DakshAccessibilityService : AccessibilityService() {
 
         val pkg = root.packageName?.toString().orEmpty().ifBlank { "unknown" }
         val lines = mutableListOf<String>()
+        val infoSnippets = LinkedHashSet<String>()
         lines.add("[0] pkg=$pkg")
 
         var nextIndex = 1
-        traverseForDump(root, lines) { node ->
+        traverseForDump(root, lines, infoSnippets) { node ->
             if (nextIndex > MAX_DUMP_NODES) {
                 false
             } else {
@@ -63,7 +64,55 @@ class DakshAccessibilityService : AccessibilityService() {
             }
         }
 
+        if (infoSnippets.isNotEmpty()) {
+            val compactInfo = infoSnippets.joinToString(" | ").take(360)
+            lines.add("INFO: $compactInfo")
+        }
+
         return lines.joinToString(separator = "\n")
+    }
+
+    fun findIndexedNodeByTarget(target: String): Int? {
+        val trimmed = target.trim().removePrefix("[").removeSuffix("]").trim()
+        if (trimmed.isEmpty()) return null
+        trimmed.toIntOrNull()?.let { numericIdx ->
+            if (indexedNodes.containsKey(numericIdx)) return numericIdx
+        }
+        val query = trimmed.lowercase()
+        var containsMatch: Int? = null
+        for ((index, node) in indexedNodes) {
+            val label = extractLabel(node).lowercase()
+            val shortId = extractShortId(node).lowercase()
+            if (label == query || shortId == query) {
+                return index
+            }
+            if (containsMatch == null && query.length >= 2 &&
+                (label.contains(query) || shortId.contains(query))
+            ) {
+                containsMatch = index
+            }
+        }
+        return containsMatch
+    }
+
+    fun isSearchField(index: Int): Boolean {
+        val node = indexedNodes[index] ?: return false
+        val label = extractLabel(node).lowercase()
+        val id = extractShortId(node).lowercase()
+        return label.contains("search") || label.contains("खोज") || label.contains("सर्च") ||
+            label.contains("url") || label.contains("web address") ||
+            id.contains("search") || id.contains("query") || id.contains("url_bar")
+    }
+
+    fun isSensitiveNodeAt(index: Int): Boolean {
+        val node = indexedNodes[index] ?: return false
+        return isSensitiveNode(node)
+    }
+
+    fun tryClickSubmitSearchOnScreen(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val submitNode = findSearchSubmitNode(root) ?: return false
+        return clickNodeHierarchy(submitNode) == RESULT_CLICKED
     }
 
     fun clickNode(index: Int): Boolean {
@@ -575,6 +624,8 @@ class DakshAccessibilityService : AccessibilityService() {
             append(node.text?.toString().orEmpty())
             append(' ')
             append(node.contentDescription?.toString().orEmpty())
+            append(' ')
+            append(extractShortId(node))
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 append(' ')
                 append(node.hintText?.toString().orEmpty())
@@ -588,14 +639,14 @@ class DakshAccessibilityService : AccessibilityService() {
                 append(' ')
                 append(child.contentDescription?.toString().orEmpty())
             }
-        }.lowercase()
-
-        return SENSITIVE_KEYWORDS.any { keyword -> combined.contains(keyword) }
+        }
+        return isSensitiveActionText(combined)
     }
 
     private fun traverseForDump(
         node: AccessibilityNodeInfo?,
         lines: MutableList<String>,
+        infoSnippets: LinkedHashSet<String>,
         recordNode: (AccessibilityNodeInfo) -> Boolean,
     ) {
         if (node == null || lines.size > MAX_DUMP_NODES) return
@@ -606,9 +657,16 @@ class DakshAccessibilityService : AccessibilityService() {
             false
         }
 
-        if (visible && shouldIncludeInDump(node)) {
-            val keepGoing = recordNode(node)
-            if (!keepGoing) return
+        if (visible) {
+            if (shouldIncludeInDump(node)) {
+                val keepGoing = recordNode(node)
+                if (!keepGoing) return
+            } else if (infoSnippets.size < MAX_INFO_SNIPPETS && !node.isClickable && !isEditTextClass(node)) {
+                val txt = node.text?.toString()?.trim()?.replace(Regex("\\s+"), " ").orEmpty()
+                if (txt.length in 2..70) {
+                    infoSnippets.add(txt)
+                }
+            }
         }
 
         val childCount = try {
@@ -623,7 +681,7 @@ class DakshAccessibilityService : AccessibilityService() {
             } catch (_: Exception) {
                 null
             }
-            traverseForDump(child, lines, recordNode)
+            traverseForDump(child, lines, infoSnippets, recordNode)
         }
     }
 
@@ -713,20 +771,52 @@ class DakshAccessibilityService : AccessibilityService() {
         const val RESULT_FAILED = "FAILED"
 
         private const val MAX_DUMP_NODES = 40
+        private const val MAX_INFO_SNIPPETS = 12
 
         private val SENSITIVE_KEYWORDS = listOf(
-            "pay",
+            "pay now",
+            "proceed to pay",
+            "make payment",
+            "complete payment",
             "place order",
             "order now",
             "confirm order",
+            "buy now",
+            "checkout",
+            "check out",
             "upi",
-            "pin",
+            "bank pin",
+            "atm pin",
+            "upi pin",
+            "mpin",
+            "enter pin",
+            "cvv",
             "otp",
-            "proceed to pay",
+            "captcha",
+            "i am not a robot",
+            "verify you are human",
             "पेमेंट",
             "ऑर्डर करें",
+            "अभी खरीदें",
             "भुगतान",
+            "पिन डालें",
+            "ओटीपी",
+            "कैप्चा",
         )
+
+        private val SENSITIVE_WORD_REGEX = Regex(
+            """\b(?:pay|pin|otp|upi|cvv|captcha|mpin)\b""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        fun isSensitiveActionText(raw: String): Boolean {
+            if (raw.isBlank()) return false
+            val lower = raw.lowercase()
+            if (SENSITIVE_KEYWORDS.any { lower.contains(it) }) {
+                return true
+            }
+            return SENSITIVE_WORD_REGEX.containsMatchIn(lower)
+        }
 
         private val CHROME_SKIP_TOKENS = listOf(
             "navigate up", "back", "search", "menu", "more options", "share",

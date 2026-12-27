@@ -15,6 +15,8 @@ import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import android.util.Log
 import com.daksh.assistant.actions.LocalCommandParser
+import com.daksh.assistant.data.PersonaRegistry
+import com.daksh.assistant.data.PersonaVoiceGender
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -24,6 +26,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -85,6 +88,12 @@ class FillerVoiceEngine(context: Context) {
     private var streamCharBudget: Int = 0
     private var streamFallbackJob: Job? = null
 
+    @Volatile
+    private var currentVoiceGender: PersonaVoiceGender = PersonaVoiceGender.MALE
+
+    @Volatile
+    private var usingPitchFallbackForGender = false
+
     private val hindiLocale: Locale = Locale.forLanguageTag(LOCALE_HINDI_TAG)
 
     private data class PendingSpeech(
@@ -96,7 +105,32 @@ class FillerVoiceEngine(context: Context) {
     )
 
     init {
+        PersonaRegistry.init(appContext)
+        currentVoiceGender = PersonaRegistry.getActiveVoiceGender(appContext)
         initTts(isRetry = false)
+        observePersonaVoiceChanges()
+    }
+
+    private fun observePersonaVoiceChanges() {
+        scope.launch {
+            combine(
+                PersonaRegistry.activePersonaFlow,
+                PersonaRegistry.voiceMapFlow,
+            ) { activePersona, voiceMap ->
+                voiceMap[activePersona.id] ?: activePersona.defaultVoice
+            }.collect { desiredGender ->
+                if (desiredGender != currentVoiceGender || isTtsReady.get()) {
+                    currentVoiceGender = desiredGender
+                    runOnMain {
+                        val engine = tts
+                        if (isTtsReady.get() && engine != null && !isReleased.get()) {
+                            configureHindiVoice(engine, desiredGender)
+                            applyTtsTuning(engine)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private fun initTts(isRetry: Boolean) {
@@ -136,7 +170,7 @@ class FillerVoiceEngine(context: Context) {
                             tts = newEngine
                             Log.i(TAG, "TTS initialized using $engineLabel")
                             configureAudioAttributes(newEngine)
-                            configureHindiMaleVoice(newEngine)
+                            configureHindiVoice(newEngine, currentVoiceGender)
                             applyTtsTuning(newEngine)
                             attachUtteranceListener(newEngine)
                             isTtsReady.set(true)
@@ -228,7 +262,11 @@ class FillerVoiceEngine(context: Context) {
         putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
     }
 
-    private fun configureHindiMaleVoice(engine: TextToSpeech) {
+    private fun configureHindiVoice(
+        engine: TextToSpeech,
+        gender: PersonaVoiceGender = PersonaRegistry.getActiveVoiceGender(appContext),
+    ) {
+        currentVoiceGender = gender
         val langResult = engine.setLanguage(hindiLocale)
         if (langResult == TextToSpeech.LANG_MISSING_DATA ||
             langResult == TextToSpeech.LANG_NOT_SUPPORTED
@@ -242,37 +280,60 @@ class FillerVoiceEngine(context: Context) {
             engine.setLanguage(Locale.getDefault())
         }
 
-        val bestMaleVoice = try {
-            selectBestHindiMaleVoice(engine.voices.orEmpty())
+        val (bestVoice, distinctGenderFound) = try {
+            selectBestHindiVoiceForGender(engine.voices.orEmpty(), gender)
         } catch (e: Exception) {
             recordTtsError("TTS voice list error: ${e.message ?: e.javaClass.simpleName}")
-            null
+            null to false
         }
-        if (bestMaleVoice != null) {
+        usingPitchFallbackForGender = !distinctGenderFound
+        if (bestVoice != null) {
             try {
-                engine.voice = bestMaleVoice
-                _selectedVoiceName.value = bestMaleVoice.name
+                engine.voice = bestVoice
+                _selectedVoiceName.value = bestVoice.name
             } catch (e: Exception) {
-                recordTtsError("Voice set failed (${bestMaleVoice.name}): ${e.message ?: "error"}")
+                recordTtsError("Voice set failed (${bestVoice.name}): ${e.message ?: "error"}")
             }
         }
     }
 
-    private fun selectBestHindiMaleVoice(voices: Set<Voice>): Voice? {
+    private fun selectBestHindiVoiceForGender(
+        voices: Set<Voice>,
+        targetGender: PersonaVoiceGender,
+    ): Pair<Voice?, Boolean> {
         val hindiVoices = voices.filter { voice ->
             val lang = voice.locale?.language.orEmpty()
             lang.equals("hi", ignoreCase = true) ||
                 voice.name.startsWith("hi-", ignoreCase = true) ||
                 voice.name.startsWith("hi_", ignoreCase = true)
         }
-        if (hindiVoices.isEmpty()) return null
+        if (hindiVoices.isEmpty()) return null to false
 
-        return hindiVoices.maxByOrNull { voice ->
-            scoreHindiMaleVoice(voice)
+        val explicitGenderMatches = hindiVoices.filter { voice ->
+            isExplicitGenderVoice(voice, targetGender)
+        }
+        if (explicitGenderMatches.isNotEmpty()) {
+            val best = explicitGenderMatches.maxByOrNull { scoreHindiVoice(it, targetGender) }
+            return best to true
+        }
+
+        val bestFallback = hindiVoices.maxByOrNull { scoreHindiVoice(it, targetGender) }
+        return bestFallback to false
+    }
+
+    private fun isExplicitGenderVoice(voice: Voice, targetGender: PersonaVoiceGender): Boolean {
+        val name = voice.name.lowercase(Locale.ROOT)
+        val featuresText = voice.features?.joinToString(" ")?.lowercase(Locale.ROOT).orEmpty()
+        val combined = "$name $featuresText"
+        val isExplicitFemale = FEMALE_TOKENS.any { token -> combined.contains(token) }
+        val isExplicitMale = MALE_TOKENS.any { token -> combined.contains(token) }
+        return when (targetGender) {
+            PersonaVoiceGender.MALE -> isExplicitMale && !isExplicitFemale
+            PersonaVoiceGender.FEMALE -> isExplicitFemale && !isExplicitMale
         }
     }
 
-    private fun scoreHindiMaleVoice(voice: Voice): Int {
+    private fun scoreHindiVoice(voice: Voice, targetGender: PersonaVoiceGender): Int {
         val name = voice.name.lowercase(Locale.ROOT)
         var score = 0
 
@@ -280,13 +341,16 @@ class FillerVoiceEngine(context: Context) {
             score += 40
         }
 
-        // Strongly prefer explicit male voice tags & known Hindi male TTS IDs
         val isExplicitFemale = FEMALE_TOKENS.any { token -> name.contains(token) }
         val isExplicitMale = MALE_TOKENS.any { token -> name.contains(token) }
+        val matchesTarget = (targetGender == PersonaVoiceGender.MALE && isExplicitMale) ||
+            (targetGender == PersonaVoiceGender.FEMALE && isExplicitFemale)
+        val matchesOpposite = (targetGender == PersonaVoiceGender.MALE && isExplicitFemale) ||
+            (targetGender == PersonaVoiceGender.FEMALE && isExplicitMale)
 
-        if (isExplicitMale) {
+        if (matchesTarget) {
             score += 120
-        } else if (isExplicitFemale) {
+        } else if (matchesOpposite) {
             score -= 100
         }
 
@@ -410,7 +474,15 @@ class FillerVoiceEngine(context: Context) {
     private fun applyTtsTuning(engine: TextToSpeech?) {
         if (engine == null) return
         try {
-            engine.setPitch(FIXED_PITCH)
+            val pitch = if (usingPitchFallbackForGender) {
+                when (currentVoiceGender) {
+                    PersonaVoiceGender.MALE -> FALLBACK_PITCH_MALE
+                    PersonaVoiceGender.FEMALE -> FALLBACK_PITCH_FEMALE
+                }
+            } else {
+                FIXED_PITCH
+            }
+            engine.setPitch(pitch)
             engine.setSpeechRate(FIXED_SPEECH_RATE)
         } catch (e: Exception) {
             recordTtsError("TTS pitch/rate error: ${e.message ?: e.javaClass.simpleName}")
@@ -697,6 +769,28 @@ class FillerVoiceEngine(context: Context) {
         cancelFillerTimer()
     }
 
+    fun speakNarration(text: String) {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty() || isReleased.get()) return
+        val utteranceId = "${UTTERANCE_NARRATION_PREFIX}_${finalUtteranceSeq.incrementAndGet()}"
+        speakOnMain(cleaned, utteranceId = utteranceId, flush = true)
+    }
+
+    suspend fun speakAndAwait(text: String) {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty() || isReleased.get()) return
+        kotlinx.coroutines.suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation {
+                stopTtsPlayback()
+            }
+            speakFinal(cleaned) {
+                if (cont.isActive) {
+                    cont.resumeWith(Result.success(Unit))
+                }
+            }
+        }
+    }
+
     fun speakFinal(text: String, onFinished: (() -> Unit)? = null) {
         finalDelivered.set(true)
         cancelFillerTimer()
@@ -889,7 +983,9 @@ class FillerVoiceEngine(context: Context) {
     private fun speakOnMain(text: String, utteranceId: String, flush: Boolean) {
         runOnMain {
             if (isReleased.get()) return@runOnMain
-            if (!utteranceId.startsWith(UTTERANCE_FINAL_PREFIX) && finalDelivered.get()) return@runOnMain
+            val allowAfterFinal = utteranceId.startsWith(UTTERANCE_FINAL_PREFIX) ||
+                utteranceId.startsWith(UTTERANCE_NARRATION_PREFIX)
+            if (!allowAfterFinal && finalDelivered.get()) return@runOnMain
             val item = PendingSpeech(
                 text = text,
                 utteranceId = utteranceId,
@@ -960,6 +1056,8 @@ class FillerVoiceEngine(context: Context) {
         private const val TAG = "DakshTTS"
         private const val GOOGLE_TTS_PACKAGE = "com.google.android.tts"
         const val FIXED_PITCH = 1.0f
+        const val FALLBACK_PITCH_MALE = 0.92f
+        const val FALLBACK_PITCH_FEMALE = 1.12f
         const val FIXED_SPEECH_RATE = 1.0f
         private const val ERROR_CODE_SERVER_DISCONNECTED = 11
         private const val ERROR_CODE_LANGUAGE_NOT_SUPPORTED = 12
@@ -990,6 +1088,7 @@ class FillerVoiceEngine(context: Context) {
         private const val UTTERANCE_RETRY_FILLER = "daksh_retry_filler"
         private const val UTTERANCE_FINAL_PREFIX = "daksh_final"
         private const val UTTERANCE_STREAM_PREFIX = "daksh_stream"
+        private const val UTTERANCE_NARRATION_PREFIX = "daksh_narration"
         private const val MAX_TTS_INIT_RETRIES = 3
         private const val TTS_RETRY_BACKOFF_MS = 700L
 

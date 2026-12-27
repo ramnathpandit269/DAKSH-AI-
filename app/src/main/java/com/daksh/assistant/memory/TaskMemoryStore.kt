@@ -25,6 +25,16 @@ data class ChatHistoryEntry(
     val timestamp: Long,
 )
 
+data class NotificationLogEntry(
+    val id: Long,
+    val notifKey: String,
+    val appLabel: String,
+    val packageName: String,
+    val senderName: String,
+    val messageText: String,
+    val timestamp: Long,
+)
+
 class TaskMemoryStore(context: Context) : SQLiteOpenHelper(
     context.applicationContext,
     DB_NAME,
@@ -35,12 +45,14 @@ class TaskMemoryStore(context: Context) : SQLiteOpenHelper(
     override fun onCreate(db: SQLiteDatabase) {
         createTaskLogsTable(db)
         createChatHistoryTable(db)
+        createNotificationLogsTable(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         // Keep existing logs intact across upgrades.
         createTaskLogsTable(db)
         createChatHistoryTable(db)
+        createNotificationLogsTable(db)
     }
 
     private fun createTaskLogsTable(db: SQLiteDatabase) {
@@ -66,6 +78,22 @@ class TaskMemoryStore(context: Context) : SQLiteOpenHelper(
                 $COL_CHAT_ROLE TEXT NOT NULL,
                 $COL_CHAT_TEXT TEXT NOT NULL,
                 $COL_CHAT_TIMESTAMP INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+    }
+
+    private fun createNotificationLogsTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_NOTIFICATION_LOGS (
+                $COL_NOTIF_ID INTEGER PRIMARY KEY AUTOINCREMENT,
+                $COL_NOTIF_KEY TEXT NOT NULL,
+                $COL_APP_LABEL TEXT NOT NULL,
+                $COL_PACKAGE_NAME TEXT NOT NULL,
+                $COL_SENDER_NAME TEXT NOT NULL,
+                $COL_MESSAGE_TEXT TEXT NOT NULL,
+                $COL_NOTIF_TIMESTAMP INTEGER NOT NULL
             )
             """.trimIndent(),
         )
@@ -113,8 +141,14 @@ class TaskMemoryStore(context: Context) : SQLiteOpenHelper(
             readableDatabase.query(
                 TABLE_TASK_LOGS,
                 PROJECTION,
-                "$COL_STATUS = ? OR $COL_STATUS = ?",
-                arrayOf(STATUS_RUNNING, STATUS_PAUSED_CONFIRM),
+                "$COL_STATUS IN (?, ?, ?, ?, ?)",
+                arrayOf(
+                    STATUS_RUNNING,
+                    STATUS_THINKING,
+                    STATUS_ACTING,
+                    STATUS_NEED_USER_INPUT,
+                    STATUS_PAUSED_CONFIRM,
+                ),
                 null,
                 null,
                 "$COL_UPDATED_AT DESC",
@@ -194,6 +228,83 @@ class TaskMemoryStore(context: Context) : SQLiteOpenHelper(
         }
     }
 
+    fun insertNotificationLog(
+        notifKey: String,
+        appLabel: String,
+        packageName: String,
+        senderName: String,
+        messageText: String,
+        timestamp: Long = System.currentTimeMillis(),
+    ): Long {
+        val cleanedSender = senderName.trim()
+        val cleanedMsg = messageText.trim()
+        if (cleanedSender.isEmpty() || cleanedMsg.isEmpty()) return -1L
+
+        val values = ContentValues().apply {
+            put(COL_NOTIF_KEY, notifKey.take(300))
+            put(COL_APP_LABEL, appLabel.trim().take(80))
+            put(COL_PACKAGE_NAME, packageName.trim().take(120))
+            put(COL_SENDER_NAME, cleanedSender.take(160))
+            put(COL_MESSAGE_TEXT, cleanedMsg.take(1200))
+            put(COL_NOTIF_TIMESTAMP, timestamp)
+        }
+
+        val db = writableDatabase
+        return try {
+            db.beginTransaction()
+            val rowId = db.insert(TABLE_NOTIFICATION_LOGS, null, values)
+            if (rowId != -1L) {
+                db.execSQL(
+                    """
+                    DELETE FROM $TABLE_NOTIFICATION_LOGS
+                    WHERE $COL_NOTIF_ID NOT IN (
+                        SELECT $COL_NOTIF_ID FROM $TABLE_NOTIFICATION_LOGS
+                        ORDER BY $COL_NOTIF_TIMESTAMP DESC, $COL_NOTIF_ID DESC
+                        LIMIT $MAX_NOTIFICATION_LOGS
+                    )
+                    """.trimIndent(),
+                )
+                db.setTransactionSuccessful()
+                _notificationUpdatedSeq.value = _notificationUpdatedSeq.value + 1L
+            }
+            rowId
+        } catch (_: Exception) {
+            -1L
+        } finally {
+            try {
+                if (db.inTransaction()) {
+                    db.endTransaction()
+                }
+            } catch (_: Exception) {
+                // Ignore endTransaction error.
+            }
+        }
+    }
+
+    fun getRecentNotificationLogs(limit: Int = 5): List<NotificationLogEntry> {
+        val safeLimit = limit.coerceIn(1, MAX_NOTIFICATION_LOGS)
+        return try {
+            readableDatabase.query(
+                TABLE_NOTIFICATION_LOGS,
+                NOTIFICATION_PROJECTION,
+                null,
+                null,
+                null,
+                null,
+                "$COL_NOTIF_TIMESTAMP DESC, $COL_NOTIF_ID DESC",
+                safeLimit.toString(),
+            ).use { cursor ->
+                val list = mutableListOf<NotificationLogEntry>()
+                while (cursor.moveToNext()) {
+                    list.add(cursor.toNotificationLogEntry())
+                }
+                list
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
     private fun Cursor.toTaskLogEntry(): TaskLogEntry = TaskLogEntry(
         id = getLong(getColumnIndexOrThrow(COL_ID)),
         goal = getString(getColumnIndexOrThrow(COL_GOAL)),
@@ -210,9 +321,19 @@ class TaskMemoryStore(context: Context) : SQLiteOpenHelper(
         timestamp = getLong(getColumnIndexOrThrow(COL_CHAT_TIMESTAMP)),
     )
 
+    private fun Cursor.toNotificationLogEntry(): NotificationLogEntry = NotificationLogEntry(
+        id = getLong(getColumnIndexOrThrow(COL_NOTIF_ID)),
+        notifKey = getString(getColumnIndexOrThrow(COL_NOTIF_KEY)),
+        appLabel = getString(getColumnIndexOrThrow(COL_APP_LABEL)),
+        packageName = getString(getColumnIndexOrThrow(COL_PACKAGE_NAME)),
+        senderName = getString(getColumnIndexOrThrow(COL_SENDER_NAME)),
+        messageText = getString(getColumnIndexOrThrow(COL_MESSAGE_TEXT)),
+        timestamp = getLong(getColumnIndexOrThrow(COL_NOTIF_TIMESTAMP)),
+    )
+
     companion object {
         const val DB_NAME = "daksh_task_memory.db"
-        const val DB_VERSION = 2
+        const val DB_VERSION = 3
 
         const val TABLE_TASK_LOGS = "task_logs"
         const val COL_ID = "id"
@@ -228,10 +349,25 @@ class TaskMemoryStore(context: Context) : SQLiteOpenHelper(
         const val COL_CHAT_TEXT = "text"
         const val COL_CHAT_TIMESTAMP = "timestamp"
 
+        const val TABLE_NOTIFICATION_LOGS = "notification_logs"
+        const val COL_NOTIF_ID = "id"
+        const val COL_NOTIF_KEY = "notif_key"
+        const val COL_APP_LABEL = "app_label"
+        const val COL_PACKAGE_NAME = "package_name"
+        const val COL_SENDER_NAME = "sender_name"
+        const val COL_MESSAGE_TEXT = "message_text"
+        const val COL_NOTIF_TIMESTAMP = "timestamp"
+        const val MAX_NOTIFICATION_LOGS = 50
+
         const val ROLE_USER = "user"
         const val ROLE_ASSISTANT = "assistant"
 
         const val STATUS_RUNNING = "RUNNING"
+        const val STATUS_THINKING = "THINKING"
+        const val STATUS_ACTING = "ACTING"
+        const val STATUS_NEED_USER_INPUT = "NEED_USER_INPUT"
+        const val STATUS_COMPLETED = "COMPLETED"
+        const val STATUS_BLOCKED_SENSITIVE = "BLOCKED_SENSITIVE"
         const val STATUS_PAUSED_CONFIRM = "PAUSED_CONFIRM"
         const val STATUS_DONE = "DONE"
         const val STATUS_STOPPED = "STOPPED"
@@ -239,8 +375,16 @@ class TaskMemoryStore(context: Context) : SQLiteOpenHelper(
         private val _chatUpdatedSeq = MutableStateFlow(0L)
         val chatUpdatedSeq: StateFlow<Long> = _chatUpdatedSeq.asStateFlow()
 
+        private val _notificationUpdatedSeq = MutableStateFlow(0L)
+        val notificationUpdatedSeq: StateFlow<Long> = _notificationUpdatedSeq.asStateFlow()
+
         private val VALID_STATUSES = setOf(
             STATUS_RUNNING,
+            STATUS_THINKING,
+            STATUS_ACTING,
+            STATUS_NEED_USER_INPUT,
+            STATUS_COMPLETED,
+            STATUS_BLOCKED_SENSITIVE,
             STATUS_PAUSED_CONFIRM,
             STATUS_DONE,
             STATUS_STOPPED,
@@ -260,6 +404,16 @@ class TaskMemoryStore(context: Context) : SQLiteOpenHelper(
             COL_CHAT_ROLE,
             COL_CHAT_TEXT,
             COL_CHAT_TIMESTAMP,
+        )
+
+        private val NOTIFICATION_PROJECTION = arrayOf(
+            COL_NOTIF_ID,
+            COL_NOTIF_KEY,
+            COL_APP_LABEL,
+            COL_PACKAGE_NAME,
+            COL_SENDER_NAME,
+            COL_MESSAGE_TEXT,
+            COL_NOTIF_TIMESTAMP,
         )
     }
 }

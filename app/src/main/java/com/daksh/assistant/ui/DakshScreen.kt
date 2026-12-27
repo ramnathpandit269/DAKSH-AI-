@@ -46,6 +46,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.daksh.assistant.data.PersonaConfig
+import com.daksh.assistant.data.PersonaRegistry
+import com.daksh.assistant.data.PersonaVoiceGender
 import com.daksh.assistant.memory.ChatHistoryEntry
 import com.daksh.assistant.memory.TaskLogEntry
 import com.daksh.assistant.ui.theme.EmeraldGlowWash
@@ -85,6 +88,10 @@ enum class DakshTab(
 @Composable
 fun DakshScreen(
     uiState: DakshUiState,
+    activePersona: PersonaConfig = PersonaRegistry.getActivePersona(),
+    personaVoices: Map<String, PersonaVoiceGender> = emptyMap(),
+    onSelectPersona: (String) -> Unit = {},
+    onSetPersonaVoice: (String, PersonaVoiceGender) -> Unit = { _, _ -> },
     tasks: List<TaskLogEntry>,
     chats: List<ChatHistoryEntry> = emptyList(),
     onToggleLiveMode: () -> Unit,
@@ -104,6 +111,8 @@ fun DakshScreen(
     hasPhoneContactsPermission: Boolean,
     hasCameraPermission: Boolean,
     isAccessibilityEnabled: Boolean,
+    isNotificationListenerEnabled: Boolean = false,
+    autoReadNotifications: Boolean = true,
     isOverlayServiceRunning: Boolean,
     recentTaskLog: TaskLogEntry?,
     onRequestOverlayPermission: () -> Unit,
@@ -111,26 +120,32 @@ fun DakshScreen(
     onRequestPhoneContactsPermission: () -> Unit,
     onRequestCameraPermission: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
+    onOpenNotificationListenerSettings: () -> Unit = {},
+    onToggleAutoReadNotifications: (Boolean) -> Unit = {},
     onTestCameraVision: () -> Unit,
     onStartOverlayService: () -> Unit,
     onStopOverlayService: () -> Unit,
     onStartTaskMode: () -> Unit = {},
     isTaskModeActive: Boolean = false,
     onClearTtsError: () -> Unit = {},
+    onToggleCinematicOrbDance: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var selectedTab by rememberSaveable { mutableStateOf(DakshTab.HOME) }
+    var showPersonaGallery by rememberSaveable { mutableStateOf(false) }
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    LaunchedEffect(selectedTab) {
-        if (selectedTab == DakshTab.SETTINGS) {
+    LaunchedEffect(selectedTab, showPersonaGallery) {
+        if (selectedTab == DakshTab.SETTINGS || showPersonaGallery) {
             FloatingDakshService.hideExpandedOrbForSettings()
         }
     }
 
-    DisposableEffect(lifecycleOwner, selectedTab) {
+    DisposableEffect(lifecycleOwner, selectedTab, showPersonaGallery) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME && selectedTab == DakshTab.SETTINGS) {
+            if (event == Lifecycle.Event.ON_RESUME &&
+                (selectedTab == DakshTab.SETTINGS || showPersonaGallery)
+            ) {
                 FloatingDakshService.hideExpandedOrbForSettings()
             }
         }
@@ -138,8 +153,25 @@ fun DakshScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    BackHandler(enabled = selectedTab != DakshTab.HOME) {
+    BackHandler(enabled = showPersonaGallery) {
+        showPersonaGallery = false
+    }
+
+    BackHandler(enabled = !showPersonaGallery && selectedTab != DakshTab.HOME) {
         selectedTab = DakshTab.HOME
+    }
+
+    if (showPersonaGallery) {
+        PersonaGalleryScreen(
+            activePersona = activePersona,
+            personaVoices = personaVoices,
+            cinematicOrbDance = uiState.cinematicOrbDance,
+            onSelectPersona = onSelectPersona,
+            onSetPersonaVoice = onSetPersonaVoice,
+            onBack = { showPersonaGallery = false },
+            modifier = modifier,
+        )
+        return
     }
 
     HudBackground(
@@ -175,6 +207,7 @@ fun DakshScreen(
                     when (tab) {
                         DakshTab.HOME -> HomeTabScreen(
                             uiState = uiState,
+                            activePersona = activePersona,
                             isLiveMode = uiState.isLiveMode,
                             isTaskModeActive = isTaskModeActive,
                             orbAmplitude = uiState.orbAmplitude,
@@ -190,6 +223,8 @@ fun DakshScreen(
 
                         DakshTab.SETTINGS -> SettingsTabScreen(
                             uiState = uiState,
+                            activePersona = activePersona,
+                            onOpenPersonaGallery = { showPersonaGallery = true },
                             onApiKeyChanged = onApiKeyChanged,
                             onToggleApiKeyVisibility = onToggleApiKeyVisibility,
                             onModelSelected = onModelSelected,
@@ -206,6 +241,8 @@ fun DakshScreen(
                             hasPhoneContactsPermission = hasPhoneContactsPermission,
                             hasCameraPermission = hasCameraPermission,
                             isAccessibilityEnabled = isAccessibilityEnabled,
+                            isNotificationListenerEnabled = isNotificationListenerEnabled,
+                            autoReadNotifications = autoReadNotifications,
                             isOverlayServiceRunning = isOverlayServiceRunning,
                             recentTaskLog = recentTaskLog,
                             onRequestOverlayPermission = onRequestOverlayPermission,
@@ -213,10 +250,13 @@ fun DakshScreen(
                             onRequestPhoneContactsPermission = onRequestPhoneContactsPermission,
                             onRequestCameraPermission = onRequestCameraPermission,
                             onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+                            onOpenNotificationListenerSettings = onOpenNotificationListenerSettings,
+                            onToggleAutoReadNotifications = onToggleAutoReadNotifications,
                             onTestCameraVision = onTestCameraVision,
                             onStartOverlayService = onStartOverlayService,
                             onStopOverlayService = onStopOverlayService,
                             onClearTtsError = onClearTtsError,
+                            onToggleCinematicOrbDance = onToggleCinematicOrbDance,
                         )
                     }
                 }
@@ -229,6 +269,7 @@ fun DakshScreen(
         DakshEdgeGlowFrame(
             active = showInAppEdgeGlow,
             amplitude = uiState.orbAmplitude,
+            persona = activePersona,
             modifier = Modifier.fillMaxSize(),
         )
     }

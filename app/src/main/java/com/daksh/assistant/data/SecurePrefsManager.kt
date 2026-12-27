@@ -13,6 +13,7 @@ class SecurePrefsManager(context: Context) {
     private val prefs: SharedPreferences
 
     init {
+        PersonaRegistry.init(appContext)
         val result = createEncryptedPrefsOrFallback(appContext)
         prefs = result.first
         isEncrypted = result.second
