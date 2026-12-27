@@ -103,4 +103,7 @@
     <string name="chat_role_assistant">दक्ष</string>
     <string name="tts_error_label">TTS ERROR LOG</string>
     <string name="clear_tts_error_desc">Clear TTS error log</string>
+    <string name="task_button_label">TASK</string>
+    <string name="task_button_active_desc">Interactive task mode active</string>
+    <string name="task_button_idle_desc">Start interactive task mode</string>
 </resources>

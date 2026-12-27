@@ -5,7 +5,9 @@ import com.daksh.assistant.data.GeminiModels
 import com.daksh.assistant.data.SecurePrefsManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -34,6 +36,8 @@ class GeminiBrainClient(
         userText: String,
         screenContextHint: String = "",
         onStatus: (String) -> Unit,
+        onStreamReply: ((String) -> Unit)? = null,
+        onSentenceChunk: ((sentence: String, isFirstSentence: Boolean) -> Unit)? = null,
         onResult: (DakshAction) -> Unit,
     ) {
         val cleanedInput = userText.trim()
@@ -70,12 +74,14 @@ class GeminiBrainClient(
             cleanedInput
         }
         val models = buildModelOrder(prefsManager.getSelectedModel())
-        val payload = buildPayloadJson(promptWithContext).toString()
-        runWithFallback(
+        val payload = buildPayloadJson(promptWithContext, maxOutputTokens = STREAM_MAX_OUTPUT_TOKENS).toString()
+        runStreamingWithFallback(
             apiKey = apiKey,
             models = models,
             payloadJson = payload,
             onStatus = onStatus,
+            onStreamReply = onStreamReply,
+            onSentenceChunk = onSentenceChunk,
             onResult = onResult,
         )
     }
@@ -251,6 +257,216 @@ class GeminiBrainClient(
         return ordered.toList()
     }
 
+    private suspend fun runStreamingWithFallback(
+        apiKey: String,
+        models: List<String>,
+        payloadJson: String,
+        onStatus: (String) -> Unit,
+        onStreamReply: ((String) -> Unit)?,
+        onSentenceChunk: ((sentence: String, isFirstSentence: Boolean) -> Unit)?,
+        onResult: (DakshAction) -> Unit,
+    ) {
+        emitStatus(onStatus, STATUS_THINKING)
+        var finalAction: DakshAction? = null
+
+        for ((index, model) in models.withIndex()) {
+            val hasNext = index < models.lastIndex
+            when (
+                val attempt = executeStreamingModelRequest(
+                    apiKey = apiKey,
+                    model = model,
+                    payloadJson = payloadJson,
+                    onStreamReply = onStreamReply,
+                    onSentenceChunk = onSentenceChunk,
+                )
+            ) {
+                is AttemptResult.Success -> {
+                    finalAction = attempt.action
+                    break
+                }
+
+                is AttemptResult.RateLimited -> {
+                    if (hasNext) {
+                        val backoffMs = BACKOFF_DELAYS_MS.getOrElse(index) { LAST_BACKOFF_MS }
+                        emitStatus(onStatus, STATUS_RETRYING)
+                        delay(backoffMs)
+                    } else {
+                        finalAction = DakshAction(
+                            replyHi = OFFLINE_FRIENDLY_REPLY_HI,
+                            action = ACTION_REPLY_ONLY,
+                            target = "",
+                            needsConfirm = false,
+                        )
+                    }
+                }
+
+                is AttemptResult.Timeout -> {
+                    if (hasNext) {
+                        emitStatus(onStatus, STATUS_RETRYING)
+                    } else {
+                        finalAction = DakshAction(
+                            replyHi = OFFLINE_FRIENDLY_REPLY_HI,
+                            action = ACTION_REPLY_ONLY,
+                            target = "",
+                            needsConfirm = false,
+                        )
+                    }
+                }
+
+                is AttemptResult.FatalError -> {
+                    finalAction = DakshAction(
+                        replyHi = attempt.messageHi,
+                        action = ACTION_REPLY_ONLY,
+                        target = attempt.errorCode?.let { "HTTP $it" }.orEmpty(),
+                        needsConfirm = false,
+                    )
+                    break
+                }
+            }
+        }
+
+        emitResult(
+            onResult,
+            finalAction ?: DakshAction(
+                replyHi = OFFLINE_FRIENDLY_REPLY_HI,
+                action = ACTION_REPLY_ONLY,
+                target = "",
+                needsConfirm = false,
+            ),
+        )
+    }
+
+    private suspend fun executeStreamingModelRequest(
+        apiKey: String,
+        model: String,
+        payloadJson: String,
+        onStreamReply: ((String) -> Unit)?,
+        onSentenceChunk: ((sentence: String, isFirstSentence: Boolean) -> Unit)?,
+    ): AttemptResult = withContext(Dispatchers.IO) {
+        val url = "$BASE_URL/v1beta/models/$model:streamGenerateContent?alt=sse"
+        val requestBody = payloadJson.toRequestBody(JSON_MEDIA_TYPE)
+
+        val request = Request.Builder()
+            .url(url)
+            .addHeader("Content-Type", "application/json")
+            .addHeader("Accept", "text/event-stream")
+            .addHeader("x-goog-api-key", apiKey)
+            .post(requestBody)
+            .build()
+
+        var anyTextReceived = false
+        try {
+            client.newCall(request).execute().use { response ->
+                when {
+                    response.code == HTTP_TOO_MANY_REQUESTS -> return@withContext AttemptResult.RateLimited
+                    response.code == HTTP_REQUEST_TIMEOUT || response.code == HTTP_GATEWAY_TIMEOUT ->
+                        return@withContext AttemptResult.Timeout
+                    !response.isSuccessful -> return@withContext AttemptResult.FatalError(
+                        errorCode = response.code,
+                        messageHi = OFFLINE_FRIENDLY_REPLY_HI,
+                    )
+                }
+
+                val source = response.body?.source()
+                    ?: return@withContext AttemptResult.FatalError(null, OFFLINE_FRIENDLY_REPLY_HI)
+                val rawAccumulated = StringBuilder()
+                var lastStreamedReply = ""
+                var emittedSentenceOffset = 0
+                var emittedSentenceCount = 0
+
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val line = source.readUtf8Line() ?: break
+                    val trimmedLine = line.trim()
+                    if (!trimmedLine.startsWith("data:")) continue
+                    val eventJson = trimmedLine.removePrefix("data:").trim()
+                    if (eventJson.isEmpty() || eventJson == "[DONE]") continue
+
+                    val delta = extractCandidateTextRaw(eventJson)
+                    if (delta.isEmpty()) continue
+                    anyTextReceived = true
+                    rawAccumulated.append(delta)
+
+                    val extracted = extractPartialReplyHi(rawAccumulated.toString()) ?: continue
+                    val partialReply = extracted.text
+                    if (partialReply.isNotEmpty() && partialReply != lastStreamedReply) {
+                        lastStreamedReply = partialReply
+                        if (onStreamReply != null) {
+                            withContext(Dispatchers.Main) {
+                                onStreamReply(partialReply)
+                            }
+                        }
+                    }
+
+                    if (onSentenceChunk != null) {
+                        while (true) {
+                            val sentenceEnd = findCompletedSentenceEnd(
+                                text = partialReply,
+                                fromIndex = emittedSentenceOffset,
+                                isReplyComplete = extracted.isComplete,
+                            )
+                            if (sentenceEnd <= emittedSentenceOffset) break
+                            val sentence = partialReply.substring(emittedSentenceOffset, sentenceEnd).trim()
+                            emittedSentenceOffset = sentenceEnd
+                            if (sentence.isNotEmpty()) {
+                                emittedSentenceCount += 1
+                                val isFirst = emittedSentenceCount == 1
+                                withContext(Dispatchers.Main) {
+                                    onSentenceChunk(sentence, isFirst)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val fullRaw = rawAccumulated.toString()
+                if (fullRaw.isBlank()) {
+                    return@withContext AttemptResult.FatalError(null, OFFLINE_FRIENDLY_REPLY_HI)
+                }
+
+                val parsedAction = parseDakshAction(fullRaw)
+                // Flush any remaining unspoken trailing clause for REPLY_ONLY streams
+                if (onSentenceChunk != null &&
+                    parsedAction.action == ACTION_REPLY_ONLY &&
+                    !parsedAction.needsConfirm &&
+                    emittedSentenceCount > 0
+                ) {
+                    val remaining = parsedAction.replyHi.drop(emittedSentenceOffset).trim()
+                    if (remaining.isNotEmpty()) {
+                        withContext(Dispatchers.Main) {
+                            onSentenceChunk(remaining, false)
+                        }
+                    }
+                }
+                AttemptResult.Success(parsedAction)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: SocketTimeoutException) {
+            if (anyTextReceived) {
+                AttemptResult.FatalError(null, OFFLINE_FRIENDLY_REPLY_HI)
+            } else {
+                AttemptResult.Timeout
+            }
+        } catch (_: InterruptedIOException) {
+            if (anyTextReceived) {
+                AttemptResult.FatalError(null, OFFLINE_FRIENDLY_REPLY_HI)
+            } else {
+                AttemptResult.Timeout
+            }
+        } catch (_: IOException) {
+            AttemptResult.FatalError(
+                errorCode = null,
+                messageHi = OFFLINE_FRIENDLY_REPLY_HI,
+            )
+        } catch (_: Exception) {
+            AttemptResult.FatalError(
+                errorCode = null,
+                messageHi = OFFLINE_FRIENDLY_REPLY_HI,
+            )
+        }
+    }
+
     private suspend fun executeModelRequest(
         apiKey: String,
         model: String,
@@ -281,7 +497,7 @@ class GeminiBrainClient(
                     }
 
                     else -> {
-                        val apiError = extractApiError(rawBody)
+                        extractApiError(rawBody)
                             .ifBlank { response.message.ifBlank { "Request failed" } }
                         AttemptResult.FatalError(
                             errorCode = response.code,
@@ -309,7 +525,10 @@ class GeminiBrainClient(
         }
     }
 
-    private fun buildPayloadJson(userText: String): JSONObject {
+    private fun buildPayloadJson(
+        userText: String,
+        maxOutputTokens: Int = STREAM_MAX_OUTPUT_TOKENS,
+    ): JSONObject {
         val systemInstruction = JSONObject().put(
             "parts",
             JSONArray().put(JSONObject().put("text", SYSTEM_INSTRUCTION)),
@@ -320,7 +539,7 @@ class GeminiBrainClient(
 
         val generationConfig = JSONObject()
             .put("temperature", 0.3)
-            .put("maxOutputTokens", 256)
+            .put("maxOutputTokens", maxOutputTokens)
             .put("responseMimeType", "application/json")
 
         return JSONObject()
@@ -486,6 +705,163 @@ class GeminiBrainClient(
         return text.substring(start, end + 1)
     }
 
+    private data class PartialReplySlice(
+        val text: String,
+        val isComplete: Boolean,
+    )
+
+    private fun extractPartialReplyHi(raw: String): PartialReplySlice? {
+        val keyIdx = raw.indexOf("\"reply_hi\"")
+        if (keyIdx == -1) {
+            // Fallback only if response isn't JSON at all
+            val trimmedStart = raw.trimStart()
+            return if (trimmedStart.isNotEmpty() && !trimmedStart.startsWith("{") && !trimmedStart.startsWith("```")) {
+                PartialReplySlice(trimmedStart, isComplete = false)
+            } else {
+                null
+            }
+        }
+        val colonIdx = raw.indexOf(':', keyIdx + 10)
+        if (colonIdx == -1) return null
+        var startQuote = colonIdx + 1
+        while (startQuote < raw.length && raw[startQuote].isWhitespace()) {
+            startQuote += 1
+        }
+        if (startQuote >= raw.length || raw[startQuote] != '"') return null
+
+        val out = StringBuilder()
+        var i = startQuote + 1
+        var isComplete = false
+        while (i < raw.length) {
+            val ch = raw[i]
+            if (ch == '\\') {
+                if (i + 1 >= raw.length) break
+                val next = raw[i + 1]
+                when (next) {
+                    '"' -> {
+                        out.append('"')
+                        i += 2
+                    }
+                    '\\' -> {
+                        out.append('\\')
+                        i += 2
+                    }
+                    '/' -> {
+                        out.append('/')
+                        i += 2
+                    }
+                    'n' -> {
+                        out.append('\n')
+                        i += 2
+                    }
+                    'r' -> {
+                        out.append('\r')
+                        i += 2
+                    }
+                    't' -> {
+                        out.append('\t')
+                        i += 2
+                    }
+                    'b' -> {
+                        out.append('\b')
+                        i += 2
+                    }
+                    'f' -> {
+                        out.append('\u000C')
+                        i += 2
+                    }
+                    'u' -> {
+                        if (i + 5 >= raw.length) {
+                            i = raw.length
+                            break
+                        }
+                        val hex = raw.substring(i + 2, i + 6)
+                        val code = hex.toIntOrNull(16)
+                        if (code != null) {
+                            out.append(code.toChar())
+                        }
+                        i += 6
+                    }
+                    else -> {
+                        out.append(next)
+                        i += 2
+                    }
+                }
+            } else if (ch == '"') {
+                isComplete = true
+                break
+            } else {
+                out.append(ch)
+                i += 1
+            }
+        }
+        return PartialReplySlice(out.toString(), isComplete)
+    }
+
+    private fun findCompletedSentenceEnd(
+        text: String,
+        fromIndex: Int,
+        isReplyComplete: Boolean,
+    ): Int {
+        if (fromIndex >= text.length) return -1
+        var i = fromIndex
+        while (i < text.length) {
+            val c = text[i]
+            if (c == '।' || c == '?' || c == '!') {
+                var end = i + 1
+                while (end < text.length && (text[end] == '।' || text[end] == '?' || text[end] == '!')) {
+                    end += 1
+                }
+                val slice = text.substring(fromIndex, end).trim()
+                if (slice.count { it.isLetterOrDigit() } >= 2) {
+                    return end
+                }
+                i = end
+                continue
+            }
+            if (c == '.') {
+                // Skip ellipsis (".." / "...") and decimals ("3.14")
+                if (i + 1 < text.length && (text[i + 1] == '.' || text[i + 1].isDigit())) {
+                    i += 1
+                    continue
+                }
+                // Wait for next character unless JSON string has closed, so decimals/numbers at chunk edges aren't split
+                if (i + 1 >= text.length && !isReplyComplete) {
+                    return -1
+                }
+                val before = text.substring(fromIndex, i).trim()
+                // Avoid splitting short list numbers like "1." or "2."
+                val isListNumber = before.length <= 3 && before.isNotEmpty() && before.all { it.isDigit() }
+                if (!isListNumber && before.count { it.isLetterOrDigit() } >= 2) {
+                    return i + 1
+                }
+            }
+            i += 1
+        }
+        return -1
+    }
+
+    private fun extractCandidateTextRaw(rawJson: String): String {
+        if (rawJson.isBlank()) return ""
+        return try {
+            val root = JSONObject(rawJson)
+            val candidates = root.optJSONArray("candidates") ?: return ""
+            if (candidates.length() == 0) return ""
+            val content = candidates.optJSONObject(0)?.optJSONObject("content") ?: return ""
+            val parts = content.optJSONArray("parts") ?: return ""
+            val builder = StringBuilder()
+            for (i in 0 until parts.length()) {
+                val partText = parts.optJSONObject(i)?.optString("text", "").orEmpty()
+                if (partText.isNotEmpty()) {
+                    builder.append(partText)
+                }
+            }
+            builder.toString()
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
     private fun extractCandidateText(rawJson: String): String {
         if (rawJson.isBlank()) return ""
         return try {
@@ -578,17 +954,20 @@ class GeminiBrainClient(
 
         private const val BASE_URL = "https://generativelanguage.googleapis.com"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private const val STREAM_MAX_OUTPUT_TOKENS = 800
 
         private const val SYSTEM_INSTRUCTION =
             "You are DAKSH (दक्ष), a sharp, respectful personal AI assistant. " +
-                "Always speak in short, natural, respectful Hindi or Hinglish and address the user as \"बॉस\" or \"सर\". " +
+                "Always address the user as \"बॉस\" or \"सर\". " +
+                "For device, app, or UI action commands (CALL, MAPS, CHROME, CAMERA_VISION, APP_TASK, ASK_CONFIRM), keep reply_hi ultra-short (1 concise line). " +
+                "For study, explanation, coding, or informational questions (action=\"REPLY_ONLY\"), give a clear, complete, detailed answer in natural Hindi/Hinglish without cutting off mid-thought. " +
                 "If an app is currently open on screen or the user asks to click/type/search/open items/browse inside an app, return action=\"APP_TASK\" (use target=\"\" if the app is already open, or the app name to open first). " +
-                "Respond ONLY in raw JSON with no markdown code fences or extra text, strictly matching this schema: " +
+                "Respond ONLY in raw JSON with no markdown code fences or extra text, strictly keeping reply_hi as the FIRST key: " +
                 "{\"reply_hi\":\"...\",\"action\":\"REPLY_ONLY|CALL|MAPS|CHROME|CAMERA_VISION|APP_TASK|ASK_CONFIRM\",\"target\":\"...\",\"needs_confirm\":false}"
 
         private fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(12, TimeUnit.SECONDS)
             .build()
     }

@@ -30,6 +30,8 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -41,6 +43,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.daksh.assistant.memory.ChatHistoryEntry
 import com.daksh.assistant.memory.TaskLogEntry
 import com.daksh.assistant.ui.theme.EmeraldGlowWash
@@ -109,10 +114,29 @@ fun DakshScreen(
     onTestCameraVision: () -> Unit,
     onStartOverlayService: () -> Unit,
     onStopOverlayService: () -> Unit,
+    onStartTaskMode: () -> Unit = {},
+    isTaskModeActive: Boolean = false,
     onClearTtsError: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var selectedTab by rememberSaveable { mutableStateOf(DakshTab.HOME) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    LaunchedEffect(selectedTab) {
+        if (selectedTab == DakshTab.SETTINGS) {
+            FloatingDakshService.hideExpandedOrbForSettings()
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, selectedTab) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && selectedTab == DakshTab.SETTINGS) {
+                FloatingDakshService.hideExpandedOrbForSettings()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     BackHandler(enabled = selectedTab != DakshTab.HOME) {
         selectedTab = DakshTab.HOME
@@ -152,9 +176,11 @@ fun DakshScreen(
                         DakshTab.HOME -> HomeTabScreen(
                             uiState = uiState,
                             isLiveMode = uiState.isLiveMode,
+                            isTaskModeActive = isTaskModeActive,
                             orbAmplitude = uiState.orbAmplitude,
                             onMicClicked = onSpeakButtonClicked,
                             onToggleLiveMode = onToggleLiveMode,
+                            onTaskModeClicked = onStartTaskMode,
                         )
 
                         DakshTab.TASKS -> TasksTabScreen(

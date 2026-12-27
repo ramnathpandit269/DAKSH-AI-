@@ -45,6 +45,7 @@ import com.daksh.assistant.memory.TaskMemoryStore
 import com.daksh.assistant.vision.CameraVisionHelper
 import com.daksh.assistant.voice.FillerVoiceEngine
 import com.example.R
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -77,9 +78,12 @@ class FloatingDakshService : Service() {
     private var isOrbExpanded = false
     @Volatile
     private var isFollowUpSessionActive = false
+    @Volatile
+    private var isInteractiveTaskMode = false
 
     private var snapAnimator: ValueAnimator? = null
     private var activeAskJob: Job? = null
+    private var midTaskSteerRunnable: Runnable? = null
     private var longPressTriggered = false
     private var isDragging = false
 
@@ -214,11 +218,25 @@ class FloatingDakshService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_START_INTERACTIVE_TASK -> {
+                mainHandler.post { enterInteractiveTaskMode() }
+            }
         }
         return START_STICKY
+    }
+
+    private fun enterInteractiveTaskMode() {
+        stopCurrentInteraction()
+        isInteractiveTaskMode = true
+        isFollowUpSessionActive = true
+        _isTaskModeActive.value = true
+        expandOrbOverlay()
+        startOverlayVoiceTurn(isFollowUp = false)
     }
 
     private fun startForegroundSafely() {
@@ -475,7 +493,12 @@ class FloatingDakshService : Service() {
     }
 
     private fun toggleOrbOverlay() {
-        if (isOrbExpanded || isFollowUpSessionActive || voiceEngine.isListening.value || taskLoop.isRunning()) {
+        if (isOrbExpanded ||
+            isFollowUpSessionActive ||
+            voiceEngine.isListening.value ||
+            voiceEngine.isSpeaking.value ||
+            taskLoop.isRunning()
+        ) {
             stopCurrentInteraction()
         } else {
             expandOrbOverlay()
@@ -573,6 +596,11 @@ class FloatingDakshService : Service() {
     }
 
     private fun startOverlayVoiceTurn(isFollowUp: Boolean = false) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { startOverlayVoiceTurn(isFollowUp) }
+            return
+        }
+
         activeAskJob?.cancel()
         activeAskJob = null
         voiceEngine.stopAll()
@@ -590,11 +618,9 @@ class FloatingDakshService : Service() {
             return
         }
 
-        mainHandler.post {
-            if (!isFollowUp && isOrbExpanded) {
-                orbView?.setMode(OrbMode.LISTENING)
-                orbView?.setAmplitude(0.2f)
-            }
+        if (!isFollowUp && isOrbExpanded) {
+            orbView?.setMode(OrbMode.LISTENING)
+            orbView?.setAmplitude(0.2f)
         }
         showEdgeGlow()
 
@@ -653,63 +679,100 @@ class FloatingDakshService : Service() {
                 }
 
                 mainHandler.post { if (isOrbExpanded) orbView?.setMode(OrbMode.THINKING) }
-                voiceEngine.startFillerTimer()
+                voiceEngine.beginStreamingSpeech()
 
                 val screenHint = captureExternalScreenHint()
+                var streamedSentenceCount = 0
                 activeAskJob = serviceScope.launch {
-                    brainClient.askDaksh(
-                        userText = transcript,
-                        screenContextHint = screenHint,
-                        onStatus = { status ->
-                            if (status == GeminiBrainClient.STATUS_RETRYING) {
+                    try {
+                        brainClient.askDaksh(
+                            userText = transcript,
+                            screenContextHint = screenHint,
+                            onStatus = {
                                 mainHandler.post { if (isOrbExpanded) orbView?.setMode(OrbMode.THINKING) }
-                                voiceEngine.speakRetryFiller()
-                            } else {
-                                mainHandler.post { if (isOrbExpanded) orbView?.setMode(OrbMode.THINKING) }
-                            }
-                        },
-                        onResult = { action ->
-                            if (action.action == GeminiBrainClient.ACTION_APP_TASK && !action.needsConfirm) {
-                                val taskGoal = transcript.ifBlank { action.target }
-                                taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, action.replyHi)
-                                launchTaskLoopFromOverlay(
-                                    goal = taskGoal,
-                                    initialTargetApp = action.target,
-                                )
-                            } else {
-                                val keepFollowUp = !action.needsConfirm &&
-                                    IntentActionRouter.isFollowUpEligibleAction(action.action)
-                                val launchesExternal = !action.needsConfirm &&
-                                    IntentActionRouter.isExternalLaunchAction(action.action)
-                                if (keepFollowUp || launchesExternal) {
-                                    collapseToBubble(keepGlow = true)
-                                } else {
-                                    mainHandler.post { if (isOrbExpanded) orbView?.setMode(OrbMode.SPEAKING) }
-                                }
-
-                                val finalReply = if (!action.needsConfirm) {
-                                    IntentActionRouter.execute(
-                                        context = this@FloatingDakshService,
-                                        action = action,
-                                        userPrompt = transcript,
+                            },
+                            onSentenceChunk = { sentence, _ ->
+                                streamedSentenceCount += 1
+                                mainHandler.post { if (isOrbExpanded) orbView?.setMode(OrbMode.SPEAKING) }
+                                voiceEngine.speakStreamSentence(sentence)
+                            },
+                            onResult = { action ->
+                                if (action.action == GeminiBrainClient.ACTION_APP_TASK && !action.needsConfirm) {
+                                    val taskGoal = transcript.ifBlank { action.target }
+                                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, action.replyHi)
+                                    launchTaskLoopFromOverlay(
+                                        goal = taskGoal,
+                                        initialTargetApp = action.target,
                                     )
                                 } else {
-                                    action.replyHi
+                                    val keepFollowUp = !action.needsConfirm &&
+                                        IntentActionRouter.isFollowUpEligibleAction(action.action)
+                                    val launchesExternal = !action.needsConfirm &&
+                                        IntentActionRouter.isExternalLaunchAction(action.action)
+                                    if (keepFollowUp || launchesExternal) {
+                                        collapseToBubble(keepGlow = true)
+                                    } else {
+                                        mainHandler.post { if (isOrbExpanded) orbView?.setMode(OrbMode.SPEAKING) }
+                                    }
+
+                                    if (!action.needsConfirm) {
+                                        val execResult = IntentActionRouter.executeWithCallback(
+                                            context = this@FloatingDakshService,
+                                            action = action,
+                                            userPrompt = transcript,
+                                            onAsyncReply = { asyncReply ->
+                                                taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, asyncReply)
+                                                finishOverlayActionSpeech(asyncReply, keepFollowUp)
+                                            },
+                                            onFallbackToTaskLoop = { fallbackGoal ->
+                                                launchTaskLoopFromOverlay(
+                                                    goal = fallbackGoal,
+                                                    initialTargetApp = "",
+                                                )
+                                            },
+                                        )
+                                        if (execResult.awaitingAsyncReply) {
+                                            voiceEngine.stopAll()
+                                            collapseToBubble(keepGlow = true)
+                                            return@askDaksh
+                                        }
+                                        val finalReply = execResult.reply
+                                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, finalReply)
+                                        if (action.action != GeminiBrainClient.ACTION_CAMERA_VISION) {
+                                            if (streamedSentenceCount > 0 && finalReply == action.replyHi) {
+                                                finishOverlayStreamedSpeech(keepFollowUp)
+                                            } else {
+                                                finishOverlayActionSpeech(finalReply, keepFollowUp)
+                                            }
+                                        }
+                                    } else {
+                                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, action.replyHi)
+                                        if (streamedSentenceCount > 0) {
+                                            finishOverlayStreamedSpeech(keepFollowUp)
+                                        } else {
+                                            finishOverlayActionSpeech(action.replyHi, keepFollowUp)
+                                        }
+                                    }
                                 }
-                                taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, finalReply)
-                                // CameraCaptureActivity manages its own voice response
-                                if (action.action != GeminiBrainClient.ACTION_CAMERA_VISION) {
-                                    finishOverlayActionSpeech(finalReply, keepFollowUp)
-                                }
-                            }
-                        },
-                    )
+                            },
+                        )
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Exception) {
+                        mainHandler.post {
+                            isFollowUpSessionActive = false
+                            voiceEngine.stopAll()
+                            collapseToBubble(keepGlow = false)
+                        }
+                    }
                 }
             },
             onError = {
-                isFollowUpSessionActive = false
-                voiceEngine.stopListening()
-                collapseToBubble(keepGlow = false)
+                mainHandler.post {
+                    isFollowUpSessionActive = false
+                    voiceEngine.stopListening()
+                    collapseToBubble(keepGlow = false)
+                }
             },
             onAmplitude = { amp ->
                 if (isEdgeGlowAttached) {
@@ -720,6 +783,33 @@ class FloatingDakshService : Service() {
                 }
             },
         )
+    }
+
+    private fun finishOverlayStreamedSpeech(keepFollowUp: Boolean) {
+        if (keepFollowUp) {
+            isFollowUpSessionActive = true
+            collapseToBubble(keepGlow = true)
+            showEdgeGlow()
+        } else {
+            isFollowUpSessionActive = false
+            mainHandler.post { if (isOrbExpanded) orbView?.setMode(OrbMode.SPEAKING) }
+        }
+        voiceEngine.finishStreamingSpeech {
+            voiceEngine.stopListening()
+            if (keepFollowUp && isFollowUpSessionActive) {
+                mainHandler.postDelayed(
+                    {
+                        if (isFollowUpSessionActive) {
+                            startOverlayVoiceTurn(isFollowUp = true)
+                        }
+                    },
+                    FOLLOW_UP_LISTEN_DELAY_MS,
+                )
+            } else {
+                isFollowUpSessionActive = false
+                collapseToBubble(keepGlow = false)
+            }
+        }
     }
 
     private fun finishOverlayActionSpeech(reply: String, keepFollowUp: Boolean) {
@@ -751,6 +841,8 @@ class FloatingDakshService : Service() {
 
     private fun launchTaskLoopFromOverlay(goal: String, initialTargetApp: String) {
         isFollowUpSessionActive = true
+        isInteractiveTaskMode = true
+        _isTaskModeActive.value = true
         collapseToBubble(keepGlow = true)
         showEdgeGlow()
         taskLoop.start(
@@ -758,10 +850,11 @@ class FloatingDakshService : Service() {
             initialTargetApp = initialTargetApp,
             onHudUpdate = { },
             onTaskFinished = { completedCleanly ->
+                cancelMidTaskSteerListen()
                 if (completedCleanly && isFollowUpSessionActive) {
                     mainHandler.postDelayed(
                         {
-                            if (isFollowUpSessionActive) {
+                            if (isFollowUpSessionActive && !taskLoop.isRunning()) {
                                 startOverlayVoiceTurn(isFollowUp = true)
                             }
                         },
@@ -769,12 +862,127 @@ class FloatingDakshService : Service() {
                     )
                 } else {
                     isFollowUpSessionActive = false
+                    isInteractiveTaskMode = false
+                    _isTaskModeActive.value = false
                     voiceEngine.stopListening()
                     collapseToBubble(keepGlow = false)
                 }
             },
         )
+        scheduleMidTaskSteerListen(delayMs = MID_TASK_STEER_INITIAL_DELAY_MS)
     }
+
+    private fun cancelMidTaskSteerListen() {
+        midTaskSteerRunnable?.let { mainHandler.removeCallbacks(it) }
+        midTaskSteerRunnable = null
+    }
+
+    private fun scheduleMidTaskSteerListen(delayMs: Long) {
+        cancelMidTaskSteerListen()
+        if (!isFollowUpSessionActive || !taskLoop.isRunning()) return
+        val runnable = Runnable {
+            midTaskSteerRunnable = null
+            if (!isFollowUpSessionActive || !taskLoop.isRunning()) return@Runnable
+            if (voiceEngine.isSpeaking.value) {
+                scheduleMidTaskSteerListen(delayMs = 450L)
+            } else {
+                startMidTaskSteerTurn()
+            }
+        }
+        midTaskSteerRunnable = runnable
+        mainHandler.postDelayed(runnable, delayMs)
+    }
+
+    private fun startMidTaskSteerTurn() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { startMidTaskSteerTurn() }
+            return
+        }
+        if (!isFollowUpSessionActive || !taskLoop.isRunning()) return
+        if (ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+
+        showEdgeGlow()
+        voiceEngine.startListening(
+            onTranscript = { transcript ->
+                voiceEngine.stopListening()
+                if (!taskLoop.isRunning()) return@startListening
+                if (transcript.isNotBlank()) {
+                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_USER, transcript)
+                }
+
+                val localCmd = LocalCommandParser.parse(transcript)
+                if (localCmd?.action?.action == LocalCommandParser.ACTION_DISMISS_FOLLOW_UP) {
+                    cancelMidTaskSteerListen()
+                    isFollowUpSessionActive = false
+                    isInteractiveTaskMode = false
+                    _isTaskModeActive.value = false
+                    taskLoop.stopTask()
+                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, localCmd.action.replyHi)
+                    voiceEngine.speakFinal(localCmd.action.replyHi) {
+                        collapseToBubble(keepGlow = false)
+                    }
+                    return@startListening
+                }
+
+                if (localCmd != null && isDirectMidTaskAction(localCmd.action.action)) {
+                    IntentActionRouter.executeWithCallback(
+                        context = this@FloatingDakshService,
+                        action = localCmd.action,
+                        userPrompt = transcript,
+                        onAsyncReply = null,
+                        onFallbackToTaskLoop = { fallback ->
+                            taskLoop.steerGoal(fallback)
+                        },
+                    )
+                    taskLoop.steerGoal(transcript)
+                    if (taskLoop.isRunning() && isFollowUpSessionActive) {
+                        scheduleMidTaskSteerListen(delayMs = MID_TASK_STEER_RETRY_DELAY_MS)
+                    }
+                    return@startListening
+                }
+
+                if (transcript.isNotBlank()) {
+                    taskLoop.steerGoal(transcript)
+                }
+                if (taskLoop.isRunning() && isFollowUpSessionActive) {
+                    scheduleMidTaskSteerListen(delayMs = MID_TASK_STEER_RETRY_DELAY_MS)
+                }
+            },
+            onError = { errMsg ->
+                voiceEngine.stopListening()
+                val isPermError = errMsg.contains("अनुमति")
+                if (!isPermError && taskLoop.isRunning() && isFollowUpSessionActive) {
+                    scheduleMidTaskSteerListen(delayMs = MID_TASK_STEER_RETRY_DELAY_MS)
+                }
+            },
+            onAmplitude = { amp ->
+                if (isEdgeGlowAttached) {
+                    edgeGlowView?.setAmplitude(amp)
+                }
+            },
+        )
+    }
+
+    private fun isDirectMidTaskAction(actionName: String): Boolean =
+        when (actionName.trim().uppercase()) {
+            LocalCommandParser.ACTION_IN_APP_SCROLL,
+            LocalCommandParser.ACTION_IN_APP_CLICK_FIRST,
+            LocalCommandParser.ACTION_GLOBAL_ACTION,
+            LocalCommandParser.ACTION_VOLUME_UP,
+            LocalCommandParser.ACTION_VOLUME_DOWN,
+            LocalCommandParser.ACTION_VOLUME_MAX,
+            LocalCommandParser.ACTION_VOLUME_MUTE,
+            LocalCommandParser.ACTION_TORCH_ON,
+            LocalCommandParser.ACTION_TORCH_OFF,
+            -> true
+            else -> false
+        }
 
     private fun captureExternalScreenHint(): String {
         val service = DakshAccessibilityService.instance ?: return ""
@@ -790,7 +998,10 @@ class FloatingDakshService : Service() {
     }
 
     private fun stopCurrentInteraction() {
+        cancelMidTaskSteerListen()
         isFollowUpSessionActive = false
+        isInteractiveTaskMode = false
+        _isTaskModeActive.value = false
         activeAskJob?.cancel()
         activeAskJob = null
         externalGlowActive.value = false
@@ -844,7 +1055,10 @@ class FloatingDakshService : Service() {
         if (activeInstance === this) {
             activeInstance = null
         }
+        cancelMidTaskSteerListen()
         isFollowUpSessionActive = false
+        isInteractiveTaskMode = false
+        _isTaskModeActive.value = false
         _isRunning.value = false
         mainHandler.removeCallbacks(longPressRunnable)
         snapAnimator?.cancel()
@@ -889,6 +1103,7 @@ class FloatingDakshService : Service() {
 
     companion object {
         const val ACTION_STOP = "com.daksh.assistant.action.STOP_OVERLAY"
+        const val ACTION_START_INTERACTIVE_TASK = "com.daksh.assistant.action.START_INTERACTIVE_TASK"
 
         private const val CHANNEL_ID = "daksh_overlay_channel"
         private const val NOTIFICATION_ID = 1004
@@ -896,6 +1111,8 @@ class FloatingDakshService : Service() {
         private const val ORB_OVERLAY_SIZE_DP = 172
         private const val LONG_PRESS_DURATION_MS = 1500L
         private const val FOLLOW_UP_LISTEN_DELAY_MS = 260L
+        private const val MID_TASK_STEER_INITIAL_DELAY_MS = 950L
+        private const val MID_TASK_STEER_RETRY_DELAY_MS = 700L
 
         private val COLOR_VOID = Color.parseColor("#040A0E")
         private val COLOR_EMERALD = Color.parseColor("#00E676")
@@ -908,8 +1125,27 @@ class FloatingDakshService : Service() {
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
 
+        private val _isTaskModeActive = MutableStateFlow(false)
+        val isTaskModeActive: StateFlow<Boolean> = _isTaskModeActive.asStateFlow()
+
         private val externalGlowActive = MutableStateFlow(false)
         private val externalGlowAmplitude = MutableStateFlow(0f)
+
+        fun hideExpandedOrbForSettings() {
+            val svc = activeInstance ?: return
+            svc.mainHandler.post {
+                if (svc.isOrbExpanded) {
+                    svc.cancelMidTaskSteerListen()
+                    svc.isFollowUpSessionActive = false
+                    svc.isInteractiveTaskMode = false
+                    _isTaskModeActive.value = false
+                    svc.activeAskJob?.cancel()
+                    svc.activeAskJob = null
+                    svc.voiceEngine.stopAll()
+                    svc.collapseToBubble(keepGlow = false)
+                }
+            }
+        }
 
         fun startFollowUpTurn() {
             val svc = activeInstance ?: return
@@ -919,6 +1155,13 @@ class FloatingDakshService : Service() {
                 svc.showEdgeGlow()
                 svc.startOverlayVoiceTurn(isFollowUp = true)
             }
+        }
+
+        fun startInteractiveTaskMode(context: Context) {
+            val intent = Intent(context, FloatingDakshService::class.java).apply {
+                action = ACTION_START_INTERACTIVE_TASK
+            }
+            ContextCompat.startForegroundService(context, intent)
         }
 
         fun setExternalEdgeGlow(active: Boolean, amplitude: Float = 0f) {
@@ -941,6 +1184,7 @@ class FloatingDakshService : Service() {
         fun stop(context: Context) {
             externalGlowActive.value = false
             externalGlowAmplitude.value = 0f
+            _isTaskModeActive.value = false
             context.stopService(Intent(context, FloatingDakshService::class.java))
         }
     }

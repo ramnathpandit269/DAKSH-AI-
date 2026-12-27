@@ -215,6 +215,13 @@ class DakshAccessibilityService : AccessibilityService() {
     }
 
     fun clickFirstContentItem(): String {
+        val pkg = getForegroundPackage().lowercase()
+        if (pkg.contains("youtube")) {
+            val ytRes = clickFirstYouTubeVideoResult()
+            if (ytRes == RESULT_CLICKED || ytRes == RESULT_BLOCKED_SENSITIVE) {
+                return ytRes
+            }
+        }
         val root = rootInActiveWindow ?: return RESULT_NOT_FOUND
         val boundsOut = Rect()
         val displayHeight = resources.displayMetrics.heightPixels.coerceAtLeast(1)
@@ -242,6 +249,57 @@ class DakshAccessibilityService : AccessibilityService() {
             if (boundsOut.width() < 120 || boundsOut.height() < 60) {
                 continue
             }
+            val res = clickNodeHierarchy(node)
+            if (res == RESULT_CLICKED || res == RESULT_BLOCKED_SENSITIVE) {
+                return res
+            }
+        }
+        return RESULT_NOT_FOUND
+    }
+
+    fun clickFirstYouTubeVideoResult(): String {
+        val root = rootInActiveWindow ?: return RESULT_NOT_FOUND
+        val pkg = root.packageName?.toString()?.lowercase().orEmpty()
+        if (pkg.isNotBlank() && !pkg.contains("youtube")) {
+            return RESULT_NOT_FOUND
+        }
+
+        val displayWidth = resources.displayMetrics.widthPixels.coerceAtLeast(1)
+        val displayHeight = resources.displayMetrics.heightPixels.coerceAtLeast(1)
+        val topCutoff = (displayHeight * 0.15f).toInt()
+        val bottomCutoff = (displayHeight * 0.90f).toInt()
+        val minCardWidth = (displayWidth * 0.42f).toInt()
+        val minCardHeight = (displayHeight * 0.085f).toInt()
+        val boundsOut = Rect()
+
+        val allClickable = mutableListOf<AccessibilityNodeInfo>()
+        collectVisibleClickableNodes(root, allClickable)
+
+        val rankedCards = allClickable.mapNotNull { node ->
+            if (isSensitiveNode(node)) return@mapNotNull null
+            val label = extractLabel(node).lowercase()
+            val shortId = extractShortId(node).lowercase()
+            if (YOUTUBE_SKIP_TOKENS.any { token ->
+                    label.contains(token) || shortId.contains(token)
+                }
+            ) {
+                return@mapNotNull null
+            }
+            val rect = try {
+                node.getBoundsInScreen(boundsOut)
+                Rect(boundsOut)
+            } catch (_: Exception) {
+                return@mapNotNull null
+            }
+            if (rect.top < topCutoff || rect.bottom > bottomCutoff) return@mapNotNull null
+            if (rect.width() < minCardWidth || rect.height() < minCardHeight) return@mapNotNull null
+            node to rect
+        }.sortedWith(
+            compareBy<Pair<AccessibilityNodeInfo, Rect>> { it.second.top }
+                .thenByDescending { it.second.width() * it.second.height() },
+        )
+
+        for ((node, _) in rankedCards) {
             val res = clickNodeHierarchy(node)
             if (res == RESULT_CLICKED || res == RESULT_BLOCKED_SENSITIVE) {
                 return res
@@ -307,7 +365,7 @@ class DakshAccessibilityService : AccessibilityService() {
         node: AccessibilityNodeInfo?,
         out: MutableList<AccessibilityNodeInfo>,
     ) {
-        if (node == null || out.size >= 40) return
+        if (node == null || out.size >= 80) return
         val visible = try {
             node.isVisibleToUser
         } catch (_: Exception) {
@@ -322,7 +380,7 @@ class DakshAccessibilityService : AccessibilityService() {
             0
         }
         for (i in 0 until count) {
-            if (out.size >= 40) return
+            if (out.size >= 80) return
             val child = try {
                 node.getChild(i)
             } catch (_: Exception) {
@@ -674,6 +732,15 @@ class DakshAccessibilityService : AccessibilityService() {
             "navigate up", "back", "search", "menu", "more options", "share",
             "home", "subscriptions", "shorts", "profile", "account", "notifications",
             "खोज", "सर्च", "वापस", "मेनू", "शेयर", "होम",
+        )
+
+        private val YOUTUBE_SKIP_TOKENS = listOf(
+            "navigate up", "back", "search", "voice search", "microphone", "cast",
+            "menu", "more options", "action menu", "overflow", "filter", "chip",
+            "sort", "clear", "subscribe", "save to", "watch later", "share",
+            "home", "subscriptions", "library", "you", "account", "profile",
+            "notifications", "shorts", "sponsored", "ad ", "promoted",
+            "खोज", "सर्च", "वापस", "मेनू", "शेयर", "होम", "फिल्टर", "सब्सक्राइब",
         )
 
         @Volatile

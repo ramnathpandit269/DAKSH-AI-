@@ -25,9 +25,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoMode
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Stop
@@ -72,9 +75,11 @@ import com.example.R
 fun HomeTabScreen(
     uiState: DakshUiState,
     isLiveMode: Boolean,
+    isTaskModeActive: Boolean = false,
     orbAmplitude: Float,
     onMicClicked: () -> Unit,
     onToggleLiveMode: () -> Unit,
+    onTaskModeClicked: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val orbMode = when {
@@ -86,14 +91,16 @@ fun HomeTabScreen(
         else -> OrbMode.IDLE
     }
 
+    val streamedReply = uiState.brainAction?.replyHi?.takeIf { it.isNotBlank() }
     val statusText = when {
         uiState.voiceError != null -> uiState.voiceError
         uiState.isListening -> stringResource(R.string.home_listening_status)
-        uiState.isSpeaking -> uiState.brainAction?.replyHi ?: stringResource(R.string.home_speaking_status)
+        uiState.isAskingBrain && streamedReply != null -> streamedReply
+        uiState.isSpeaking -> streamedReply ?: stringResource(R.string.home_speaking_status)
         uiState.brainStatus == GeminiBrainClient.STATUS_RETRYING -> stringResource(R.string.home_retrying_status)
         uiState.isAskingBrain -> stringResource(R.string.home_thinking_status)
         isLiveMode -> stringResource(R.string.home_live_status)
-        uiState.brainAction != null -> uiState.brainAction.replyHi
+        streamedReply != null -> streamedReply
         uiState.brainInput.isNotBlank() -> uiState.brainInput
         else -> stringResource(R.string.home_ready_status)
     }
@@ -184,22 +191,28 @@ fun HomeTabScreen(
 
                 Spacer(modifier = Modifier.height(14.dp))
 
-                Text(
-                    text = statusText,
-                    style = MaterialTheme.typography.bodyLarge.copy(
-                        fontFamily = NotoSansDevanagariFontFamily,
-                        fontWeight = FontWeight.Medium,
-                        fontSize = 17.sp,
-                        lineHeight = 25.sp,
-                    ),
-                    color = statusColor,
-                    textAlign = TextAlign.Center,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
+                Box(
                     modifier = Modifier
-                        .padding(horizontal = 12.dp)
-                        .testTag("home_status_text"),
-                )
+                        .fillMaxWidth()
+                        .heightIn(max = 156.dp)
+                        .verticalScroll(rememberScrollState()),
+                    contentAlignment = Alignment.TopCenter,
+                ) {
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.bodyLarge.copy(
+                            fontFamily = NotoSansDevanagariFontFamily,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 17.sp,
+                            lineHeight = 25.sp,
+                        ),
+                        color = statusColor,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .padding(horizontal = 12.dp)
+                            .testTag("home_status_text"),
+                    )
+                }
 
                 AnimatedVisibility(
                     visible = uiState.brainInput.isNotBlank() &&
@@ -224,7 +237,7 @@ fun HomeTabScreen(
                 }
             }
 
-            // Bottom Action Dock: Round glowing Mic button + Prominent LIVE pill button
+            // Bottom Action Dock: Compact TASK pill + Round glowing Mic button + LIVE pill button
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -232,12 +245,19 @@ fun HomeTabScreen(
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                TaskPillButton(
+                    isActive = isTaskModeActive,
+                    onClick = onTaskModeClicked,
+                )
+
+                Spacer(modifier = Modifier.width(12.dp))
+
                 GlowingMicDockButton(
                     isListening = uiState.isListening,
                     onClick = onMicClicked,
                 )
 
-                Spacer(modifier = Modifier.width(20.dp))
+                Spacer(modifier = Modifier.width(12.dp))
 
                 LivePillButton(
                     isLiveMode = isLiveMode,
@@ -413,10 +433,61 @@ private fun LivePillButton(
                 style = MaterialTheme.typography.titleMedium.copy(
                     fontFamily = SpaceGroteskFontFamily,
                     fontWeight = FontWeight.Bold,
-                    letterSpacing = 2.sp,
+                    letterSpacing = 1.6.sp,
                 ),
                 color = if (isLiveMode) VoidBlack else NeonMint,
             )
         }
+    }
+}
+
+@Composable
+private fun TaskPillButton(
+    isActive: Boolean,
+    onClick: () -> Unit,
+) {
+    val desc = stringResource(
+        if (isActive) R.string.task_button_active_desc else R.string.task_button_idle_desc,
+    )
+    val shape = RoundedCornerShape(999.dp)
+    Row(
+        modifier = Modifier
+            .heightIn(min = 52.dp)
+            .clip(shape)
+            .background(
+                if (isActive) {
+                    Brush.horizontalGradient(listOf(EmeraldPrimary, NeonMint))
+                } else {
+                    Brush.horizontalGradient(listOf(PanelSolid, PanelSolid))
+                },
+            )
+            .border(
+                width = 1.5.dp,
+                color = if (isActive) NeonMint else EmeraldBorder,
+                shape = shape,
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .semantics { contentDescription = desc }
+            .testTag("home_task_button"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.AutoMode,
+            contentDescription = null,
+            tint = if (isActive) VoidBlack else NeonMint,
+            modifier = Modifier.size(18.dp),
+        )
+        Text(
+            text = stringResource(R.string.task_button_label),
+            style = MaterialTheme.typography.titleSmall.copy(
+                fontFamily = SpaceGroteskFontFamily,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.4.sp,
+            ),
+            color = if (isActive) VoidBlack else NeonMint,
+            maxLines = 1,
+        )
     }
 }

@@ -31,6 +31,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.random.Random
@@ -76,8 +77,13 @@ class FillerVoiceEngine(context: Context) {
 
     private var globalAmplitudeListener: ((Float) -> Unit)? = null
     private val finalCallbacks = ConcurrentHashMap<String, () -> Unit>()
-    private var finalUtteranceSeq = 0
-    private var listenSessionSeq = 0
+    private val activeStreamUtterances = ConcurrentHashMap.newKeySet<String>()
+    private val finalUtteranceSeq = AtomicInteger(0)
+    private val listenSessionSeq = AtomicInteger(0)
+    private var pendingStreamFinishCallback: (() -> Unit)? = null
+    private var lastStreamUtteranceId: String? = null
+    private var streamCharBudget: Int = 0
+    private var streamFallbackJob: Job? = null
 
     private val hindiLocale: Locale = Locale.forLanguageTag(LOCALE_HINDI_TAG)
 
@@ -328,14 +334,40 @@ class FillerVoiceEngine(context: Context) {
     }
 
     private fun handleUtteranceEnded(utteranceId: String?) {
-        stopSpeechPulseWave()
-        _isSpeaking.value = false
-        emitAmplitude(0f)
+        if (utteranceId != null) {
+            activeStreamUtterances.remove(utteranceId)
+        }
+        val stillHasQueuedStream = utteranceId != null &&
+            utteranceId.startsWith(UTTERANCE_STREAM_PREFIX) &&
+            activeStreamUtterances.isNotEmpty()
+        if (!stillHasQueuedStream) {
+            stopSpeechPulseWave()
+            _isSpeaking.value = false
+            emitAmplitude(0f)
+        }
 
         if (utteranceId != null && utteranceId.startsWith(UTTERANCE_FINAL_PREFIX)) {
             finalFallbackJob?.cancel()
             finalFallbackJob = null
             val callback = finalCallbacks.remove(utteranceId)
+            if (callback != null) {
+                mainHandler.post {
+                    if (!isReleased.get()) {
+                        callback()
+                    }
+                }
+            }
+        } else if (utteranceId != null &&
+            utteranceId.startsWith(UTTERANCE_STREAM_PREFIX) &&
+            activeStreamUtterances.isEmpty() &&
+            pendingStreamFinishCallback != null
+        ) {
+            streamFallbackJob?.cancel()
+            streamFallbackJob = null
+            lastStreamUtteranceId = null
+            streamCharBudget = 0
+            val callback = pendingStreamFinishCallback
+            pendingStreamFinishCallback = null
             if (callback != null) {
                 mainHandler.post {
                     if (!isReleased.get()) {
@@ -400,8 +432,9 @@ class FillerVoiceEngine(context: Context) {
     fun isFillerEnabled(): Boolean = _isFillerVoiceEnabled.value
 
     fun stopListening() {
-        mainHandler.post {
-            listenSessionSeq += 1
+        val nextSeq = listenSessionSeq.incrementAndGet()
+        runOnMain {
+            if (listenSessionSeq.get() != nextSeq) return@runOnMain
             _isListening.value = false
             if (!_isSpeaking.value) {
                 emitAmplitude(0f)
@@ -416,8 +449,9 @@ class FillerVoiceEngine(context: Context) {
         onAmplitude: ((Float) -> Unit)? = null,
         onPartialResult: ((String) -> Unit)? = null,
     ) {
+        val sessionId = listenSessionSeq.incrementAndGet()
         startListeningInternal(
-            sessionId = ++listenSessionSeq,
+            sessionId = sessionId,
             silenceRetryUsed = false,
             onTranscript = onTranscript,
             onError = onError,
@@ -434,8 +468,8 @@ class FillerVoiceEngine(context: Context) {
         onAmplitude: ((Float) -> Unit)?,
         onPartialResult: ((String) -> Unit)?,
     ) {
-        mainHandler.post {
-            if (isReleased.get() || sessionId != listenSessionSeq) return@post
+        runOnMain {
+            if (isReleased.get() || sessionId != listenSessionSeq.get()) return@runOnMain
             cancelFillerTimer()
             stopTtsPlayback()
 
@@ -443,7 +477,7 @@ class FillerVoiceEngine(context: Context) {
                 _isListening.value = false
                 emitAmplitude(0f)
                 onError("सर, इस डिवाइस पर Speech Recognition उपलब्ध नहीं है।")
-                return@post
+                return@runOnMain
             }
 
             destroyRecognizerOnMain()
@@ -456,19 +490,19 @@ class FillerVoiceEngine(context: Context) {
                         private var delivered = false
 
                         override fun onReadyForSpeech(params: Bundle?) {
-                            if (sessionId == listenSessionSeq) {
+                            if (sessionId == listenSessionSeq.get()) {
                                 _isListening.value = true
                             }
                         }
 
                         override fun onBeginningOfSpeech() {
-                            if (sessionId == listenSessionSeq) {
+                            if (sessionId == listenSessionSeq.get()) {
                                 _isListening.value = true
                             }
                         }
 
                         override fun onRmsChanged(rmsdB: Float) {
-                            if (sessionId != listenSessionSeq) return
+                            if (sessionId != listenSessionSeq.get()) return
                             val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
                             _amplitude.value = normalized
                             onAmplitude?.invoke(normalized)
@@ -478,14 +512,14 @@ class FillerVoiceEngine(context: Context) {
                         override fun onBufferReceived(buffer: ByteArray?) = Unit
 
                         override fun onEndOfSpeech() {
-                            if (sessionId != listenSessionSeq) return
+                            if (sessionId != listenSessionSeq.get()) return
                             _isListening.value = false
                             emitAmplitude(0f)
                             onAmplitude?.invoke(0f)
                         }
 
                         override fun onError(error: Int) {
-                            if (sessionId != listenSessionSeq) {
+                            if (sessionId != listenSessionSeq.get()) {
                                 destroyRecognizerOnMain()
                                 return
                             }
@@ -510,7 +544,7 @@ class FillerVoiceEngine(context: Context) {
                                 }
                                 mainHandler.postDelayed(
                                     {
-                                        if (sessionId == listenSessionSeq && !isReleased.get()) {
+                                        if (sessionId == listenSessionSeq.get() && !isReleased.get()) {
                                             startListeningInternal(
                                                 sessionId = sessionId,
                                                 silenceRetryUsed = true,
@@ -531,7 +565,7 @@ class FillerVoiceEngine(context: Context) {
                         }
 
                         override fun onResults(results: Bundle?) {
-                            if (sessionId != listenSessionSeq) {
+                            if (sessionId != listenSessionSeq.get()) {
                                 destroyRecognizerOnMain()
                                 return
                             }
@@ -555,7 +589,7 @@ class FillerVoiceEngine(context: Context) {
                         }
 
                         override fun onPartialResults(partialResults: Bundle?) {
-                            if (sessionId != listenSessionSeq) return
+                            if (sessionId != listenSessionSeq.get()) return
                             val partial = partialResults
                                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                                 ?.firstOrNull { it.isNotBlank() }
@@ -591,36 +625,76 @@ class FillerVoiceEngine(context: Context) {
         }
     }
 
-    fun startFillerTimer() {
+    fun beginStreamingSpeech() {
+        finalDelivered.set(true)
         cancelFillerTimer()
-        finalDelivered.set(false)
-        retrySpoken.set(false)
+        finalFallbackJob?.cancel()
+        finalFallbackJob = null
+        streamFallbackJob?.cancel()
+        streamFallbackJob = null
+        finalCallbacks.clear()
+        activeStreamUtterances.clear()
+        pendingStreamFinishCallback = null
+        lastStreamUtteranceId = null
+        streamCharBudget = 0
+        stopTtsPlayback()
+    }
 
-        if (!_isFillerVoiceEnabled.value || isReleased.get()) return
-
-        fillerTimerJob = scope.launch {
-            delay(FILLER_DELAY_MS)
-            if (!finalDelivered.get() &&
-                !retrySpoken.get() &&
-                _isFillerVoiceEnabled.value &&
-                !isReleased.get()
-            ) {
-                val filler = FILLER_PHRASES[Random.nextInt(FILLER_PHRASES.size)]
-                speakOnMain(text = filler, utteranceId = UTTERANCE_FILLER, flush = true)
+    fun speakStreamSentence(sentence: String) {
+        val cleaned = sentence.trim()
+        if (cleaned.isEmpty() || isReleased.get()) return
+        finalDelivered.set(true)
+        cancelFillerTimer()
+        val utteranceId = "${UTTERANCE_STREAM_PREFIX}_${finalUtteranceSeq.incrementAndGet()}"
+        activeStreamUtterances.add(utteranceId)
+        lastStreamUtteranceId = utteranceId
+        streamCharBudget += cleaned.length + 12
+        runOnMain {
+            if (isReleased.get()) {
+                activeStreamUtterances.remove(utteranceId)
+                return@runOnMain
+            }
+            val item = PendingSpeech(
+                text = cleaned,
+                utteranceId = utteranceId,
+                flush = false, // Always QUEUE_ADD so sentences flow back-to-back seamlessly
+                isFinal = true,
+                onFinished = null,
+            )
+            if (isTtsReady.get() && tts != null) {
+                dispatchQueuedSpeechOnMain(item)
+            } else {
+                pendingSpeech = item
+                ttsInitRetryCount = 0
+                initTts(isRetry = true)
             }
         }
     }
 
+    fun finishStreamingSpeech(onFinished: (() -> Unit)? = null) {
+        if (onFinished == null) return
+        runOnMain {
+            if (isReleased.get()) return@runOnMain
+            if (activeStreamUtterances.isEmpty()) {
+                streamFallbackJob?.cancel()
+                streamFallbackJob = null
+                lastStreamUtteranceId = null
+                streamCharBudget = 0
+                onFinished()
+            } else {
+                pendingStreamFinishCallback = onFinished
+                scheduleStreamFallback(streamCharBudget)
+            }
+        }
+    }
+
+    fun startFillerTimer() {
+        // Filler phrases disabled during streaming/tasks to avoid repeated "हां जी बॉस, देख रहा हूँ" interruptions.
+        cancelFillerTimer()
+    }
+
     fun speakRetryFiller() {
         cancelFillerTimer()
-        if (finalDelivered.get() || !_isFillerVoiceEnabled.value || isReleased.get()) return
-        if (retrySpoken.compareAndSet(false, true)) {
-            speakOnMain(
-                text = RETRY_FILLER_PHRASE,
-                utteranceId = UTTERANCE_RETRY_FILLER,
-                flush = true,
-            )
-        }
     }
 
     fun speakFinal(text: String, onFinished: (() -> Unit)? = null) {
@@ -628,7 +702,13 @@ class FillerVoiceEngine(context: Context) {
         cancelFillerTimer()
         finalFallbackJob?.cancel()
         finalFallbackJob = null
+        streamFallbackJob?.cancel()
+        streamFallbackJob = null
         finalCallbacks.clear()
+        activeStreamUtterances.clear()
+        pendingStreamFinishCallback = null
+        lastStreamUtteranceId = null
+        streamCharBudget = 0
 
         val cleaned = text.trim()
         if (cleaned.isEmpty() || isReleased.get()) {
@@ -639,7 +719,7 @@ class FillerVoiceEngine(context: Context) {
 
         runOnMain {
             if (isReleased.get()) return@runOnMain
-            val utteranceId = "${UTTERANCE_FINAL_PREFIX}_${++finalUtteranceSeq}"
+            val utteranceId = "${UTTERANCE_FINAL_PREFIX}_${finalUtteranceSeq.incrementAndGet()}"
             val item = PendingSpeech(
                 text = cleaned,
                 utteranceId = utteranceId,
@@ -706,6 +786,30 @@ class FillerVoiceEngine(context: Context) {
             recordTtsError("TTS speak exception: ${e.message ?: e.javaClass.simpleName}")
             if (item.isFinal) {
                 finalCallbacks.remove(item.utteranceId)?.invoke()
+                if (item.utteranceId.startsWith(UTTERANCE_STREAM_PREFIX)) {
+                    handleUtteranceEnded(item.utteranceId)
+                }
+            }
+        }
+    }
+
+    private fun scheduleStreamFallback(charCount: Int) {
+        streamFallbackJob?.cancel()
+        val estimatedMs = (charCount * 95L).coerceIn(3200L, 45000L)
+        streamFallbackJob = scope.launch {
+            delay(estimatedMs)
+            val callback = pendingStreamFinishCallback
+            if (callback != null && !isReleased.get()) {
+                pendingStreamFinishCallback = null
+                activeStreamUtterances.clear()
+                lastStreamUtteranceId = null
+                streamCharBudget = 0
+                stopSpeechPulseWave()
+                _isSpeaking.value = false
+                emitAmplitude(0f)
+                mainHandler.post {
+                    if (!isReleased.get()) callback()
+                }
             }
         }
     }
@@ -729,15 +833,23 @@ class FillerVoiceEngine(context: Context) {
     }
 
     fun stopAll() {
+        val nextSeq = listenSessionSeq.incrementAndGet()
         finalDelivered.set(true)
         cancelFillerTimer()
         finalFallbackJob?.cancel()
         finalFallbackJob = null
+        streamFallbackJob?.cancel()
+        streamFallbackJob = null
         finalCallbacks.clear()
+        activeStreamUtterances.clear()
+        pendingStreamFinishCallback = null
+        lastStreamUtteranceId = null
+        streamCharBudget = 0
         stopTtsPlayback()
-        mainHandler.post {
-            listenSessionSeq += 1
-            _isListening.value = false
+        runOnMain {
+            if (listenSessionSeq.get() == nextSeq) {
+                _isListening.value = false
+            }
             _isSpeaking.value = false
             emitAmplitude(0f)
             destroyRecognizerOnMain()
@@ -877,6 +989,7 @@ class FillerVoiceEngine(context: Context) {
         private const val UTTERANCE_FILLER = "daksh_filler"
         private const val UTTERANCE_RETRY_FILLER = "daksh_retry_filler"
         private const val UTTERANCE_FINAL_PREFIX = "daksh_final"
+        private const val UTTERANCE_STREAM_PREFIX = "daksh_stream"
         private const val MAX_TTS_INIT_RETRIES = 3
         private const val TTS_RETRY_BACKOFF_MS = 700L
 
@@ -888,7 +1001,6 @@ class FillerVoiceEngine(context: Context) {
         )
 
         private val FILLER_PHRASES = listOf(
-            "हां जी बॉस, देख रहा हूँ...",
             "एक सेकंड सर, प्रोसेस हो रहा है...",
             "बस हो रहा है जी...",
         )

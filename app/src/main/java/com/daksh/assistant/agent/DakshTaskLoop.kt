@@ -21,6 +21,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 
 class DakshTaskLoop(
@@ -33,6 +34,7 @@ class DakshTaskLoop(
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val isCancelled = AtomicBoolean(false)
+    private val pendingSteeringInstructions = ConcurrentLinkedQueue<String>()
 
     private var activeJob: Job? = null
     private var activeTaskId: Long = -1L
@@ -40,6 +42,12 @@ class DakshTaskLoop(
     private var lastApiCallAtMs: Long = 0L
 
     fun isRunning(): Boolean = activeJob?.isActive == true
+
+    fun steerGoal(instruction: String) {
+        val cleaned = instruction.trim()
+        if (cleaned.isEmpty() || !isRunning()) return
+        pendingSteeringInstructions.add(cleaned)
+    }
 
     fun start(
         goal: String,
@@ -52,6 +60,7 @@ class DakshTaskLoop(
 
         stopTask()
         isCancelled.set(false)
+        pendingSteeringInstructions.clear()
         currentStepNumber = 0
         lastApiCallAtMs = 0L
 
@@ -72,6 +81,7 @@ class DakshTaskLoop(
 
     fun stopTask() {
         isCancelled.set(true)
+        pendingSteeringInstructions.clear()
         val jobToCancel = activeJob
         activeJob = null
         jobToCancel?.cancel()
@@ -97,6 +107,7 @@ class DakshTaskLoop(
         onTaskFinished: ((completedCleanly: Boolean) -> Unit)?,
     ) {
         val history = mutableListOf<String>()
+        var activeGoal = goal
         var consecutiveFailures = 0
         var lastErrorNote = ""
 
@@ -143,6 +154,14 @@ class DakshTaskLoop(
                     return
                 }
 
+                while (true) {
+                    val steer = pendingSteeringInstructions.poll() ?: break
+                    activeGoal = "$goal | User steering: $steer"
+                    history.add("USER STEERING -> $steer")
+                    updateMemory(taskId, step, "STEER: ${steer.take(32)}", TaskMemoryStore.STATUS_RUNNING)
+                    consecutiveFailures = 0
+                }
+
                 // Step b: Read compact screen elements (max 40 nodes, zero screenshots)
                 val screenDump = service.dumpScreenElements()
 
@@ -150,10 +169,7 @@ class DakshTaskLoop(
                 val elapsed = System.currentTimeMillis() - lastApiCallAtMs
                 if (lastApiCallAtMs > 0L && elapsed < MIN_API_SPACING_MS) {
                     val waitMs = MIN_API_SPACING_MS - elapsed
-                    voice.startFillerTimer()
                     delay(waitMs)
-                } else {
-                    voice.startFillerTimer()
                 }
 
                 if (isCancelled.get()) {
@@ -163,7 +179,7 @@ class DakshTaskLoop(
 
                 // Step d: Ask GeminiBrainClient for next ReAct step JSON
                 val stepPrompt = buildStepPrompt(
-                    goal = goal,
+                    goal = activeGoal,
                     step = step,
                     screenDump = screenDump,
                     history = history,
@@ -179,7 +195,6 @@ class DakshTaskLoop(
                     onStatus = { status ->
                         if (status == GeminiBrainClient.STATUS_RETRYING) {
                             onHudUpdate("नेट धीमा है, फिर से प्रयास...")
-                            voice.speakRetryFiller()
                         }
                     },
                     onResult = { raw ->

@@ -52,6 +52,7 @@ class MainActivity : ComponentActivity() {
             DakshTheme {
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
                 val isOverlayRunning by FloatingDakshService.isRunning.collectAsStateWithLifecycle()
+                val isTaskModeActive by FloatingDakshService.isTaskModeActive.collectAsStateWithLifecycle()
                 val liveTaskUpdate by DakshTaskLoop.latestTaskUpdate.collectAsStateWithLifecycle()
                 val chatUpdatedSeq by TaskMemoryStore.chatUpdatedSeq.collectAsStateWithLifecycle()
                 val taskMemoryStore = remember { TaskMemoryStore(applicationContext) }
@@ -85,6 +86,7 @@ class MainActivity : ComponentActivity() {
                 }
                 var startServiceAfterMicGrant by remember { mutableStateOf(false) }
                 var startLiveAfterMicGrant by remember { mutableStateOf(false) }
+                var startTaskModeAfterMicGrant by remember { mutableStateOf(false) }
                 var launchVisionAfterCameraGrant by remember { mutableStateOf(false) }
 
                 LaunchedEffect(Unit) {
@@ -132,6 +134,16 @@ class MainActivity : ComponentActivity() {
                 ) { isGranted ->
                     if (isGranted) {
                         when {
+                            startTaskModeAfterMicGrant -> {
+                                startTaskModeAfterMicGrant = false
+                                if (FloatingDakshService.canDrawOverlay(this)) {
+                                    if (uiState.isLiveMode) viewModel.stopLiveMode()
+                                    FloatingDakshService.startInteractiveTaskMode(this)
+                                    moveTaskToBack(true)
+                                } else {
+                                    openOverlaySettings()
+                                }
+                            }
                             startServiceAfterMicGrant -> {
                                 startServiceAfterMicGrant = false
                                 if (FloatingDakshService.canDrawOverlay(this)) {
@@ -149,6 +161,7 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     } else {
+                        startTaskModeAfterMicGrant = false
                         startServiceAfterMicGrant = false
                         startLiveAfterMicGrant = false
                         viewModel.onMicPermissionDenied()
@@ -283,6 +296,26 @@ class MainActivity : ComponentActivity() {
                     onStopOverlayService = {
                         FloatingDakshService.stop(this)
                     },
+                    onStartTaskMode = {
+                        if (!FloatingDakshService.canDrawOverlay(this)) {
+                            Toast.makeText(
+                                this,
+                                getString(R.string.overlay_permission_required_msg),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            openOverlaySettings()
+                        } else if (!hasMicPermission()) {
+                            startTaskModeAfterMicGrant = true
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        } else {
+                            if (uiState.isLiveMode) {
+                                viewModel.stopLiveMode()
+                            }
+                            FloatingDakshService.startInteractiveTaskMode(this)
+                            moveTaskToBack(true)
+                        }
+                    },
+                    isTaskModeActive = isTaskModeActive,
                     onClearTtsError = viewModel::onClearTtsError,
                 )
             }

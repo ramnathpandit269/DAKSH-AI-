@@ -27,9 +27,12 @@ object IntentActionRouter {
     private val mainHandler = Handler(Looper.getMainLooper())
     private const val WHATSAPP_PACKAGE = "com.whatsapp"
     private const val YOUTUBE_PACKAGE = "com.google.android.youtube"
-    private const val WHATSAPP_SEND_INITIAL_DELAY_MS = 1500L
-    private const val WHATSAPP_SEND_RETRY_DELAY_MS = 650L
-    private const val WHATSAPP_SEND_MAX_ATTEMPTS = 3
+    private const val WHATSAPP_SEND_INITIAL_DELAY_MS = 450L
+    private const val WHATSAPP_SEND_RETRY_DELAY_MS = 200L
+    private const val WHATSAPP_SEND_MAX_ATTEMPTS = 4
+    private const val YOUTUBE_PLAY_INITIAL_DELAY_MS = 650L
+    private const val YOUTUBE_PLAY_RETRY_DELAY_MS = 300L
+    private const val YOUTUBE_PLAY_MAX_ATTEMPTS = 6
 
     data class ExecutionResult(
         val reply: String,
@@ -130,7 +133,13 @@ object IntentActionRouter {
             LocalCommandParser.ACTION_GLOBAL_ACTION -> performAccessibilityGlobal(target)
             LocalCommandParser.ACTION_SET_ALARM -> handleSetAlarm(context, target)
             LocalCommandParser.ACTION_SET_TIMER -> handleSetTimer(context, target)
-            LocalCommandParser.ACTION_YOUTUBE_SEARCH -> handleYouTubeSearch(context, target, action.replyHi)
+            LocalCommandParser.ACTION_YOUTUBE_SEARCH -> return handleYouTubeSearch(
+                context = context,
+                rawTarget = target,
+                defaultReply = action.replyHi,
+                userPrompt = userPrompt,
+                onAsyncReply = onAsyncReply,
+            )
 
             GeminiBrainClient.ACTION_CALL -> handleCall(context, target, action.replyHi)
             GeminiBrainClient.ACTION_MAPS -> handleMaps(context, target, action.replyHi)
@@ -468,7 +477,7 @@ object IntentActionRouter {
             delayMs = WHATSAPP_SEND_INITIAL_DELAY_MS,
             onAsyncReply = {},
         )
-        return ExecutionResult("बॉस, मैसेज भेज दिया।")
+        return ExecutionResult("भेज दिया बॉस।")
     }
 
     private fun handleWhatsAppInAppTypeSend(
@@ -492,7 +501,7 @@ object IntentActionRouter {
             scheduleWhatsAppAutoSend(
                 displayName = "",
                 attempt = 1,
-                delayMs = 900L,
+                delayMs = WHATSAPP_SEND_INITIAL_DELAY_MS,
                 onAsyncReply = onAsyncReply,
             )
             return ExecutionResult(
@@ -503,10 +512,10 @@ object IntentActionRouter {
         scheduleWhatsAppAutoSend(
             displayName = "",
             attempt = 1,
-            delayMs = 900L,
+            delayMs = WHATSAPP_SEND_INITIAL_DELAY_MS,
             onAsyncReply = {},
         )
-        return ExecutionResult("बॉस, मैसेज भेज दिया।")
+        return ExecutionResult("भेज दिया बॉस।")
     }
 
     private fun handleInAppScroll(direction: String): String {
@@ -612,7 +621,7 @@ object IntentActionRouter {
                 }
                 val clicked = service.clickWhatsAppSendButton()
                 when {
-                    clicked -> onAsyncReply("बॉस, मैसेज भेज दिया।")
+                    clicked -> onAsyncReply("भेज दिया बॉस।")
                     attempt < WHATSAPP_SEND_MAX_ATTEMPTS -> scheduleWhatsAppAutoSend(
                         displayName = displayName,
                         attempt = attempt + 1,
@@ -635,8 +644,21 @@ object IntentActionRouter {
         }
     }
 
-    private fun handleYouTubeSearch(context: Context, query: String, defaultReply: String): String {
-        val cleanQuery = LocalCommandParser.cleanYouTubeQuery(query).ifBlank { query.trim() }
+    private fun handleYouTubeSearch(
+        context: Context,
+        rawTarget: String,
+        defaultReply: String,
+        userPrompt: String = "",
+        onAsyncReply: ((String) -> Unit)? = null,
+    ): ExecutionResult {
+        val wantsAutoPlay = rawTarget.contains(LocalCommandParser.YOUTUBE_AUTOPLAY_MARKER) ||
+            run {
+                val lowerPrompt = userPrompt.lowercase()
+                val latinPrompt = LocalCommandParser.transliterateDevanagariToLatin(lowerPrompt)
+                LocalCommandParser.wantsYouTubeAutoPlay(lowerPrompt, latinPrompt)
+            }
+        val strippedTarget = rawTarget.replace(LocalCommandParser.YOUTUBE_AUTOPLAY_MARKER, "").trim()
+        val cleanQuery = LocalCommandParser.cleanYouTubeQuery(strippedTarget).ifBlank { strippedTarget }
         val ytUri = if (cleanQuery.isNotEmpty()) {
             Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(cleanQuery)}")
         } else {
@@ -647,20 +669,82 @@ object IntentActionRouter {
             setPackage(YOUTUBE_PACKAGE)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        if (tryStartActivity(context, ytAppIntent)) {
-            return defaultReply.ifBlank {
-                if (cleanQuery.isNotEmpty()) "YouTube पर $cleanQuery सर्च कर रहा हूँ।" else "YouTube खोल रहा हूँ।"
+        var launched = tryStartActivity(context, ytAppIntent)
+        if (!launched) {
+            val browserFallback = Intent(Intent.ACTION_VIEW, ytUri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
+            launched = tryStartActivity(context, browserFallback)
+            if (!launched) {
+                return ExecutionResult("सर, YouTube नहीं खुल सका।")
+            }
+            return ExecutionResult(
+                defaultReply.ifBlank { "YouTube खोल रहा हूँ।" },
+            )
         }
 
-        val browserFallback = Intent(Intent.ACTION_VIEW, ytUri).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (wantsAutoPlay && cleanQuery.isNotEmpty()) {
+            if (DakshAccessibilityService.instance == null) {
+                return ExecutionResult("बॉस, YouTube खोल दिया है। पहला वीडियो ऑटो-प्ले करने के लिए Settings में Accessibility Service चालू करें।")
+            }
+            if (onAsyncReply != null) {
+                scheduleYouTubeAutoPlay(
+                    attempt = 1,
+                    delayMs = YOUTUBE_PLAY_INITIAL_DELAY_MS,
+                    onAsyncReply = onAsyncReply,
+                )
+                return ExecutionResult(
+                    reply = "YouTube पर $cleanQuery खोल रहा हूँ...",
+                    awaitingAsyncReply = true,
+                )
+            }
+            scheduleYouTubeAutoPlay(
+                attempt = 1,
+                delayMs = YOUTUBE_PLAY_INITIAL_DELAY_MS,
+                onAsyncReply = {},
+            )
+            return ExecutionResult("बॉस, पहला वीडियो प्ले कर दिया।")
         }
-        return if (tryStartActivity(context, browserFallback)) {
-            defaultReply.ifBlank { "YouTube खोल रहा हूँ।" }
-        } else {
-            "सर, YouTube नहीं खुल सका।"
-        }
+
+        return ExecutionResult(
+            defaultReply.ifBlank {
+                if (cleanQuery.isNotEmpty()) "YouTube पर $cleanQuery सर्च कर रहा हूँ।" else "YouTube खोल रहा हूँ।"
+            },
+        )
+    }
+
+    private fun scheduleYouTubeAutoPlay(
+        attempt: Int,
+        delayMs: Long,
+        onAsyncReply: (String) -> Unit,
+    ) {
+        mainHandler.postDelayed(
+            {
+                val service = DakshAccessibilityService.instance
+                if (service == null) {
+                    onAsyncReply("बॉस, YouTube खोल दिया है। ऑटो-प्ले के लिए Accessibility Service चालू करें।")
+                    return@postDelayed
+                }
+                when (service.clickFirstYouTubeVideoResult()) {
+                    DakshAccessibilityService.RESULT_CLICKED ->
+                        onAsyncReply("बॉस, पहला वीडियो प्ले कर दिया।")
+                    DakshAccessibilityService.RESULT_BLOCKED_SENSITIVE ->
+                        onAsyncReply("बॉस, कृपया स्क्रीन पर वीडियो खुद चुन लीजिए।")
+                    else -> {
+                        if (attempt < YOUTUBE_PLAY_MAX_ATTEMPTS) {
+                            scheduleYouTubeAutoPlay(
+                                attempt = attempt + 1,
+                                delayMs = YOUTUBE_PLAY_RETRY_DELAY_MS,
+                                onAsyncReply = onAsyncReply,
+                            )
+                        } else {
+                            onAsyncReply("बॉस, YouTube सर्च खुल गया है।")
+                        }
+                    }
+                }
+            },
+            delayMs,
+        )
     }
 
     private fun handleCameraVision(
@@ -865,7 +949,7 @@ object IntentActionRouter {
         val lower = target.lowercase()
         val latin = LocalCommandParser.transliterateDevanagariToLatin(lower)
         if (!isUrl && LocalCommandParser.isYouTubeOrMediaCommand(lower, latin)) {
-            return handleYouTubeSearch(context, target, defaultReply)
+            return handleYouTubeSearch(context, target, defaultReply, target, null).reply
         }
         if (isUrl && (lower.contains("youtube.com") || lower.contains("youtu.be"))) {
             val ytIntent = Intent(Intent.ACTION_VIEW, Uri.parse(target)).apply {
