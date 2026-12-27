@@ -9,6 +9,7 @@ import androidx.lifecycle.viewModelScope
 import com.daksh.assistant.actions.IntentActionRouter
 import com.daksh.assistant.actions.LocalCommandParser
 import com.daksh.assistant.actions.PendingTaskManager
+import com.daksh.assistant.agent.ActiveSessionContext
 import com.daksh.assistant.agent.AgentRunStatus
 import com.daksh.assistant.agent.AgentStepStatus
 import com.daksh.assistant.agent.AgentTimelineStore
@@ -1607,6 +1608,127 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
+                "video_call" -> {
+                    PendingTaskManager.clear()
+                    handedOffToLoopOrAsync = true
+                    val targetApp = decision.app.ifBlank {
+                        IntentActionRouter.pickBestAppForAction(getApplication(), ActiveSessionContext.ACTION_LOCK_VIDEO_CALL)
+                    }
+                    val contactHint = decision.contact.ifBlank { decision.phone }.trim()
+                    val sayHi = decision.say.ifBlank {
+                        val title = UserPrefs.getUserTitle(getApplication())
+                        if (contactHint.isNotBlank()) {
+                            "$title, $targetApp पर $contactHint को वीडियो कॉल लगा रहा हूँ!"
+                        } else {
+                            "$title, $targetApp खोलकर वीडियो कॉल बटन ढूंढ रहा हूँ!"
+                        }
+                    }
+                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, sayHi)
+                    launchTaskLoopFromViewModel(
+                        goal = prompt,
+                        initialTargetApp = targetApp,
+                        actionPreview = DakshAction(sayHi, GeminiBrainClient.ACTION_APP_TASK, targetApp, false),
+                        initialDynamicSay = sayHi,
+                        fromLiveLoop = fromLiveLoop,
+                        lockedActionType = ActiveSessionContext.ACTION_LOCK_VIDEO_CALL,
+                        reasonOpened = "User requested VIDEO_CALL${if (contactHint.isNotBlank()) " to $contactHint" else ""}",
+                    )
+                }
+
+                "voice_call" -> {
+                    PendingTaskManager.clear()
+                    val explicitApp = decision.app.trim()
+                    if (explicitApp.isNotBlank() && !explicitApp.equals("phone", ignoreCase = true) && !explicitApp.equals("dialer", ignoreCase = true)) {
+                        handedOffToLoopOrAsync = true
+                        val contactHint = decision.contact.ifBlank { decision.phone }.trim()
+                        val sayHi = decision.say.ifBlank {
+                            "${UserPrefs.getUserTitle(getApplication())}, $explicitApp पर वॉइस कॉल लगा रहा हूँ!"
+                        }
+                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, sayHi)
+                        launchTaskLoopFromViewModel(
+                            goal = prompt,
+                            initialTargetApp = explicitApp,
+                            actionPreview = DakshAction(sayHi, GeminiBrainClient.ACTION_APP_TASK, explicitApp, false),
+                            initialDynamicSay = sayHi,
+                            fromLiveLoop = fromLiveLoop,
+                            lockedActionType = ActiveSessionContext.ACTION_LOCK_VOICE_CALL,
+                            reasonOpened = "User requested VOICE_CALL${if (contactHint.isNotBlank()) " to $contactHint" else ""}",
+                        )
+                    } else {
+                        val target = decision.phone.ifBlank { decision.contact }
+                        val reply = IntentActionRouter.executeCallFromAi(getApplication(), target, decision.say)
+                        _externalAppLaunchEvents.tryEmit(Unit)
+                        finishSimpleViewModelReply(
+                            DakshAction(reply, GeminiBrainClient.ACTION_CALL, target, false),
+                            speakResponses,
+                            fromLiveLoop,
+                            false,
+                        )
+                    }
+                }
+
+                "read_message" -> {
+                    PendingTaskManager.clear()
+                    handedOffToLoopOrAsync = true
+                    val targetApp = decision.app.ifBlank {
+                        IntentActionRouter.pickBestAppForAction(getApplication(), ActiveSessionContext.ACTION_LOCK_READ_MESSAGE)
+                    }
+                    val sayHi = decision.say.ifBlank {
+                        "${UserPrefs.getUserTitle(getApplication())}, $targetApp खोलकर ताज़ा मैसेज पढ़कर सुना रहा हूँ!"
+                    }
+                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, sayHi)
+                    launchTaskLoopFromViewModel(
+                        goal = prompt,
+                        initialTargetApp = targetApp,
+                        actionPreview = DakshAction(sayHi, GeminiBrainClient.ACTION_APP_TASK, targetApp, false),
+                        initialDynamicSay = sayHi,
+                        fromLiveLoop = fromLiveLoop,
+                        lockedActionType = ActiveSessionContext.ACTION_LOCK_READ_MESSAGE,
+                        reasonOpened = "User requested READ_MESSAGE (read aloud only, never type or reply)",
+                    )
+                }
+
+                "goal_tool" -> {
+                    PendingTaskManager.clear()
+                    handedOffToLoopOrAsync = true
+                    val title = UserPrefs.getUserTitle(getApplication())
+                    val installedApps = IntentActionRouter.listInstalledAppNames(getApplication())
+                    val plan = brainClient.planBestToolForGoal(prompt, installedApps)
+                    if (plan != null) {
+                        val isWeb = plan.toolType != "installed_app"
+                        val launchApp = if (isWeb) "chrome" else plan.targetAppOrSite
+                        val goalWithPlan = buildString {
+                            append(prompt)
+                            append(" | Chosen tool: ${plan.targetAppOrSite} (${plan.searchOrUrl})")
+                            if (plan.firstStepHint.isNotBlank()) {
+                                append(" | First step: ${plan.firstStepHint}")
+                            }
+                        }
+                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, plan.reasonHi)
+                        launchTaskLoopFromViewModel(
+                            goal = goalWithPlan,
+                            initialTargetApp = launchApp,
+                            actionPreview = DakshAction(plan.reasonHi, GeminiBrainClient.ACTION_APP_TASK, launchApp, false),
+                            initialDynamicSay = plan.reasonHi,
+                            fromLiveLoop = fromLiveLoop,
+                            lockedActionType = ActiveSessionContext.ACTION_LOCK_GOAL_TOOL,
+                            reasonOpened = "Autonomous planner chose ${plan.targetAppOrSite} for goal: ${prompt.take(60)}",
+                        )
+                    } else {
+                        val fallbackSay = decision.say.ifBlank { "$title, इसके लिए मैं सबसे बढ़िया फ़्री टूल Chrome पर खोज रहा हूँ!" }
+                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, fallbackSay)
+                        launchTaskLoopFromViewModel(
+                            goal = prompt,
+                            initialTargetApp = "chrome",
+                            actionPreview = DakshAction(fallbackSay, GeminiBrainClient.ACTION_CHROME, prompt, false),
+                            initialDynamicSay = fallbackSay,
+                            fromLiveLoop = fromLiveLoop,
+                            lockedActionType = ActiveSessionContext.ACTION_LOCK_GOAL_TOOL,
+                            reasonOpened = "Fallback web search to pick a free tool for: ${prompt.take(60)}",
+                        )
+                    }
+                }
+
                 "call" -> {
                     PendingTaskManager.clear()
                     val target = decision.phone.ifBlank { decision.contact }
@@ -2299,6 +2421,8 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         actionPreview: DakshAction,
         initialDynamicSay: String = "",
         fromLiveLoop: Boolean,
+        lockedActionType: String = ActiveSessionContext.ACTION_LOCK_NONE,
+        reasonOpened: String = "",
     ) {
         val handOffToFloatingBubble = FloatingDakshService.isRunning.value
         if (handOffToFloatingBubble) {
@@ -2320,6 +2444,8 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 goal = goal,
                 initialTargetApp = initialTargetApp,
                 initialDynamicSay = initialDynamicSay,
+                lockedActionType = lockedActionType,
+                reasonOpened = reasonOpened,
             )
             return
         }
@@ -2339,6 +2465,8 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             goal = goal,
             initialTargetApp = initialTargetApp,
             initialDynamicSay = initialDynamicSay,
+            lockedActionType = lockedActionType,
+            reasonOpened = reasonOpened,
             onHudUpdate = { hudMsg ->
                 val stillRunning = taskLoop.isRunning()
                 _uiState.update { state ->

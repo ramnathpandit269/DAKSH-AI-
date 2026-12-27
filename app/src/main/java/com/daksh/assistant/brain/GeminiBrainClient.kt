@@ -3,6 +3,7 @@ package com.daksh.assistant.brain
 import android.util.Base64
 import com.daksh.assistant.actions.LocalCommandParser
 import com.daksh.assistant.actions.PendingTaskState
+import com.daksh.assistant.agent.ActiveSessionContext
 import com.daksh.assistant.data.ConnectionLogStore
 import com.daksh.assistant.data.GeminiModels
 import com.daksh.assistant.data.PersonaConfig
@@ -42,6 +43,15 @@ data class OnlineCommandDecision(
     val autoplay: Boolean,
     val app: String,
     val say: String,
+    val actionType: String = "",
+)
+
+data class AutonomousToolPlan(
+    val toolType: String, // "installed_app" | "free_website"
+    val targetAppOrSite: String,
+    val searchOrUrl: String,
+    val reasonHi: String,
+    val firstStepHint: String,
 )
 
 class GeminiBrainClient(
@@ -133,10 +143,17 @@ class GeminiBrainClient(
         }
 
         clearLastError()
-        val promptWithContext = if (screenContextHint.isNotBlank()) {
-            "Currently open screen UI elements:\n${screenContextHint.take(900)}\n\nUser command: $cleanedInput"
-        } else {
-            cleanedInput
+        val sessionCtx = ActiveSessionContext.formatForPrompt()
+        val promptWithContext = buildString {
+            if (sessionCtx.isNotBlank()) {
+                appendLine(sessionCtx)
+                appendLine()
+            }
+            if (screenContextHint.isNotBlank()) {
+                appendLine("Currently open screen UI elements:\n${screenContextHint.take(900)}")
+                appendLine()
+            }
+            append("User command: $cleanedInput")
         }
         val models = SmartModelRouter.planChatModels(
             savedModel = prefsManager.getSelectedModel(),
@@ -276,7 +293,13 @@ class GeminiBrainClient(
             escalationLevel = escalationLevel,
             strictHighQuota = strictHighQuota,
         )
-        val basePayload = buildCustomPayloadJson(systemInstructionText, userText, jpegBytes).toString()
+        val sessionCtx = ActiveSessionContext.formatForPrompt()
+        val finalUserText = if (sessionCtx.isNotBlank() && !userText.contains("ACTIVE SESSION MEMORY:")) {
+            "$sessionCtx\n\n$userText"
+        } else {
+            userText
+        }
+        val basePayload = buildCustomPayloadJson(systemInstructionText, finalUserText, jpegBytes).toString()
         emitStatus(onStatus, STATUS_THINKING)
 
         clearLastError()
@@ -557,6 +580,53 @@ class GeminiBrainClient(
     }
 
     /**
+     * Autonomous Goal-to-Tool Planner: when a user gives a high-level goal without naming
+     * an app or website (e.g. "एक गेम बनाओ", "पोस्टर बनाओ", "पीडीएफ एडिट करो"), picks the best
+     * FREE website or installed app dynamically. Never hardcodes a single site.
+     */
+    suspend fun planBestToolForGoal(
+        goal: String,
+        installedApps: List<String>,
+        onModelUsed: ((String) -> Unit)? = null,
+    ): AutonomousToolPlan? {
+        val cleanedGoal = goal.trim()
+        if (cleanedGoal.isEmpty()) return null
+        val userTitle = UserPrefs.getUserTitle()
+        val appsSummary = installedApps.take(40).joinToString(", ").ifBlank { "none listed" }
+        val systemPrompt =
+            "You are Daksh's Autonomous Goal-to-Tool Planner. " +
+                "The user gave a high-level goal without naming a specific app or website. " +
+                "Pick the single best FREE, reliable, mobile-friendly tool for this goal — either an installed app from the device list OR a free well-known website (no login paywall if possible). " +
+                "NEVER pick UPI, banking, or paid-only apps. " +
+                "Respond ONLY with raw JSON (no markdown fences):\n" +
+                "{\"tool_type\":\"installed_app|free_website\",\"target\":\"app name or clean website name\",\"search_or_url\":\"clean web search query or official free domain (NO hardcoded hack)\",\"reason_hi\":\"ONE lively natural Hindi sentence addressing $userTitle announcing which free app/website you picked and why\",\"first_step_hint\":\"short English hint for the Accessibility agent's first step\"}"
+        val userPrompt = "Goal: $cleanedGoal\nInstalled apps on phone: $appsSummary"
+        val raw = callGemma4JsonHelper(
+            systemPrompt = systemPrompt,
+            userPrompt = userPrompt,
+            maxOutputTokens = 180,
+            routeKind = SmartModelRouter.RouteKind.TASK_STEP,
+            escalationLevel = 0,
+            onModelUsed = onModelUsed,
+        ) ?: return null
+        return parseJsonObjectFromText(raw)?.let { obj ->
+            val toolType = obj.optString("tool_type", "").trim().lowercase().ifBlank { "free_website" }
+            val target = obj.optString("target", "").trim()
+            val searchOrUrl = obj.optString("search_or_url", "").trim().ifBlank { target }
+            val reasonHi = sanitizeForTts(obj.optString("reason_hi", "").trim())
+            val firstStepHint = obj.optString("first_step_hint", "").trim()
+            if (target.isBlank() && searchOrUrl.isBlank()) return@let null
+            AutonomousToolPlan(
+                toolType = if (toolType == "installed_app") "installed_app" else "free_website",
+                targetAppOrSite = target.ifBlank { searchOrUrl },
+                searchOrUrl = searchOrUrl,
+                reasonHi = reasonHi.ifBlank { "$userTitle, इसके लिए मैं ${target.ifBlank { searchOrUrl }} खोल रहा हूँ।" },
+                firstStepHint = firstStepHint,
+            )
+        }
+    }
+
+    /**
      * AI-First Online Intent & Action Router (uses gemma-4-26b-a4b-it with thinkingLevel="minimal",
      * escalating silently to gemma-4-31b-it -> gemini-3.8-flash on invalid JSON or failure).
      */
@@ -574,7 +644,11 @@ class GeminiBrainClient(
 
         val persona = PersonaRegistry.getActivePersona()
         val systemPrompt = buildOnlineRouterSystemInstruction(persona)
+        val sessionCtx = ActiveSessionContext.formatForPrompt()
         val userPrompt = buildString {
+            if (sessionCtx.isNotBlank()) {
+                appendLine(sessionCtx)
+            }
             if (pendingContext != null) {
                 appendLine(
                     "ACTIVE PENDING CONTEXT: Waiting for a missing phone number or contact name to send WhatsApp message \"${pendingContext.messageText}\" (previous contact hint: \"${pendingContext.contactHint}\").",
@@ -690,24 +764,29 @@ class GeminiBrainClient(
             "Classify the user's utterance and extract structured intent parameters in STRICT RAW JSON (no markdown fences). " +
             "JSON schema (all keys required):\n" +
             "{\n" +
-            "  \"intent\": \"chat|whatsapp_send|youtube_play|open_app|call|chrome_search|task|provide_number\",\n" +
+            "  \"intent\": \"chat|whatsapp_send|video_call|voice_call|read_message|goal_tool|youtube_play|open_app|call|chrome_search|task|provide_number\",\n" +
+            "  \"action_type\": \"VIDEO_CALL|VOICE_CALL|READ_MESSAGE|SEND_MESSAGE|GOAL_TOOL|\",\n" +
             "  \"contact\": \"extracted contact name or empty string\",\n" +
             "  \"phone\": \"digits only if user spoke a phone number, else empty string\",\n" +
-            "  \"message\": \"clean natural Hindi/Hinglish WhatsApp message written like a real human (NEVER include command words like 'खोलो और पापा जी को', 'मैसेज करो', 'के लिए', or 'बोल दो')\",\n" +
+            "  \"message\": \"clean natural Hindi/Hinglish message ONLY for whatsapp_send (empty for video_call/voice_call/read_message)\",\n" +
             "  \"query\": \"clean search keywords or website name/URL ONLY (NO filler words like 'यूट्यूब खोलो', 'सर्च करो', 'चालू कर दो', 'चलाओ', 'चलाव', 'चैनल', 'लेटेस्ट', 'ओके', 'प्लीज')\",\n" +
             "  \"autoplay\": true,\n" +
-            "  \"app\": \"target app name if applicable, else empty string\",\n" +
-            "  \"say\": \"ONE warm, natural, persona-appropriate line matching the user's language (Hindi/Hinglish/Bhojpuri) and addressing $userTitle\"\n" +
+            "  \"app\": \"target app name if user explicitly named one, else empty string\",\n" +
+            "  \"say\": \"ONE warm, lively, natural persona-appropriate line matching the user's language (Hindi/Hinglish/Bhojpuri) and addressing $userTitle\"\n" +
             "}\n" +
-            "ROUTING RULES:\n" +
-            "- whatsapp_send: User wants to send a WhatsApp message (e.g. 'पापा जी को व्हाट्सएप पे बोलो खाना खा लीजिए', 'Mummy ko msg karo dawai le le'). Compose a polite human message in \"message\" and clean name in \"contact\" (or digits in \"phone\").\n" +
-            "- provide_number: ONLY when ACTIVE PENDING CONTEXT exists AND user actually speaks a phone number or clarifies the missing contact name (or cancels). NEVER use provide_number for greetings or general questions or identity questions — classify those as \"chat\"!\n" +
-            "- youtube_play: Songs, videos, movies/films (including Bhojpuri commands like 'khesari lal ka film chalaw'), bhajans, YouTube channel latest video, YouTube search/play. Put ONLY clean song/video/movie/channel keywords in \"query\", and set \"autoplay\": true if user wants to play/listen/watch/chalaw/chalao/latest video.\n" +
-            "- call: Phone call to a contact name or number.\n" +
-            "- chrome_search: Web search OR opening a website directly in Chrome (e.g. 'Google AI Studio', 'YouTube website', 'GitHub', 'ChatGPT', any URL or site name). Put the clean site name/URL or search query in \"query\" and set \"app\": \"chrome\".\n" +
-            "- open_app: Opening a single installed app (Instagram, Camera, Settings, Gallery, Maps, etc.). Put app name in \"app\".\n" +
-            "- task: Multi-step UI automation, cross-app tasks (Gemini -> AI Studio copy/paste, shopping on Meesho/Flipkart/Amazon, scrolling/clicking on screen), or hardware toggles (torch, volume, alarm, timer, notification reading).\n" +
-            "- chat: Greetings, casual conversation ('का हाल बा', 'कैसे हो', 'क्या कर रहे हो'), personal chat, identity/creator/purpose questions, knowledge/study/GK/science/math/coding questions."
+            "DIRECT ACTION LOCK RULES (never pick the wrong default even if no app name is spoken):\n" +
+            "- video_call: User asks for a VIDEO CALL (e.g. 'वीडियो कॉल करो', 'video call lagao', 'is vyakti ko video call karo'). Set action_type=\"VIDEO_CALL\", leave \"message\" empty. Leave \"app\" empty if not named so Daksh picks the best installed video-call app automatically.\n" +
+            "- voice_call: User asks for a VOICE/AUDIO call in an app (e.g. 'WhatsApp पर वॉइस कॉल करो', 'audio call lagao'). For plain phone calls use \"call\". Set action_type=\"VOICE_CALL\", leave \"message\" empty.\n" +
+            "- read_message: User wants to READ latest messages/chats aloud (e.g. 'मैसेज पढ़ो', 'क्या मैसेज आया है', 'uska message sunao', 'read messages'). Set action_type=\"READ_MESSAGE\", leave \"message\" empty — NEVER type or reply!\n" +
+            "- whatsapp_send: ONLY when user explicitly asks to send/write a message (e.g. 'पापा जी को बोलो खाना खा लीजिए', 'Mummy ko msg karo dawai le le'). Set action_type=\"SEND_MESSAGE\", compose a polite human message in \"message\".\n" +
+            "- goal_tool: User gives a high-level creation/editing/project goal WITHOUT naming a specific app or website (e.g. 'एक गेम बनाओ', 'पोस्टर बनाओ', 'पीडीएफ एडिट करो', 'वीडियो एडिट करना है', 'रिज़्यूमे बनाओ') and wants it done on-phone/online. Set action_type=\"GOAL_TOOL\". (If user only asks 'कैसे बनाएं' or for text/code/explanation, use \"chat\" instead!)\n" +
+            "- provide_number: ONLY when ACTIVE PENDING CONTEXT exists AND user actually speaks a phone number or clarifies the missing contact name (or cancels). NEVER use provide_number for greetings or general questions — classify those as \"chat\"!\n" +
+            "- youtube_play: Songs, videos, movies/films (including Bhojpuri commands), bhajans, YouTube channel latest video, YouTube search/play. Put ONLY clean keywords in \"query\", and set \"autoplay\": true if user wants to play/watch/listen.\n" +
+            "- call: Plain phone dialer call to a contact name or number (set action_type=\"VOICE_CALL\").\n" +
+            "- chrome_search: Web search OR opening a website directly in Chrome. Put clean site name/URL or query in \"query\" and set \"app\": \"chrome\".\n" +
+            "- open_app: Opening a single installed app. Put app name in \"app\".\n" +
+            "- task: Multi-step UI automation, cross-app tasks, shopping, scrolling/clicking on screen, or hardware toggles (torch, volume, alarm, timer, notification reading).\n" +
+            "- chat: Greetings, casual conversation, personal chat, identity questions, knowledge/study/coding/project explanations where the user wants a COMPLETE structured written answer."
     }
 
     internal fun parseOnlineCommandDecision(rawText: String): OnlineCommandDecision? {
@@ -721,6 +800,7 @@ class GeminiBrainClient(
         val query = obj.optString("query", "").trim()
         val autoplay = if (obj.has("autoplay")) obj.optBoolean("autoplay", false) else false
         val app = obj.optString("app", "").trim()
+        val actionType = obj.optString("action_type", "").trim().uppercase()
         val say = sanitizeForTts(obj.optString("say", "").trim())
         return OnlineCommandDecision(
             intent = intent,
@@ -731,6 +811,7 @@ class GeminiBrainClient(
             autoplay = autoplay,
             app = app,
             say = say,
+            actionType = actionType,
         )
     }
 
@@ -1957,6 +2038,10 @@ class GeminiBrainClient(
         private val ALLOWED_ONLINE_INTENTS = setOf(
             "chat",
             "whatsapp_send",
+            "video_call",
+            "voice_call",
+            "read_message",
+            "goal_tool",
             "youtube_play",
             "open_app",
             "call",
@@ -2125,10 +2210,10 @@ class GeminiBrainClient(
                 "FOLLOW THIS STRICT DUAL-MODE RESPONSE RULE: " +
                 "1) ACTION MODE (device tasks, opening/switching apps, WhatsApp/SMS, YouTube play, calling, scrolling, clicking, camera vision, confirmation): " +
                 "Keep reply_hi strictly ONE short warm line (max 8 to 10 words), e.g., \"भेज दिया $userTitle।\" or \"Chrome खोल दिया।\" — ZERO extra explanation. " +
-                "2) KNOWLEDGE / STUDY / CHAT MODE (action=\"REPLY_ONLY\" — casual chat, greetings, any question, topic, coding, formulas, study doubt, \"क्या है\", \"क्यों\", \"कैसे\", \"बताओ\", \"समझाओ\", identity/creator questions): " +
-                "For casual greetings/chat, respond warmly and naturally in 2–4 lively human sentences. For study, formula, math, science, or coding queries (for example 10th trigonometry formulas), give the COMPLETE, exhaustive, well-structured answer with NO short word limit using clean Markdown headings (`## शीर्षक`) and crisp bullet points (`- ...`). " +
+                "2) KNOWLEDGE / STUDY / CODING / PROJECT / CREATIVE MODE (action=\"REPLY_ONLY\" — casual chat, greetings, any question, topic, coding, formulas, study doubt, project ideas, creative writing, \"क्या है\", \"क्यों\", \"कैसे\", \"बताओ\", \"समझाओ\", identity/creator questions): " +
+                "For casual greetings/chat, respond warmly and naturally in 2–4 lively human sentences. For study, formula, math, science, coding, project, or creative queries, give the COMPLETE, in-depth, well-structured Hindi answer with NO truncation or short word limit — use clean Markdown headings (`## शीर्षक`), bullet points (`- ...`), numbered steps, and clear examples. " +
                 "MATH FORMATTING RULE: ALWAYS write clean Unicode math (e.g., sin²θ + cos²θ = 1, 1 + tan²θ = sec²θ, √3/2, π, °, ×, ÷, ≤, ≥, ≠). NEVER output raw LaTeX like \\frac, \\sqrt, \\theta, \\[, \\], or $$. " +
-                "If an app is currently open on screen or the user asks multi-step browser/shopping/UI/clipboard tasks (e.g. open app/Chrome/Gemini and search, browse, copy/paste, click, scroll, check price/websites), return action=\"APP_TASK\" (use target=\"\" if the app is already open, or the app name to open first). " +
+                "If an app is currently open on screen or the user asks multi-step browser/shopping/UI/clipboard tasks, return action=\"APP_TASK\" (use target=\"\" if the app is already open, or the app name to open first). " +
                 "Respond ONLY in raw JSON with no markdown code fences around the JSON, strictly keeping reply_hi as the FIRST key: " +
                 "{\"reply_hi\":\"...\",\"action\":\"REPLY_ONLY|CALL|MAPS|CHROME|CAMERA_VISION|APP_TASK|ASK_CONFIRM\",\"target\":\"...\",\"needs_confirm\":false}"
         }

@@ -133,6 +133,116 @@ class DakshAccessibilityService : AccessibilityService() {
         return clickNodeHierarchy(sendNode) == RESULT_CLICKED
     }
 
+    /**
+     * Exact call-button lock helper: locates ONLY the Video Call or Voice Call icon/button
+     * on the visible screen and NEVER matches message/input boxes.
+     */
+    fun findActionCallButton(isVideo: Boolean): Int? {
+        if (isCurrentScreenSensitive()) return null
+        var bestIdx: Int? = null
+        for ((idx, node) in indexedNodes) {
+            val match = try {
+                if (!node.refresh() || !node.isVisibleToUser || !node.isEnabled) false
+                else if (node.isEditable || isEditTextClass(node)) false
+                else {
+                    val label = extractLabel(node).lowercase()
+                    val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+                    val id = extractShortId(node).lowercase()
+                    val combined = "$label $desc $id"
+                    if (isVideo) {
+                        val hasVideo = combined.contains("video call") ||
+                            combined.contains("वीडियो कॉल") ||
+                            combined.contains("videocall") ||
+                            id.contains("video_call") ||
+                            id.contains("menu_video") ||
+                            (combined.contains("video") && combined.contains("call"))
+                        hasVideo
+                    } else {
+                        val isVideoWord = combined.contains("video") || combined.contains("वीडियो")
+                        val hasVoice = !isVideoWord && (
+                            combined.contains("voice call") ||
+                                combined.contains("audio call") ||
+                                combined.contains("वॉइस कॉल") ||
+                                combined.contains("ऑडियो कॉल") ||
+                                id.contains("voice_call") ||
+                                id.contains("audio_call") ||
+                                id.contains("menu_call") ||
+                                label == "call" ||
+                                label == "कॉल" ||
+                                desc == "call" ||
+                                desc == "voice call"
+                            )
+                        hasVoice
+                    }
+                }
+            } catch (_: Exception) {
+                false
+            }
+            if (match) {
+                bestIdx = idx
+                break
+            }
+        }
+        return bestIdx
+    }
+
+    /**
+     * Safely reads the latest visible non-editable text messages from the foreground screen.
+     * Never types, replies, or reads OTP/password/financial screens.
+     */
+    fun readLatestVisibleMessages(maxLines: Int = 8): String {
+        if (isCurrentScreenSensitive()) return ""
+        val root = rootInActiveWindow ?: return ""
+        val collected = mutableListOf<Pair<Int, String>>()
+        val seen = HashSet<String>()
+        var inspected = 0
+
+        fun walk(node: AccessibilityNodeInfo?) {
+            if (node == null || inspected >= 180) return
+            inspected += 1
+            val visible = try {
+                node.isVisibleToUser
+            } catch (_: Exception) {
+                false
+            }
+            if (visible && !node.isPassword && !(node.isEditable || isEditTextClass(node)) && !isSensitiveNode(node)) {
+                val cls = node.className?.toString().orEmpty()
+                val rawText = node.text?.toString()?.trim()?.replace(Regex("\\s+"), " ").orEmpty()
+                if (cls.contains("TextView", ignoreCase = true) && rawText.length in 2..220) {
+                    val lower = rawText.lowercase()
+                    val isChromeNoise = lower == "type a message" || lower == "message" ||
+                        lower == "search" || lower == "online" || lower == "typing..." ||
+                        lower == "last seen" || lower == "today" || lower == "yesterday" ||
+                        Regex("^\\d{1,2}:\\d{2}\\s*(am|pm)?$", RegexOption.IGNORE_CASE).matches(rawText)
+                    if (!isChromeNoise && seen.add(rawText)) {
+                        val rect = Rect()
+                        node.getBoundsInScreen(rect)
+                        collected.add(rect.bottom to rawText)
+                    }
+                }
+            }
+            val count = try {
+                node.childCount
+            } catch (_: Exception) {
+                0
+            }
+            for (i in 0 until count) {
+                val child = try {
+                    node.getChild(i)
+                } catch (_: Exception) {
+                    null
+                }
+                walk(child)
+            }
+        }
+
+        walk(root)
+        return collected
+            .sortedBy { it.first }
+            .takeLast(maxLines.coerceIn(1, 12))
+            .joinToString("\n") { it.second }
+    }
+
     fun countClickableIndexedNodes(): Int {
         var count = 0
         for (node in indexedNodes.values) {

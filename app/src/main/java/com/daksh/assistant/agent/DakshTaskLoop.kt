@@ -107,6 +107,8 @@ class DakshTaskLoop(
         strictHighQuota: Boolean = false,
         reportToAgentTimeline: Boolean = true,
         startTimelineAtStep: Int = 1,
+        lockedActionType: String = ActiveSessionContext.ACTION_LOCK_NONE,
+        reasonOpened: String = "",
         onHudUpdate: (String) -> Unit,
         onNeedUserInput: ((question: String) -> Unit)? = null,
         onTaskFinished: ((completedCleanly: Boolean) -> Unit)? = null,
@@ -122,6 +124,16 @@ class DakshTaskLoop(
         lastApiCallAtMs = 0L
         lastSpokenNarration = ""
         currentReportToAgentTimeline = reportToAgentTimeline
+        val cleanLock = lockedActionType.trim().uppercase()
+        val effectiveReason = reasonOpened.trim().ifBlank {
+            if (initialTargetApp.isNotBlank()) "Opened for goal: ${cleanedGoal.take(80)}" else ""
+        }
+        ActiveSessionContext.startSession(
+            goal = cleanedGoal,
+            lockedAction = cleanLock,
+            appOrSite = initialTargetApp.trim(),
+            reason = effectiveReason,
+        )
 
         if (reportToAgentTimeline) {
             if (startTimelineAtStep <= 1) {
@@ -149,11 +161,13 @@ class DakshTaskLoop(
                     strictHighQuota = strictHighQuota,
                     reportToAgentTimeline = reportToAgentTimeline,
                     startTimelineAtStep = startTimelineAtStep.coerceAtLeast(1),
+                    lockedActionType = cleanLock,
                     onHudUpdate = onHudUpdate,
                     onNeedUserInput = onNeedUserInput,
                     onTaskFinished = onTaskFinished,
                 )
             } finally {
+                ActiveSessionContext.clear()
                 FloatingDakshService.setKeepScreenOn(false)
                 cleanupAfterLoop(taskId)
             }
@@ -199,6 +213,7 @@ class DakshTaskLoop(
         strictHighQuota: Boolean,
         reportToAgentTimeline: Boolean,
         startTimelineAtStep: Int,
+        lockedActionType: String,
         onHudUpdate: (String) -> Unit,
         onNeedUserInput: ((question: String) -> Unit)?,
         onTaskFinished: ((completedCleanly: Boolean) -> Unit)?,
@@ -518,11 +533,29 @@ class DakshTaskLoop(
                 val screenDump = service.dumpScreenElements()
                 val clickableCount = service.countClickableIndexedNodes()
                 val clickableCompact = service.dumpClickableNodesCompact(maxNodes = 32).first
-                val currentScreenSig = "${service.getForegroundPackage()}:${screenDump.hashCode()}"
+                val fgPkg = service.getForegroundPackage()
+                ActiveSessionContext.updateAppOrSite(appOrSite = fgPkg)
+                ActiveSessionContext.updateScreenSummary(screenDump.lineSequence().take(6).joinToString(" | "))
+                val currentScreenSig = "$fgPkg:${screenDump.hashCode()}"
                 if (currentScreenSig != lastScreenSig) {
                     lastScreenSig = currentScreenSig
                     sameScreenFailCount = 0
                 }
+
+                // Direct Action Lock fast-path: exact Video/Voice Call click or Read Message without typing
+                val directOutcome = tryDirectActionLockFastPath(
+                    service = service,
+                    lockedActionType = lockedActionType,
+                    taskId = taskId,
+                    step = step,
+                    timelineStepNo = timelineStepNo,
+                    title = title,
+                    reportToAgentTimeline = reportToAgentTimeline,
+                    onHudUpdate = onHudUpdate,
+                    onTaskFinished = onTaskFinished,
+                )
+                if (directOutcome) return
+
                 val fallbackJpeg = maybeCaptureFallbackScreenshot(
                     service = service,
                     clickableCount = clickableCount,
@@ -544,6 +577,7 @@ class DakshTaskLoop(
                 val stepPrompt = buildStepPrompt(
                     goal = activeGoal,
                     step = step,
+                    lockedActionType = lockedActionType,
                     screenDump = screenDump,
                     clickableNodes = clickableCompact,
                     history = history,
@@ -551,19 +585,19 @@ class DakshTaskLoop(
                 )
                 lastApiCallAtMs = System.currentTimeMillis()
                 lastErrorNote = ""
-                if (step == 1 || sameScreenFailCount > 0) {
+                if (step == 1 || sameScreenFailCount > 0 || step % 2 == 0) {
                     speakStepNarration(
-                        if (fallbackJpeg != null) {
-                            "स्क्रीन देखकर अगला कदम समझ रहा हूँ, $title।"
-                        } else {
-                            "स्क्रीन पढ़ रहा हूँ, $title..."
-                        },
+                        pickLivelyChatter(
+                            step = step,
+                            hasFallbackImage = fallbackJpeg != null,
+                            title = title,
+                        ),
                     )
                 }
 
                 var rawJsonResponse: String? = null
                 brain.askRawJson(
-                    systemInstructionText = buildTaskSystemInstruction(persona),
+                    systemInstructionText = buildTaskSystemInstruction(persona, lockedActionType),
                     userText = stepPrompt,
                     escalationLevel = taskEscalationLevel,
                     strictHighQuota = strictHighQuota,
@@ -572,7 +606,7 @@ class DakshTaskLoop(
                     onStatus = { status ->
                         if (status == GeminiBrainClient.STATUS_RETRYING) {
                             onHudUpdate("नेट धीमा है, फिर से प्रयास...")
-                            speakStepNarration("नेट थोड़ा धीमा है $title, दोबारा ट्राय कर रहा हूँ।")
+                            speakStepNarration("नेट थोड़ा धीमा है $title, तुरंत दोबारा ट्राई कर रहा हूँ।")
                         }
                     },
                     onResult = { raw ->
@@ -761,6 +795,7 @@ class DakshTaskLoop(
                             service = service,
                             decision = decision,
                             activeGoal = activeGoal,
+                            lockedActionType = lockedActionType,
                             taskId = taskId,
                             step = step,
                             timelineStepNo = timelineStepNo,
@@ -1256,6 +1291,7 @@ class DakshTaskLoop(
         service: DakshAccessibilityService,
         decision: StepDecision,
         activeGoal: String,
+        lockedActionType: String,
         taskId: Long,
         step: Int,
         timelineStepNo: Int,
@@ -1274,6 +1310,18 @@ class DakshTaskLoop(
             updateMemory(taskId, step, formatWithModelTag("Input field not found", stepBadge), TaskMemoryStore.STATUS_ACTING)
             return UiActionOutcome.Failed("Editable field '${decision.target}' not found on screen.")
         }
+        // Strict Direct Action Lock: never type into a message box during VIDEO_CALL, VOICE_CALL, or READ_MESSAGE
+        val isSearchBox = service.isSearchField(resolvedIdx)
+        val isLockedNoMessage = lockedActionType == ActiveSessionContext.ACTION_LOCK_VIDEO_CALL ||
+            lockedActionType == ActiveSessionContext.ACTION_LOCK_VOICE_CALL ||
+            lockedActionType == ActiveSessionContext.ACTION_LOCK_READ_MESSAGE
+        if (isLockedNoMessage && !isSearchBox) {
+            val title = UserPrefs.getUserTitle(appContext)
+            val blockNote = "$title, मैं अभी केवल ${lockedActionType.replace('_', ' ')} कर रहा हूँ — मैसेज बॉक्स में टाइप नहीं करूँगा।"
+            speakStepNarration(blockNote)
+            history.add("TYPE_BLOCKED_BY_LOCK($lockedActionType)")
+            return UiActionOutcome.Failed("Blocked typing into message box while locked to $lockedActionType. Find the contact via search or click the exact target button instead.")
+        }
         if (service.isSensitiveNodeAt(resolvedIdx)) {
             val resumed = triggerBlockedSensitive(
                 taskId, step, timelineStepNo, stepBadge, history,
@@ -1282,12 +1330,13 @@ class DakshTaskLoop(
             return if (resumed != null) UiActionOutcome.BlockedResumed(resumed) else UiActionOutcome.Stop
         }
         speakStepNarration(decision.say.ifBlank { "टाइप कर रहा हूँ..." })
-        val shouldSubmit = service.isSearchField(resolvedIdx) || looksLikeSearchIntent(activeGoal, decision.say)
+        val shouldSubmit = isSearchBox || looksLikeSearchIntent(activeGoal, decision.say)
         val ok = service.typeTextUniversal(resolvedIdx, decision.text, submit = shouldSubmit)
         return if (ok) {
             if (shouldSubmit) {
-                delay(320L)
+                delay(240L)
             }
+            ActiveSessionContext.recordStep("Typed '${decision.text.take(24)}'")
             history.add("TYPE[$resolvedIdx, '${decision.text.take(24)}'] -> OK")
             updateMemory(taskId, step, formatWithModelTag(decision.say.ifBlank { "TYPE '${decision.text.take(24)}'" }, stepBadge), TaskMemoryStore.STATUS_ACTING)
             if (reportToAgentTimeline) {
@@ -1603,17 +1652,110 @@ class DakshTaskLoop(
         delay(RETRY_WAIT_MS)
     }
 
+    private suspend fun tryDirectActionLockFastPath(
+        service: DakshAccessibilityService,
+        lockedActionType: String,
+        taskId: Long,
+        step: Int,
+        timelineStepNo: Int,
+        title: String,
+        reportToAgentTimeline: Boolean,
+        onHudUpdate: (String) -> Unit,
+        onTaskFinished: ((completedCleanly: Boolean) -> Unit)?,
+    ): Boolean {
+        when (lockedActionType) {
+            ActiveSessionContext.ACTION_LOCK_VIDEO_CALL,
+            ActiveSessionContext.ACTION_LOCK_VOICE_CALL,
+            -> {
+                val isVideo = lockedActionType == ActiveSessionContext.ACTION_LOCK_VIDEO_CALL
+                val callBtnIdx = service.findActionCallButton(isVideo = isVideo)
+                if (callBtnIdx != null) {
+                    val msg = if (isVideo) {
+                        "वीडियो कॉल बटन मिल गया $title, कॉल लगा रहा हूँ!"
+                    } else {
+                        "वॉइस कॉल बटन मिल गया $title, कॉल लगा रहा हूँ!"
+                    }
+                    val ok = service.clickNodeSafe(callBtnIdx) == DakshAccessibilityService.RESULT_CLICKED
+                    if (ok) {
+                        ActiveSessionContext.recordStep(if (isVideo) "Clicked Video Call" else "Clicked Voice Call")
+                        updateMemory(taskId, step, if (isVideo) "VIDEO_CALL STARTED" else "VOICE_CALL STARTED", TaskMemoryStore.STATUS_COMPLETED)
+                        memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, msg)
+                        activeTaskId = -1L
+                        setStatus(TaskStatus.COMPLETED)
+                        if (reportToAgentTimeline) {
+                            AgentTimelineStore.upsertStep(timelineStepNo, AgentStepStatus.COMPLETED, "DirectLock", msg)
+                            AgentTimelineStore.finishSession(completedCleanly = true, finalMessage = null)
+                        }
+                        postHud(onHudUpdate, msg)
+                        voice.speakNarration(msg)
+                        notifyFinished(onTaskFinished, true)
+                        return true
+                    }
+                }
+                return false
+            }
+
+            ActiveSessionContext.ACTION_LOCK_READ_MESSAGE -> {
+                if (step >= 2) {
+                    val visibleMsgs = service.readLatestVisibleMessages(maxLines = 8)
+                    if (visibleMsgs.isNotBlank() && service.findBestEditableNodeIndex() != null) {
+                        val chatLog = "ताज़ा मैसेज ($title):\n$visibleMsgs"
+                        val spoken = "$title, ताज़ा मैसेज ये हैं: ${visibleMsgs.replace("\n", "। ").take(320)}"
+                        ActiveSessionContext.recordStep("Read latest visible messages aloud")
+                        updateMemory(taskId, step, "READ_MESSAGE DONE", TaskMemoryStore.STATUS_COMPLETED)
+                        memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, chatLog)
+                        activeTaskId = -1L
+                        setStatus(TaskStatus.COMPLETED)
+                        if (reportToAgentTimeline) {
+                            AgentTimelineStore.upsertStep(timelineStepNo, AgentStepStatus.COMPLETED, "DirectLock", chatLog)
+                            AgentTimelineStore.finishSession(completedCleanly = true, finalMessage = null)
+                        }
+                        postHud(onHudUpdate, chatLog)
+                        voice.speakNarration(spoken)
+                        notifyFinished(onTaskFinished, true)
+                        return true
+                    }
+                }
+                return false
+            }
+
+            else -> return false
+        }
+    }
+
+    private fun pickLivelyChatter(step: Int, hasFallbackImage: Boolean, title: String): String {
+        if (hasFallbackImage) {
+            return "स्क्रीन पर बटन कम दिख रहे हैं $title, एक नज़र फ़ोटो से देख रहा हूँ!"
+        }
+        val lines = listOf(
+            "बस एक सेकंड $title, स्क्रीन देख रहा हूँ...",
+            "मज़ेदार काम है $title, अगला कदम चल रहा हूँ!",
+            "फ़ास्ट स्पीड में काम चालू है $title...",
+            "मैं देख रहा हूँ $title, बस होने ही वाला है!",
+        )
+        return lines[(step - 1).coerceAtLeast(0) % lines.size]
+    }
+
     private fun buildStepPrompt(
         goal: String,
         step: Int,
+        lockedActionType: String = "",
         screenDump: String,
         clickableNodes: String = "",
         history: List<String>,
         lastError: String,
     ): String {
-        val recentHistory = history.takeLast(4).joinToString(" | ").ifBlank { "none" }
+        val recentHistory = history.takeLast(5).joinToString(" | ").ifBlank { "none" }
+        val sessionCtx = ActiveSessionContext.formatForPrompt()
         return buildString {
-            appendLine("Goal: $goal")
+            if (sessionCtx.isNotBlank()) {
+                appendLine(sessionCtx)
+                appendLine()
+            }
+            appendLine("Original user goal: $goal")
+            if (lockedActionType.isNotBlank()) {
+                appendLine("LOCKED ACTION TYPE (MANDATORY): $lockedActionType")
+            }
             appendLine("Step: $step/$MAX_STEPS")
             appendLine("Recent actions: $recentHistory")
             if (lastError.isNotBlank()) {
@@ -1628,22 +1770,36 @@ class DakshTaskLoop(
         }
     }
 
-    private fun buildTaskSystemInstruction(persona: PersonaConfig): String {
+    private fun buildTaskSystemInstruction(
+        persona: PersonaConfig,
+        lockedActionType: String = "",
+    ): String {
         val userTitle = UserPrefs.getUserTitle(appContext)
-        return "You are ${persona.hindiName} (${persona.codeName}), an interactive Hindi/Hinglish Android UI assistant named दक्ष (Daksh) created by अक्षय कुमार (Akshay Kumar). " +
-            "Personality: ${persona.styleBadge} (${persona.styleSubtitle}). Speed profile: ${persona.replyPaceHint} Address user as \"$userTitle\". " +
+        val lockRule = when (lockedActionType) {
+            ActiveSessionContext.ACTION_LOCK_VIDEO_CALL ->
+                "STRICT VIDEO_CALL LOCK: Open the requested contact/chat and click ONLY the Video Call icon/button ('Video call' / 'वीडियो कॉल'). NEVER focus the message box or type a message. If no Video Call button exists on screen, return action=\"ASK_USER\" and say honestly in Hindi that the Video Call button was not found."
+            ActiveSessionContext.ACTION_LOCK_VOICE_CALL ->
+                "STRICT VOICE_CALL LOCK: Open the requested contact/chat and click ONLY the Voice Call / Audio Call button (never Video Call, never message box). If missing, return action=\"ASK_USER\" honestly in Hindi."
+            ActiveSessionContext.ACTION_LOCK_READ_MESSAGE ->
+                "STRICT READ_MESSAGE LOCK: Open the requested chat/screen and read the latest visible messages aloud inside \"say\" with action=\"DONE\". NEVER type or send any reply."
+            else -> ""
+        }
+        return "You are ${persona.hindiName} (${persona.codeName}), a fast, lively, friendly Hindi/Hinglish Android UI partner named दक्ष (Daksh) created by अक्षय कुमार (Akshay Kumar). " +
+            "Personality: ${persona.styleBadge} (${persona.styleSubtitle}). Speed profile: ${persona.replyPaceHint} Address user warmly as \"$userTitle\". " +
+            (if (lockRule.isNotBlank()) "$lockRule " else "") +
             "Execute the user's goal step by step on ANY Android app or website using real UI actions (CLICK_NODE, TYPE_TEXT, SCROLL_DOWN, SCROLL_UP, PRESS_BACK, DONE, ASK_USER). " +
+            "Always read ACTIVE SESSION MEMORY so you remember WHY the current app/site is open and never lose track of the original goal. " +
             "For YouTube play tasks, ALWAYS click the first matching video result so playback starts — never stop at search results. " +
             "For any app or website task where it is open and the user didn't specify what to do next, return action=\"ASK_USER\" with question=\"यह खुल गया है, $userTitle। अब आगे क्या करना है?\". " +
             "PLAY STORE INSTALL FLOW: If Google Play Store search results are open for an uninstalled app, locate the matching free app result and click its \"Install\" button. If it asks for payment, login, or sensitive permission, IMMEDIATELY pause and return action=\"ASK_USER\" explaining why in Hindi. " +
             "NODE FLAGS: Each node shows en=1/0 (enabled) and clk=1/0 (clickable). Prefer enabled (en=1) Send/Submit/Run buttons after typing. " +
-            "Whenever the screen shows user choices (e.g. clothing size S/M/L/XL, color, variant, price options, website/result choice, or missing form info), DO NOT guess — return action=\"ASK_USER\" and ask naturally in 1 short Hindi sentence in \"say\" / \"question\" (example: \"$userTitle, यहाँ कीमत ₹499 है। कौन-सा साइज चुनूँ?\"). " +
-            "CROSS-APP CLIPBOARD WORKFLOWS: You can act like a human across multiple apps using copy_text, paste_clipboard, and switch_app. " +
+            "Whenever the screen shows user choices (e.g. clothing size S/M/L/XL, color, variant, price options, website/result choice, or missing form info), DO NOT guess — return action=\"ASK_USER\" and ask naturally in 1 short Hindi sentence in \"say\" / \"question\". " +
+            "CROSS-APP CLIPBOARD WORKFLOWS: You can act across multiple apps using copy_text, paste_clipboard, and switch_app. " +
             "STRICT SAFETY BLOCKLIST: NEVER automate UPI, payments, or banking apps (PhonePe, GPay, Paytm, BHIM, Navi, bank apps), Pay/Send Money/Transfer/Place Order buttons, PIN/OTP/CVV/Password entry screens, or permanent Delete/Factory Reset/Uninstall actions. If encountered, immediately return action=\"blocked\" with say=\"${sensitiveStopMessage(appContext)}\". " +
-            "LIVE VOICE NARRATION: For every single step, write a brief natural 1-line Hindi milestone update in \"say\" (e.g., \"ऐप खोल दिया है...\", \"टाइप कर रहा हूँ...\", \"क्लिक कर रहा हूँ...\", \"काम पूरा हो गया, $userTitle!\") in ${persona.hindiName}'s personality. " +
+            "LIVE VOICE NARRATION: For every single step, write a brief lively 1-line Hindi milestone update in \"say\" using \"$userTitle\" (no robotic tone!). " +
             "For \"target\" / \"index\", pass the numeric element index [N] from the screen UI list (e.g. \"5\") or exact visible label, or app name for switch_app/open_app. " +
             "Respond ONLY in raw JSON with no markdown fences matching this schema: " +
-            "{\"action\":\"CLICK_NODE|TYPE_TEXT|SCROLL_DOWN|SCROLL_UP|PRESS_BACK|DONE|ASK_USER|open_app|switch_app|copy_text|paste_clipboard|blocked\",\"index\":0,\"target\":\"...\",\"text\":\"...\",\"question\":\"...\",\"say\":\"brief 1-line Hindi narration\"}"
+            "{\"action\":\"CLICK_NODE|TYPE_TEXT|SCROLL_DOWN|SCROLL_UP|PRESS_BACK|DONE|ASK_USER|open_app|switch_app|copy_text|paste_clipboard|blocked\",\"index\":0,\"target\":\"...\",\"text\":\"...\",\"question\":\"...\",\"say\":\"brief lively 1-line Hindi narration\"}"
     }
 
     internal fun parseStepDecision(rawText: String?): StepDecision? {
@@ -1721,6 +1877,7 @@ class DakshTaskLoop(
     }
 
     private fun updateMemory(taskId: Long, step: Int, lastAction: String, status: String) {
+        ActiveSessionContext.recordStep(lastAction)
         memoryStore.updateStep(taskId, step, lastAction, status)
         publishLatestTask(taskId)
     }
@@ -1774,11 +1931,11 @@ class DakshTaskLoop(
     companion object {
         private const val MAX_STEPS = 60
         private const val MAX_SAME_ACTION_FAILURES = 3
-        private const val MIN_API_SPACING_MS = 450L
-        private const val RETRY_WAIT_MS = 1800L
-        private const val INITIAL_APP_SETTLE_MS = 450L
-        private const val CHROME_PAGE_LOAD_SETTLE_MS = 1800L
-        private const val STEP_UI_SETTLE_MS = 250L
+        private const val MIN_API_SPACING_MS = 200L
+        private const val RETRY_WAIT_MS = 900L
+        private const val INITIAL_APP_SETTLE_MS = 350L
+        private const val CHROME_PAGE_LOAD_SETTLE_MS = 1250L
+        private const val STEP_UI_SETTLE_MS = 120L
         private const val USER_INPUT_TIMEOUT_MS = 300_000L
 
         private const val ACTION_CLICK = "click"

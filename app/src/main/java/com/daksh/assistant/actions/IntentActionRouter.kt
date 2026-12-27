@@ -74,6 +74,91 @@ object IntentActionRouter {
         return null
     }
 
+    /**
+     * Lists non-sensitive installed launcher app labels so the autonomous goal-to-tool planner
+     * can pick from real apps installed on this device.
+     */
+    fun listInstalledAppNames(context: Context, maxCount: Int = 45): List<String> {
+        val pm = context.packageManager
+        val queryIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val activities = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(queryIntent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(queryIntent, 0)
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val names = LinkedHashSet<String>()
+        for (info in activities) {
+            val pkg = info.activityInfo?.packageName ?: continue
+            if (DakshAccessibilityService.isBlockedFinancialPackage(pkg)) continue
+            val label = try {
+                info.loadLabel(pm).toString().trim()
+            } catch (_: Exception) {
+                ""
+            }
+            if (label.isNotEmpty() && !DakshAccessibilityService.isBlockedFinancialAppName(label)) {
+                names.add(label)
+            }
+            if (names.size >= maxCount) break
+        }
+        return names.toList()
+    }
+
+    /**
+     * Dynamically picks the best installed app for an action when the user did not name one.
+     */
+    fun pickBestAppForAction(context: Context, actionType: String): String {
+        val pm = context.packageManager
+        val candidates = when (actionType.uppercase()) {
+            "VIDEO_CALL" -> listOf(
+                "com.whatsapp",
+                "com.whatsapp.w4b",
+                "com.google.android.apps.tachyon", // Google Meet/Duo
+                "com.google.android.apps.meetings",
+                "org.telegram.messenger",
+            )
+            "VOICE_CALL" -> listOf(
+                "com.whatsapp",
+                "com.whatsapp.w4b",
+                "org.telegram.messenger",
+                "com.google.android.dialer",
+            )
+            "READ_MESSAGE", "SEND_MESSAGE" -> listOf(
+                "com.whatsapp",
+                "com.whatsapp.w4b",
+                "com.google.android.apps.messaging",
+                "org.telegram.messenger",
+                "com.instagram.android",
+            )
+            else -> emptyList()
+        }
+        for (pkg in candidates) {
+            if (DakshAccessibilityService.isBlockedFinancialPackage(pkg)) continue
+            val launch = try {
+                pm.getLaunchIntentForPackage(pkg)
+            } catch (_: Exception) {
+                null
+            }
+            if (launch != null) {
+                val label = try {
+                    val appInfo = pm.getApplicationInfo(pkg, 0)
+                    pm.getApplicationLabel(appInfo).toString().trim()
+                } catch (_: Exception) {
+                    ""
+                }
+                if (label.isNotBlank()) return label
+            }
+        }
+        return when (actionType.uppercase()) {
+            "VIDEO_CALL", "READ_MESSAGE", "SEND_MESSAGE" -> "WhatsApp"
+            else -> ""
+        }
+    }
+
     fun isOpenSiteOnlyIntent(userPrompt: String): Boolean {
         val lower = userPrompt.lowercase()
         val latin = LocalCommandParser.transliterateDevanagariToLatin(lower)
