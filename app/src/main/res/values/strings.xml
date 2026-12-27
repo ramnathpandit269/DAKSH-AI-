@@ -46,7 +46,7 @@
     <string name="speak_button">बोलो (Speak)</string>
     <string name="listening_button">सुन रहा हूँ…</string>
     <string name="voice_status_listening">listening</string>
-    <string name="mic_permission_denied">माइक्रोफ़ोन अनुमति नहीं मिली बॉस। बोलने के लिए RECORD_AUDIO अनुमति दें।</string>
+    <string name="mic_permission_denied">माइक्रोफ़ोन अनुमति नहीं मिली %1$s। बोलने के लिए RECORD_AUDIO अनुमति दें।</string>
     <string name="mic_content_desc">Start voice input</string>
     <string name="stop_listening_desc">Stop listening</string>
     <string name="filler_switch_desc">Toggle Hindi filler voice</string>
@@ -59,7 +59,7 @@
     <string name="service_stopped">STOPPED</string>
     <string name="start_daksh_button">दक्ष चालू करें (Start)</string>
     <string name="stop_daksh_button">बंद करें (Stop)</string>
-    <string name="overlay_permission_required_msg">पहले \"Display Over Other Apps\" अनुमति चालू करें बॉस।</string>
+    <string name="overlay_permission_required_msg">पहले \"Display Over Other Apps\" अनुमति चालू करें %1$s।</string>
     <string name="notification_channel_name">DAKSH Overlay Service</string>
     <string name="notification_title">दक्ष तैयार है</string>
     <string name="notification_text">फ्लोटिंग बबल सक्रिय है</string>
@@ -67,7 +67,7 @@
     <string name="phone_contacts_permission_button">Phone Call &amp; Contacts</string>
     <string name="camera_permission_button">Camera Permission</string>
     <string name="test_camera_vision_button">Test Camera Vision</string>
-    <string name="camera_permission_required_msg">कैमरा विज़न के लिए पहले CAMERA अनुमति चालू करें बॉस।</string>
+    <string name="camera_permission_required_msg">कैमरा विज़न के लिए पहले CAMERA अनुमति चालू करें %1$s।</string>
     <string name="default_vision_prompt">सामने क्या दिख रहा है? संक्षेप में हिंदी में बताओ।</string>
     <string name="accessibility_service_button">Accessibility Service चालू करें</string>
     <string name="accessibility_service_description">DAKSH reads visible screen controls on demand to assist with voice commands and blocks sensitive payment or order clicks without confirmation.</string>
@@ -79,9 +79,9 @@
     <string name="nav_agent">एजेंट</string>
     <string name="nav_tasks">हिस्ट्री</string>
     <string name="nav_settings">सेटिंग्स</string>
-    <string name="home_ready_status">बोलने के लिए तैयार, बॉस</string>
-    <string name="home_listening_status">सुन रहा हूँ, बोलिए बॉस...</string>
-    <string name="home_thinking_status">सोच रहा हूँ बॉस...</string>
+    <string name="home_ready_status">बोलने के लिए तैयार, %1$s</string>
+    <string name="home_listening_status">सुन रहा हूँ, बोलिए %1$s...</string>
+    <string name="home_thinking_status">सोच रहा हूँ %1$s...</string>
     <string name="home_retrying_status">नेट धीमा है, फिर से प्रयास...</string>
     <string name="home_live_status">LIVE मोड सक्रिय है · बोलिए</string>
     <string name="live_button_label">LIVE</string>
@@ -93,7 +93,7 @@
     <string name="tasks_empty_subtitle">होम या फ्लोटिंग बबल से वॉइस कमांड दें।</string>
     <string name="settings_screen_title">सेटिंग्स</string>
     <string name="settings_screen_subtitle">KEYS, VOICE &amp; PERMISSIONS</string>
-    <string name="home_speaking_status">बोल रहा हूँ, बॉस...</string>
+    <string name="home_speaking_status">बोल रहा हूँ, %1$s...</string>
     <string name="screen_bubble_toggle_label">फ्लोटिंग बबल (Screen Bubble)</string>
     <string name="screen_bubble_toggle_desc">Toggle floating screen bubble</string>
     <string name="tasks_tab_chat_history">चैट हिस्ट्री</string>
@@ -134,8 +134,16 @@
     <string name="agent_reply_send_button">जवाब भेजें</string>
     <string name="agent_confirm_done_button">हो गया, आगे बढ़ो</string>
     <string name="agent_timeline_title">लाइव स्टेप टाइमलाइन</string>
-    <string name="agent_timeline_empty_title">एजेंट तैयार है, बॉस</string>
+    <string name="agent_timeline_empty_title">एजेंट तैयार है, %1$s</string>
     <string name="agent_timeline_empty_subtitle">ऊपर टास्क लिखें या बोलें — दक्ष फ्लोटिंग ऑर्ब के साथ हर कदम लाइव चलाएगा और यहाँ लॉग करेगा।</string>
     <string name="agent_waiting_label">आपकी राय ज़रूरी है</string>
     <string name="agent_blocked_label">सुरक्षा जांच · कन्फ़र्म करें</string>
+    <string name="user_title_label">मुझे क्या कहकर बुलाएं?</string>
+    <string name="user_title_placeholder">जैसे: बॉस, सर, अक्षय जी</string>
+    <string name="user_title_caption">दक्ष हर जवाब, टास्क और अलर्ट में आपको इसी नाम से बुलाएगा।</string>
+    <string name="user_title_saved_toast">पसंदीदा नाम \"%1$s\" सेव हो गया</string>
+    <string name="save_user_title_button">सेव करें</string>
+    <string name="whatsapp_confirm_send_label">भेजने से पहले पूछें (Confirm Before Send)</string>
+    <string name="whatsapp_confirm_send_desc">Toggle WhatsApp confirm before send</string>
+    <string name="whatsapp_confirm_send_caption">चालू होने पर WhatsApp में मैसेज लिखकर तैयार रहेगा, अपने आप Send नहीं दबेगा।</string>
 </resources>

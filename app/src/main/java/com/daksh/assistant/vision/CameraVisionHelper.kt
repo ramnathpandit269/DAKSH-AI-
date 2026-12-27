@@ -31,6 +31,7 @@ import androidx.lifecycle.lifecycleScope
 import com.daksh.assistant.brain.DakshAction
 import com.daksh.assistant.brain.GeminiBrainClient
 import com.daksh.assistant.data.SecurePrefsManager
+import com.daksh.assistant.data.UserPrefs
 import com.daksh.assistant.voice.FillerVoiceEngine
 import com.example.R
 import kotlinx.coroutines.Dispatchers
@@ -182,7 +183,7 @@ class CameraCaptureActivity : ComponentActivity() {
                 Manifest.permission.CAMERA,
             ) != PackageManager.PERMISSION_GRANTED
         ) {
-            val msg = getString(R.string.camera_permission_required_msg)
+            val msg = getString(R.string.camera_permission_required_msg, UserPrefs.getUserTitle(this))
             updateStatus("अनुमति आवश्यक", COLOR_DANGER)
             replyTextView.text = msg
             CameraVisionHelper.publishResult(
@@ -330,7 +331,7 @@ class CameraCaptureActivity : ComponentActivity() {
             }
         }
         replyTextView = TextView(this).apply {
-            text = "देख रहा हूँ बॉस..."
+            text = "देख रहा हूँ ${UserPrefs.getUserTitle(this@CameraCaptureActivity)}..."
             setTextColor(COLOR_TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setPadding(dp(12), dp(10), dp(12), dp(10))
@@ -379,7 +380,7 @@ class CameraCaptureActivity : ComponentActivity() {
                         provider.hasCamera(preferredSelector) -> preferredSelector
                         provider.hasCamera(fallbackSelector) -> fallbackSelector
                         else -> {
-                            handleFatalFailure("सर, इस डिवाइस पर कैमरा उपलब्ध नहीं है।")
+                            handleFatalFailure("${UserPrefs.getUserTitle(this)}, इस डिवाइस पर कैमरा उपलब्ध नहीं है।")
                             return@addListener
                         }
                     }
@@ -403,7 +404,7 @@ class CameraCaptureActivity : ComponentActivity() {
                         }
                     }
                 } catch (e: Exception) {
-                    handleFatalFailure("बॉस, कैमरा शुरू नहीं हो सका: ${e.localizedMessage ?: "error"}")
+                    handleFatalFailure("${UserPrefs.getUserTitle(this)}, कैमरा शुरू नहीं हो सका: ${e.localizedMessage ?: "error"}")
                 }
             },
             ContextCompat.getMainExecutor(this),
@@ -411,9 +412,10 @@ class CameraCaptureActivity : ComponentActivity() {
     }
 
     private fun captureSingleSnapshot(capture: ImageCapture) {
-        updateStatus("देख रहा हूँ बॉस...", COLOR_CYAN)
+        val watchingMsg = "देख रहा हूँ ${UserPrefs.getUserTitle(this)}..."
+        updateStatus(watchingMsg, COLOR_CYAN)
         if (voiceEngine.isFillerEnabled()) {
-            voiceEngine.speakFinal("देख रहा हूँ बॉस...")
+            voiceEngine.speakFinal(watchingMsg)
         }
 
         val tempFile = File.createTempFile("daksh_vision_", ".jpg", cacheDir)
@@ -462,7 +464,7 @@ class CameraCaptureActivity : ComponentActivity() {
                         }
 
                         if (jpegBytes.isEmpty()) {
-                            handleFatalFailure("बॉस, फ़ोटो प्रोसेस नहीं हो पाई। कृपया फिर प्रयास करें।")
+                            handleFatalFailure("${UserPrefs.getUserTitle(this@CameraCaptureActivity)}, फ़ोटो प्रोसेस नहीं हो पाई। कृपया फिर प्रयास करें।")
                             return@launch
                         }
 
@@ -475,7 +477,7 @@ class CameraCaptureActivity : ComponentActivity() {
                     activeTempFile = null
                     runOnUiThread {
                         handleFatalFailure(
-                            "सर, फ़ोटो कैप्चर नहीं हो पाई: ${exception.localizedMessage ?: "error"}",
+                            "${UserPrefs.getUserTitle(this@CameraCaptureActivity)}, फ़ोटो कैप्चर नहीं हो पाई: ${exception.localizedMessage ?: "error"}",
                         )
                     }
                 }

@@ -70,12 +70,14 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.daksh.assistant.agent.AgentRunStatus
 import com.daksh.assistant.agent.AgentStepStatus
 import com.daksh.assistant.agent.AgentTimelineStep
 import com.daksh.assistant.agent.AgentTimelineUiState
 import com.daksh.assistant.data.PersonaConfig
 import com.daksh.assistant.data.PersonaRegistry
+import com.daksh.assistant.data.UserPrefs
 import com.daksh.assistant.ui.theme.AmberWash
 import com.daksh.assistant.ui.theme.DangerWash
 import com.daksh.assistant.ui.theme.EmeraldBorder
@@ -668,14 +670,15 @@ private fun AgentStepTimelineCard(
             )
         }
 
-        Text(
-            text = step.narration,
-            style = MaterialTheme.typography.bodyMedium.copy(
+        FormattedDakshResponseText(
+            rawText = step.narration,
+            textColor = TextPrimary,
+            accentColor = personaPrimary,
+            baseStyle = MaterialTheme.typography.bodyMedium.copy(
                 fontFamily = NotoSansDevanagariFontFamily,
                 fontSize = 14.sp,
                 lineHeight = 20.sp,
             ),
-            color = TextPrimary,
         )
     }
 }
@@ -702,8 +705,9 @@ private fun AgentEmptyTimelineCard(personaPrimary: Color) {
                 tint = personaPrimary.copy(alpha = 0.78f),
                 modifier = Modifier.size(34.dp),
             )
+            val userTitle by UserPrefs.userTitleFlow.collectAsStateWithLifecycle()
             Text(
-                text = stringResource(R.string.agent_timeline_empty_title),
+                text = stringResource(R.string.agent_timeline_empty_title, userTitle),
                 style = MaterialTheme.typography.titleMedium.copy(
                     fontFamily = NotoSansDevanagariFontFamily,
                     fontWeight = FontWeight.SemiBold,

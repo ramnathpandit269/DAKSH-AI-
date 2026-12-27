@@ -17,6 +17,7 @@ import android.util.Log
 import com.daksh.assistant.actions.LocalCommandParser
 import com.daksh.assistant.data.PersonaRegistry
 import com.daksh.assistant.data.PersonaVoiceGender
+import com.daksh.assistant.data.UserPrefs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -566,7 +567,7 @@ class FillerVoiceEngine(context: Context) {
             if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
                 _isListening.value = false
                 emitAmplitude(0f)
-                onError("सर, इस डिवाइस पर Speech Recognition उपलब्ध नहीं है।")
+                onError("${UserPrefs.getUserTitle(appContext)}, इस डिवाइस पर Speech Recognition उपलब्ध नहीं है।")
                 return@runOnMain
             }
 
@@ -674,7 +675,7 @@ class FillerVoiceEngine(context: Context) {
                                 val (bestCandidate, _) = LocalCommandParser.bestMatchingCandidate(matches)
                                 onTranscript(bestCandidate)
                             } else {
-                                onError("बॉस, आवाज़ साफ़ नहीं सुनाई दी। कृपया दोबारा बोलें।")
+                                onError("${UserPrefs.getUserTitle(appContext)}, आवाज़ साफ़ नहीं सुनाई दी। कृपया दोबारा बोलें।")
                             }
                         }
 
@@ -729,7 +730,6 @@ class FillerVoiceEngine(context: Context) {
         lastStreamUtteranceId = null
         streamCharBudget = 0
         streamFirstChunkSent.set(false)
-        stopTtsPlayback()
     }
 
     fun speakStreamSentence(sentence: String) {
@@ -783,13 +783,42 @@ class FillerVoiceEngine(context: Context) {
         }
     }
 
-    fun startFillerTimer() {
-        // Filler phrases disabled during streaming/tasks to avoid repeated "हां जी बॉस, देख रहा हूँ" interruptions.
+    fun speakThinkingFillerNow() {
+        if (!isFillerEnabled() || isReleased.get()) return
         cancelFillerTimer()
+        retrySpoken.set(false)
+        finalDelivered.set(false)
+        val title = UserPrefs.getUserTitle(appContext)
+        speakOnMain("एक सेकंड $title, प्रोसेस हो रहा है...", utteranceId = UTTERANCE_FILLER, flush = true)
+    }
+
+    fun startFillerTimer() {
+        if (!isFillerEnabled() || isReleased.get()) {
+            cancelFillerTimer()
+            return
+        }
+        cancelFillerTimer()
+        retrySpoken.set(false)
+        finalDelivered.set(false)
+        fillerTimerJob = scope.launch {
+            delay(FILLER_DELAY_MS)
+            if (isActive && isFillerEnabled() && !finalDelivered.get() && !isReleased.get()) {
+                val title = UserPrefs.getUserTitle(appContext)
+                val phrase = listOf(
+                    "एक सेकंड $title, प्रोसेस हो रहा है...",
+                    "बस हो रहा है $title...",
+                ).random()
+                speakOnMain(phrase, utteranceId = UTTERANCE_FILLER, flush = true)
+            }
+        }
     }
 
     fun speakRetryFiller() {
+        if (!isFillerEnabled() || finalDelivered.get() || isReleased.get()) return
+        if (!retrySpoken.compareAndSet(false, true)) return
         cancelFillerTimer()
+        val title = UserPrefs.getUserTitle(appContext)
+        speakOnMain("नेट थोड़ा धीमा है $title, फिर से ट्राई कर रहा हूँ...", utteranceId = UTTERANCE_RETRY_FILLER, flush = true)
     }
 
     fun speakNarration(text: String) {
@@ -1130,19 +1159,22 @@ class FillerVoiceEngine(context: Context) {
         }
     }
 
-    private fun mapRecognizerError(errorCode: Int): String = when (errorCode) {
-        SpeechRecognizer.ERROR_AUDIO -> "ऑडियो रिकॉर्ड करने में दिक्कत हुई।"
-        SpeechRecognizer.ERROR_CLIENT -> "माइक्रोफ़ोन तैयार हो रहा है, कृपया फिर से बोलें।"
-        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "माइक्रोफ़ोन अनुमति आवश्यक है।"
-        SpeechRecognizer.ERROR_NETWORK,
-        SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "नेटवर्क धीमा है बॉस, आवाज़ प्रोसेस नहीं हो पाई।"
-        SpeechRecognizer.ERROR_NO_MATCH -> "बॉस, आपकी आवाज़ समझ नहीं आई। कृपया फिर से बोलें।"
-        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "स्पीच इंजन अभी व्यस्त है, कृपया दोबारा बोलें।"
-        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "कुछ सुनाई नहीं दिया सर, दोबारा प्रयास करें।"
-        ERROR_CODE_SERVER_DISCONNECTED -> "स्पीच सेवा से संपर्क टूट गया, कृपया माइक दोबारा दबाएँ।"
-        ERROR_CODE_LANGUAGE_UNAVAILABLE,
-        ERROR_CODE_LANGUAGE_NOT_SUPPORTED -> "हिंदी स्पीच सेवा अभी उपलब्ध नहीं है।"
-        else -> "आवाज़ पहचानने में दिक्कत आई, कृपया दोबारा बोलें।"
+    private fun mapRecognizerError(errorCode: Int): String {
+        val title = UserPrefs.getUserTitle(appContext)
+        return when (errorCode) {
+            SpeechRecognizer.ERROR_AUDIO -> "ऑडियो रिकॉर्ड करने में दिक्कत हुई।"
+            SpeechRecognizer.ERROR_CLIENT -> "माइक्रोफ़ोन तैयार हो रहा है, कृपया फिर से बोलें।"
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "माइक्रोफ़ोन अनुमति आवश्यक है।"
+            SpeechRecognizer.ERROR_NETWORK,
+            SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "नेटवर्क धीमा है $title, आवाज़ प्रोसेस नहीं हो पाई।"
+            SpeechRecognizer.ERROR_NO_MATCH -> "$title, आपकी आवाज़ समझ नहीं आई। कृपया फिर से बोलें।"
+            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "स्पीच इंजन अभी व्यस्त है, कृपया दोबारा बोलें।"
+            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "कुछ सुनाई नहीं दिया $title, दोबारा प्रयास करें।"
+            ERROR_CODE_SERVER_DISCONNECTED -> "स्पीच सेवा से संपर्क टूट गया, कृपया माइक दोबारा दबाएँ।"
+            ERROR_CODE_LANGUAGE_UNAVAILABLE,
+            ERROR_CODE_LANGUAGE_NOT_SUPPORTED -> "हिंदी स्पीच सेवा अभी उपलब्ध नहीं है।"
+            else -> "आवाज़ पहचानने में दिक्कत आई, कृपया दोबारा बोलें।"
+        }
     }
 
     private fun mapTtsErrorCode(errorCode: Int): String = when (errorCode) {
@@ -1201,13 +1233,15 @@ class FillerVoiceEngine(context: Context) {
 
         private fun stripMarkdownAndEmojiForTts(raw: String): String =
             raw
+                .replace(Regex("\\[([^\\]]+)]\\([^)]+\\)"), "$1")
                 .replace(Regex("```[a-zA-Z0-9]*"), " ")
                 .replace("`", "")
                 .replace(Regex("\\*+"), "")
                 .replace(Regex("(?m)^\\s*#+\\s*"), "")
                 .replace("#", "")
-                .replace(Regex("(?m)^\\s*[-•*]\\s+"), "")
+                .replace(Regex("(?m)^\\s*[-•*>~]+\\s+"), "")
                 .replace("•", " ")
+                .replace("~", " ")
                 .replace(Regex("[\\p{So}\\p{Cs}]+"), "")
                 .replace(Regex("\\s+"), " ")
                 .trim()
@@ -1218,13 +1252,5 @@ class FillerVoiceEngine(context: Context) {
         private val FEMALE_TOKENS = listOf(
             "female", "hia", "hic", "hif", "swara", "aditi", "priya", "neerja", "kalpana", "lekha",
         )
-
-        private val FILLER_PHRASES = listOf(
-            "एक सेकंड सर, प्रोसेस हो रहा है...",
-            "बस हो रहा है जी...",
-        )
-
-        private const val RETRY_FILLER_PHRASE =
-            "नेट थोड़ा धीमा है बॉस, फिर से ट्राई कर रहा हूँ..."
     }
 }

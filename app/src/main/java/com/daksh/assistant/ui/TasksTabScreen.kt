@@ -326,15 +326,28 @@ private fun ChatHistoryCard(entry: ChatHistoryEntry) {
                     )
                 }
             }
-            Text(
-                text = entry.text,
-                style = MaterialTheme.typography.bodyMedium.copy(
-                    fontFamily = NotoSansDevanagariFontFamily,
-                    fontSize = 14.sp,
-                    lineHeight = 20.sp,
-                ),
-                color = TextPrimary,
-            )
+            if (isUser) {
+                Text(
+                    text = entry.text,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontFamily = NotoSansDevanagariFontFamily,
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                    ),
+                    color = TextPrimary,
+                )
+            } else {
+                FormattedDakshResponseText(
+                    rawText = entry.text,
+                    textColor = TextPrimary,
+                    accentColor = EmeraldPrimary,
+                    baseStyle = MaterialTheme.typography.bodyMedium.copy(
+                        fontFamily = NotoSansDevanagariFontFamily,
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                    ),
+                )
+            }
         }
     }
 }

@@ -26,6 +26,7 @@ import com.daksh.assistant.data.PersonaConfig
 import com.daksh.assistant.data.PersonaRegistry
 import com.daksh.assistant.data.PersonaVoiceGender
 import com.daksh.assistant.data.SecurePrefsManager
+import com.daksh.assistant.data.UserPrefs
 import com.daksh.assistant.memory.TaskMemoryStore
 import com.daksh.assistant.notifications.DakshNotificationListener
 import com.daksh.assistant.notifications.PersonalNotificationAnnouncer
@@ -75,6 +76,9 @@ data class DakshUiState(
     val isLiveMode: Boolean = false,
     val orbAmplitude: Float = 0f,
     val selectedVoiceName: String? = null,
+    val userTitleInput: String = UserPrefs.DEFAULT_USER_TITLE,
+    val savedUserTitle: String = UserPrefs.DEFAULT_USER_TITLE,
+    val whatsappConfirmBeforeSend: Boolean = UserPrefs.DEFAULT_WHATSAPP_CONFIRM,
 )
 
 class DakshViewModel(application: Application) : AndroidViewModel(application) {
@@ -175,6 +179,16 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         viewModelScope.launch {
+            UserPrefs.userTitleFlow.collect { title ->
+                _uiState.update { it.copy(savedUserTitle = title) }
+            }
+        }
+        viewModelScope.launch {
+            UserPrefs.whatsappConfirmFlow.collect { enabled ->
+                _uiState.update { it.copy(whatsappConfirmBeforeSend = enabled) }
+            }
+        }
+        viewModelScope.launch {
             voiceEngine.isSpeaking.collect { speaking ->
                 if (speaking) {
                     wakeBurstJob?.cancel()
@@ -263,6 +277,9 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             reactorState = if (hasKey) ReactorState.READY else ReactorState.KEY_REQUIRED,
             isFillerVoiceEnabled = voiceEngine.isFillerEnabled(),
             cinematicOrbDance = PersonaRegistry.isCinematicOrbDanceEnabled(getApplication()),
+            userTitleInput = UserPrefs.getUserTitle(getApplication()),
+            savedUserTitle = UserPrefs.getUserTitle(getApplication()),
+            whatsappConfirmBeforeSend = UserPrefs.isWhatsAppConfirmBeforeSend(getApplication()),
         )
     }
 
@@ -530,7 +547,10 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onMicPermissionDenied() {
-        val message = getApplication<Application>().getString(R.string.mic_permission_denied)
+        val message = getApplication<Application>().getString(
+            R.string.mic_permission_denied,
+            UserPrefs.getUserTitle(getApplication()),
+        )
         FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
         _uiState.update { it.copy(voiceError = message, isLiveMode = false) }
     }
@@ -578,6 +598,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             stopLiveMode()
         }
         _isAgentReplyListening.value = false
+        AgentTimelineStore.setTaskPrompt("")
         voiceEngine.stopAll()
         _uiState.update { it.copy(voiceError = null) }
         _isAgentPromptListening.value = true
@@ -705,7 +726,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(voiceError = null) }
 
         taskMemoryStore.logChat(TaskMemoryStore.ROLE_USER, prompt)
-        AgentTimelineStore.startSession(goal = prompt, defaultModelBadge = "Gemma-26B")
+        AgentTimelineStore.startSession(goal = prompt, defaultModelBadge = "Flash-3.5")
         AgentTimelineStore.registerActiveController(
             onStop = { onAgentStopClicked() },
         )
@@ -714,7 +735,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         if (hwCmd != null) {
             val execReply = IntentActionRouter.execute(getApplication(), hwCmd.action, prompt)
             taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, execReply)
-            AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, "Gemma-26B", execReply)
+            AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, "Flash-3.5", execReply)
             AgentTimelineStore.finishSession(completedCleanly = true)
             keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
             voiceEngine.speakFinal(execReply) {
@@ -730,19 +751,20 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val screenHint = captureExternalScreenHint()
+        voiceEngine.speakThinkingFillerNow()
         agentRunnerJob = viewModelScope.launch {
             AgentTimelineStore.upsertStep(
                 stepNumber = 1,
                 status = AgentStepStatus.RUNNING,
-                modelBadge = "Gemma-26B",
+                modelBadge = "Flash-3.5",
                 narration = "टास्क समझकर प्लान तैयार कर रहा हूँ...",
             )
-            var routerBadge = "Gemma-26B"
+            var routerBadge = "Flash-3.5"
             val decision = brainClient.classifyOnlineCommand(
                 userText = prompt,
                 pendingContext = null,
                 screenContextHint = screenHint,
-                strictHighQuota = true,
+                strictHighQuota = false,
                 onModelUsed = { tag -> routerBadge = tag },
             )
             if (decision == null) {
@@ -857,7 +879,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 "task" -> {
-                    val planSay = decision.say.ifBlank { "बॉस, टास्क प्लान तैयार है — शुरू कर रहा हूँ।" }
+                    val planSay = decision.say.ifBlank { "${UserPrefs.getUserTitle(getApplication())}, टास्क प्लान तैयार है — शुरू कर रहा हूँ।" }
                     AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, routerBadge, planSay)
                     launchAgentTaskLoop(
                         goal = prompt,
@@ -868,7 +890,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 else -> {
-                    val saySummary = decision.say.ifBlank { "बॉस, आपका सवाल समझ गया।" }
+                    val saySummary = decision.say.ifBlank { "${UserPrefs.getUserTitle(getApplication())}, आपका सवाल समझ गया।" }
                     AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, routerBadge, saySummary)
                     if (SmartModelRouter.isCasualGreeting(prompt) && decision.say.isNotBlank()) {
                         taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, decision.say)
@@ -878,7 +900,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                             FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
                         }
                     } else {
-                        AgentTimelineStore.upsertStep(2, AgentStepStatus.RUNNING, "Flash-Lite", "विस्तार से जवाब तैयार कर रहा हूँ...")
+                        AgentTimelineStore.upsertStep(2, AgentStepStatus.RUNNING, "Flash-3.5", "विस्तार से जवाब तैयार कर रहा हूँ...")
                         brainClient.askDaksh(
                             userText = prompt,
                             screenContextHint = screenHint,
@@ -886,13 +908,13 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                             onStatus = {},
                             onStreamReply = { partial ->
                                 if (partial.isNotBlank()) {
-                                    AgentTimelineStore.upsertStep(2, AgentStepStatus.RUNNING, "Flash-Lite", partial)
+                                    AgentTimelineStore.upsertStep(2, AgentStepStatus.RUNNING, "Flash-3.5", partial)
                                 }
                             },
                             onResult = { action ->
                                 val finalReply = action.replyHi.ifBlank { saySummary }
                                 taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, finalReply)
-                                AgentTimelineStore.upsertStep(2, AgentStepStatus.COMPLETED, "Flash-Lite", finalReply)
+                                AgentTimelineStore.upsertStep(2, AgentStepStatus.COMPLETED, "Flash-3.5", finalReply)
                                 AgentTimelineStore.finishSession(completedCleanly = true)
                                 keepTtsOnStopUntilMs = System.currentTimeMillis() + 12_000L
                                 voiceEngine.speakFinal(finalReply) {
@@ -957,7 +979,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             AgentTimelineStore.updateReplyHandler { userAnswer ->
                 if (PendingTaskManager.looksLikeCancel(userAnswer)) {
                     PendingTaskManager.clear()
-                    val cancelMsg = "ठीक है बॉस, कैंसल कर दिया।"
+                    val cancelMsg = "ठीक है ${UserPrefs.getUserTitle(getApplication())}, कैंसल कर दिया।"
                     AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = cancelMsg, modelBadge = modelBadge)
                     voiceEngine.speakFinal(cancelMsg)
                 } else {
@@ -968,7 +990,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                         contact = nextContact,
                         phone = digits,
                         message = pending.messageText,
-                        dynamicSay = "ठीक है बॉस, अब $userAnswer पर मैसेज भेज रहा हूँ।",
+                        dynamicSay = "ठीक है ${UserPrefs.getUserTitle(getApplication())}, अब $userAnswer पर मैसेज भेज रहा हूँ।",
                         stepNo = stepNo + 1,
                         modelBadge = modelBadge,
                     )
@@ -1078,7 +1100,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 goal = goal,
                 initialTargetApp = initialTargetApp,
                 initialDynamicSay = initialDynamicSay,
-                strictHighQuota = true,
+                strictHighQuota = false,
                 startTimelineAtStep = startStep,
             )
             return
@@ -1089,7 +1111,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             _externalAppLaunchEvents.tryEmit(Unit)
         }
         val preview = DakshAction(
-            replyHi = initialDynamicSay.ifBlank { "बॉस, टास्क शुरू कर रहा हूँ।" },
+            replyHi = initialDynamicSay.ifBlank { "${UserPrefs.getUserTitle(app)}, टास्क शुरू कर रहा हूँ।" },
             action = GeminiBrainClient.ACTION_APP_TASK,
             target = initialTargetApp,
             needsConfirm = false,
@@ -1098,7 +1120,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             goal = goal,
             initialTargetApp = initialTargetApp,
             initialDynamicSay = initialDynamicSay,
-            strictHighQuota = true,
+            strictHighQuota = false,
             reportToAgentTimeline = true,
             startTimelineAtStep = startStep,
             onHudUpdate = { hudMsg ->
@@ -1154,6 +1176,27 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onToggleCinematicOrbDance(enabled: Boolean) {
         PersonaRegistry.setCinematicOrbDanceEnabled(getApplication(), enabled)
+    }
+
+    fun onUserTitleInputChanged(newValue: String) {
+        _uiState.update { it.copy(userTitleInput = newValue.take(24), statusMessage = null) }
+    }
+
+    fun onSaveUserTitleClicked() {
+        val app = getApplication<Application>()
+        val saved = UserPrefs.saveUserTitle(app, _uiState.value.userTitleInput)
+        _uiState.update {
+            it.copy(
+                userTitleInput = saved,
+                savedUserTitle = saved,
+                statusMessage = app.getString(R.string.user_title_saved_toast, saved),
+            )
+        }
+    }
+
+    fun onToggleWhatsAppConfirmBeforeSend(enabled: Boolean) {
+        UserPrefs.setWhatsAppConfirmBeforeSend(getApplication(), enabled)
+        _uiState.update { it.copy(whatsappConfirmBeforeSend = enabled) }
     }
 
     private fun triggerWakeBurst(durationMs: Long = WAKE_BURST_DURATION_MS) {
@@ -1216,6 +1259,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (prompt.isNotEmpty()) {
             triggerWakeBurst()
+            voiceEngine.speakThinkingFillerNow()
         }
 
         val screenHint = captureExternalScreenHint()
@@ -1326,7 +1370,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                     if (pending != null) {
                         if (PendingTaskManager.looksLikeCancel(prompt)) {
                             PendingTaskManager.clear()
-                            val cancelMsg = decision.say.ifBlank { "ठीक है बॉस, कैंसल कर दिया।" }
+                            val cancelMsg = decision.say.ifBlank { "ठीक है ${UserPrefs.getUserTitle(getApplication())}, कैंसल कर दिया।" }
                             finishSimpleViewModelReply(previewAction.copy(replyHi = cancelMsg), speakResponses, fromLiveLoop, false)
                         } else {
                             val execResult = IntentActionRouter.executeWhatsAppFromAi(
@@ -1389,7 +1433,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                             false,
                         )
                     } else {
-                        val reply = decision.say.ifBlank { "जी बॉस, बताइए किस काम के लिए नंबर चाहिए?" }
+                        val reply = decision.say.ifBlank { "जी ${UserPrefs.getUserTitle(getApplication())}, बताइए किस काम के लिए नंबर चाहिए?" }
                         finishSimpleViewModelReply(previewAction.copy(replyHi = reply), speakResponses, fromLiveLoop, false)
                     }
                 }
@@ -1540,7 +1584,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                         goal = prompt,
                         initialTargetApp = decision.app,
                         actionPreview = DakshAction(
-                            replyHi = decision.say.ifBlank { "बॉस, काम शुरू कर रहा हूँ।" },
+                            replyHi = decision.say.ifBlank { "${UserPrefs.getUserTitle(getApplication())}, काम शुरू कर रहा हूँ।" },
                             action = GeminiBrainClient.ACTION_APP_TASK,
                             target = decision.app,
                             needsConfirm = false,

@@ -14,6 +14,7 @@ class SecurePrefsManager(context: Context) {
 
     init {
         PersonaRegistry.init(appContext)
+        UserPrefs.init(appContext)
         val result = createEncryptedPrefsOrFallback(appContext)
         prefs = result.first
         isEncrypted = result.second

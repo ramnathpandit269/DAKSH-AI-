@@ -2,6 +2,7 @@ package com.daksh.assistant.notifications
 
 import android.content.Context
 import android.media.AudioManager
+import com.daksh.assistant.data.UserPrefs
 
 sealed interface FollowUpReplyDecision {
     data object Stop : FollowUpReplyDecision
@@ -81,7 +82,7 @@ object NotificationReplyHelper {
         } else {
             normalizedBody
         }
-        return "बॉस, ${record.senderName} का ${record.appLabel} मैसेज आया है — $shortText। क्या जवाब दूँ?"
+        return "${UserPrefs.getUserTitle()}, ${record.senderName} का ${record.appLabel} मैसेज आया है — $shortText। क्या जवाब दूँ?"
     }
 
     fun classifyFollowUpReply(transcript: String): FollowUpReplyDecision {

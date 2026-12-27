@@ -8,6 +8,7 @@ import android.os.Looper
 import androidx.core.content.ContextCompat
 import com.daksh.assistant.actions.IntentActionRouter
 import com.daksh.assistant.brain.GeminiBrainClient
+import com.daksh.assistant.data.UserPrefs
 import com.daksh.assistant.memory.TaskMemoryStore
 import com.daksh.assistant.voice.FillerVoiceEngine
 import kotlinx.coroutines.CancellationException
@@ -147,7 +148,7 @@ class PersonalNotificationAnnouncer(
                     incomingMessage = record.messageText,
                     aiDraft = drafted,
                 )
-                val spokenConfirm = "भेज दिया बॉस — $safeReply"
+                val spokenConfirm = "भेज दिया ${UserPrefs.getUserTitle(appContext)} — $safeReply"
                 val sent = DakshNotificationListener.replyDirect(record.notifKey, safeReply)
                 if (sent) {
                     speakAndFinish(spokenConfirm)
@@ -168,7 +169,7 @@ class PersonalNotificationAnnouncer(
 
     private fun handleManualReply(record: PersonalMessageRecord, manualReply: String) {
         if (!isActive) return
-        val spokenConfirm = "भेज दिया बॉस।"
+        val spokenConfirm = "भेज दिया ${UserPrefs.getUserTitle(appContext)}।"
         val sent = DakshNotificationListener.replyDirect(record.notifKey, manualReply)
         if (sent) {
             speakAndFinish(spokenConfirm)
@@ -197,7 +198,7 @@ class PersonalNotificationAnnouncer(
             val messageToSpeak = if (handled && !speechReply.isNullOrBlank()) {
                 speechReply
             } else {
-                DISMISSED_FALLBACK_SPEECH
+                "नोटिफिकेशन हट गया था ${UserPrefs.getUserTitle(appContext)}, मैसेज मैंने सेव रखा है — कहो तो ऐप खोलकर भेज दूँ।"
             }
             speakAndFinish(messageToSpeak)
         }
@@ -230,7 +231,5 @@ class PersonalNotificationAnnouncer(
 
     companion object {
         private const val ANNOUNCE_DELAY_MS = 600L
-        private const val DISMISSED_FALLBACK_SPEECH =
-            "नोटिफिकेशन हट गया था बॉस, मैसेज मैंने सेव रखा है — कहो तो ऐप खोलकर भेज दूँ।"
     }
 }

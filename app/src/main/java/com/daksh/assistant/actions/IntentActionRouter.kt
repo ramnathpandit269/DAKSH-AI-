@@ -20,6 +20,7 @@ import com.daksh.assistant.automation.DakshAccessibilityService
 import com.daksh.assistant.brain.DakshAction
 import com.daksh.assistant.brain.GeminiBrainClient
 import com.daksh.assistant.data.SecurePrefsManager
+import com.daksh.assistant.data.UserPrefs
 import com.daksh.assistant.memory.TaskMemoryStore
 import com.daksh.assistant.vision.CameraVisionHelper
 import kotlinx.coroutines.CoroutineScope
@@ -182,13 +183,14 @@ object IntentActionRouter {
         dynamicSay: String,
         onAsyncReply: ((String) -> Unit)? = null,
     ): ExecutionResult {
+        val title = UserPrefs.getUserTitle(context)
         val cleanContact = contact.trim()
         val cleanPhone = phone.filter { it.isDigit() }
         val cleanMessage = message.trim()
 
         if (cleanMessage.isEmpty()) {
             return ExecutionResult(
-                dynamicSay.ifBlank { "बॉस, क्या मैसेज भेजना है? कृपया बता दीजिए।" },
+                dynamicSay.ifBlank { "$title, क्या मैसेज भेजना है? कृपया बता दीजिए।" },
             )
         }
 
@@ -204,7 +206,7 @@ object IntentActionRouter {
                             messageText = cleanMessage,
                             contactHint = cleanContact,
                         )
-                        return ExecutionResult("बॉस, कॉन्टैक्ट खोजने के लिए READ_CONTACTS अनुमति चालू करें, या 10 अंकों का नंबर बता दीजिए।")
+                        return ExecutionResult("$title, कॉन्टैक्ट खोजने के लिए READ_CONTACTS अनुमति चालू करें, या 10 अंकों का नंबर बता दीजिए।")
                     }
                     val match = lookupContactMatch(context, cleanContact)
                     if (match == null) {
@@ -212,7 +214,7 @@ object IntentActionRouter {
                             messageText = cleanMessage,
                             contactHint = cleanContact,
                         )
-                        return ExecutionResult("बॉस, \"$cleanContact\" नाम से कोई कॉन्टैक्ट नहीं मिला। कृपया सही नाम या 10 अंकों का नंबर बता दीजिए।")
+                        return ExecutionResult("$title, \"$cleanContact\" नाम से कोई कॉन्टैक्ट नहीं मिला। कृपया सही नाम या 10 अंकों का नंबर बता दीजिए।")
                     }
                     val waDigits = normalizeIndianWhatsAppDigits(match.number)
                     if (waDigits.length < 7) {
@@ -220,7 +222,7 @@ object IntentActionRouter {
                             messageText = cleanMessage,
                             contactHint = cleanContact,
                         )
-                        return ExecutionResult("बॉस, \"$cleanContact\" का सही नंबर नहीं मिला। कृपया 10 अंकों का नंबर बता दीजिए।")
+                        return ExecutionResult("$title, \"$cleanContact\" का सही नंबर नहीं मिला। कृपया 10 अंकों का नंबर बता दीजिए।")
                     }
                     waDigits to match.displayName
                 }
@@ -239,7 +241,7 @@ object IntentActionRouter {
                     contactHint = "",
                 )
                 return ExecutionResult(
-                    dynamicSay.ifBlank { "बॉस, यह मैसेज किसको भेजना है? नाम या नंबर बता दीजिए।" },
+                    dynamicSay.ifBlank { "$title, यह मैसेज किसको भेजना है? नाम या नंबर बता दीजिए।" },
                 )
             }
         }
@@ -263,13 +265,22 @@ object IntentActionRouter {
         userPrompt: String = "",
         onAsyncReply: ((String) -> Unit)? = null,
     ): ExecutionResult {
-        val cleanQuery = LocalCommandParser.cleanYouTubeQuery(query.trim()).ifBlank { query.trim() }
+        val preferChannelLatest = LocalCommandParser.wantsYouTubeChannelLatest(userPrompt.ifBlank { query })
+        val cleanQuery = LocalCommandParser.cleanYouTubeQuery(query.trim())
+            .ifBlank { LocalCommandParser.cleanYouTubeQuery(userPrompt.trim()) }
+            .ifBlank { query.trim() }
+        val wantsAuto = autoplay || preferChannelLatest
         return launchYouTubeUriAndOptionallyPlay(
             context = context,
             cleanQuery = cleanQuery,
-            wantsAutoPlay = autoplay,
+            wantsAutoPlay = wantsAuto,
+            preferChannelLatest = preferChannelLatest,
             defaultReply = dynamicSay.ifBlank {
-                if (cleanQuery.isNotEmpty()) "YouTube पर $cleanQuery खोल रहा हूँ।" else "YouTube खोल रहा हूँ।"
+                when {
+                    preferChannelLatest && cleanQuery.isNotEmpty() -> "YouTube पर $cleanQuery का लेटेस्ट वीडियो खोल रहा हूँ।"
+                    cleanQuery.isNotEmpty() -> "YouTube पर $cleanQuery खोल रहा हूँ।"
+                    else -> "YouTube खोल रहा हूँ।"
+                }
             },
             onAsyncReply = onAsyncReply,
             invokeAsyncCallback = false,
@@ -297,10 +308,11 @@ object IntentActionRouter {
         handleChrome(context, query, dynamicSay)
 
     private fun handleDynamicAppLaunch(context: Context, rawTarget: String): String {
+        val title = UserPrefs.getUserTitle(context)
         val normalizedTarget = LocalCommandParser.normalizeHindiSttTypos(rawTarget)
         val cleaned = LocalCommandParser.stripStopWords(normalizedTarget).ifBlank { normalizedTarget.trim() }
         if (cleaned.isBlank()) {
-            return "बॉस, कौन सा ऐप खोलना है, साफ़ नहीं मिला।"
+            return "$title, कौन सा ऐप खोलना है, साफ़ नहीं मिला।"
         }
 
         // Direct Google AI Studio web/Chrome launch when switching apps
@@ -312,13 +324,13 @@ object IntentActionRouter {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             if (tryStartActivity(context, chromeIntent)) {
-                return "Google AI Studio Chrome में खोल दिया बॉस!"
+                return "Google AI Studio Chrome में खोल दिया $title!"
             }
             val browserIntent = Intent(Intent.ACTION_VIEW, aiStudioUri).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             if (tryStartActivity(context, browserIntent)) {
-                return "Google AI Studio ब्राउज़र में खोल दिया बॉस!"
+                return "Google AI Studio ब्राउज़र में खोल दिया $title!"
             }
         }
 
@@ -328,20 +340,20 @@ object IntentActionRouter {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             if (bardIntent != null && tryStartActivity(context, bardIntent)) {
-                return "Gemini खोल दिया बॉस! अब आगे का काम देख रहा हूँ।"
+                return "Gemini खोल दिया $title! अब आगे का काम देख रहा हूँ।"
             }
         }
 
         val resolved = findInstalledApp(pm, cleaned)
-            ?: return "बॉस, $cleaned आपके फ़ोन में इंस्टॉल नहीं है। Play Store पर देखूँ?"
+            ?: return "$title, $cleaned आपके फ़ोन में इंस्टॉल नहीं है। Play Store पर देखूँ?"
 
         val launchIntent = pm.getLaunchIntentForPackage(resolved.packageName)?.apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return if (launchIntent != null && tryStartActivity(context, launchIntent)) {
-            "${resolved.label} खोल दिया बॉस!"
+            "${resolved.label} खोल दिया $title!"
         } else {
-            "बॉस, $cleaned खुल नहीं सका।"
+            "$title, $cleaned खुल नहीं सका।"
         }
     }
 
@@ -421,8 +433,9 @@ object IntentActionRouter {
     }
 
     private fun setTorchEnabled(context: Context, enabled: Boolean): String {
+        val title = UserPrefs.getUserTitle(context)
         val camManager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
-            ?: return "सर, टॉर्च कंट्रोल उपलब्ध नहीं है।"
+            ?: return "$title, टॉर्च कंट्रोल उपलब्ध नहीं है।"
         return try {
             val cameraId = camManager.cameraIdList.firstOrNull { id ->
                 val chars = camManager.getCameraCharacteristics(id)
@@ -434,48 +447,50 @@ object IntentActionRouter {
                     .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
             }
             if (cameraId == null) {
-                "सर, इस फ़ोन में फ्लैशलाइट नहीं मिली।"
+                "$title, इस फ़ोन में फ्लैशलाइट नहीं मिली।"
             } else {
                 camManager.setTorchMode(cameraId, enabled)
-                if (enabled) "जी बॉस, टॉर्च चालू कर दी।" else "जी बॉस, टॉर्च बंद कर दी।"
+                if (enabled) "जी $title, टॉर्च चालू कर दी।" else "जी $title, टॉर्च बंद कर दी।"
             }
         } catch (_: Exception) {
-            "सर, अभी टॉर्च बदली नहीं जा सकी।"
+            "$title, अभी टॉर्च बदली नहीं जा सकी।"
         }
     }
 
     private fun adjustVolume(context: Context, command: VolumeCommand): String {
+        val title = UserPrefs.getUserTitle(context)
         val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            ?: return "सर, वॉल्यूम कंट्रोल उपलब्ध नहीं है।"
+            ?: return "$title, वॉल्यूम कंट्रोल उपलब्ध नहीं है।"
         return try {
             val stream = AudioManager.STREAM_MUSIC
             when (command) {
                 VolumeCommand.UP -> {
                     audio.adjustStreamVolume(stream, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
-                    "जी बॉस, आवाज़ बढ़ा दी।"
+                    "जी $title, आवाज़ बढ़ा दी।"
                 }
                 VolumeCommand.DOWN -> {
                     audio.adjustStreamVolume(stream, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
-                    "जी बॉस, आवाज़ कम कर दी।"
+                    "जी $title, आवाज़ कम कर दी।"
                 }
                 VolumeCommand.MAX -> {
                     val maxVol = audio.getStreamMaxVolume(stream)
                     audio.setStreamVolume(stream, maxVol, AudioManager.FLAG_SHOW_UI)
-                    "जी बॉस, आवाज़ फुल कर दी।"
+                    "जी $title, आवाज़ फुल कर दी।"
                 }
                 VolumeCommand.MUTE -> {
                     audio.setStreamVolume(stream, 0, AudioManager.FLAG_SHOW_UI)
-                    "जी बॉस, आवाज़ म्यूट कर दी।"
+                    "जी $title, आवाज़ म्यूट कर दी।"
                 }
             }
         } catch (_: SecurityException) {
-            "सर, वॉल्यूम बदलने के लिए Do Not Disturb अनुमति चाहिए।"
+            "$title, वॉल्यूम बदलने के लिए Do Not Disturb अनुमति चाहिए।"
         } catch (_: Exception) {
-            "सर, वॉल्यूम बदला नहीं जा सका।"
+            "$title, वॉल्यूम बदला नहीं जा सका।"
         }
     }
 
     private fun openSettingsPanel(context: Context, key: String): String {
+        val title = UserPrefs.getUserTitle(context)
         val intent: Intent = when (key.uppercase()) {
             "WIFI" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 Intent(Settings.Panel.ACTION_WIFI)
@@ -497,46 +512,48 @@ object IntentActionRouter {
         }
 
         if (tryStartActivity(context, intent)) {
-            return "जी बॉस, सेटिंग्स खोल दी।"
+            return "जी $title, सेटिंग्स खोल दी।"
         }
         val fallback = Intent(Settings.ACTION_WIRELESS_SETTINGS).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         if (key.uppercase() == "HOTSPOT" && tryStartActivity(context, fallback)) {
-            return "जी बॉस, नेटवर्क सेटिंग्स खोल दी।"
+            return "जी $title, नेटवर्क सेटिंग्स खोल दी।"
         }
         val mainSettings = Intent(Settings.ACTION_SETTINGS).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return if (tryStartActivity(context, mainSettings)) {
-            "जी बॉस, मुख्य सेटिंग्स खोल दी।"
+            "जी $title, मुख्य सेटिंग्स खोल दी।"
         } else {
-            "सर, सेटिंग्स खुल नहीं सकीं।"
+            "$title, सेटिंग्स खुल नहीं सकीं।"
         }
     }
 
     private fun performAccessibilityGlobal(globalKey: String): String {
+        val title = UserPrefs.getUserTitle()
         val service = DakshAccessibilityService.instance
-            ?: return "बॉस, इसके लिए पहले Settings में Accessibility Service चालू करें।"
+            ?: return "$title, इसके लिए पहले Settings में Accessibility Service चालू करें।"
         val ok = service.performGlobal(globalKey)
         return if (ok) {
             when (globalKey.uppercase()) {
-                "BACK" -> "जी बॉस, पीछे कर दिया।"
-                "HOME" -> "जी बॉस, होम स्क्रीन खोल दी।"
-                "RECENTS" -> "जी बॉस, रीसेंट ऐप्स दिखा रहा हूँ।"
-                "NOTIFICATIONS" -> "जी बॉस, नोटिफिकेशन खोल दिए।"
-                "QUICK_SETTINGS" -> "जी बॉस, क्विक सेटिंग्स खोल दी।"
-                "TAKE_SCREENSHOT", "SCREENSHOT" -> "जी बॉस, स्क्रीनशॉट ले लिया।"
-                else -> "जी बॉस, कर दिया।"
+                "BACK" -> "जी $title, पीछे कर दिया।"
+                "HOME" -> "जी $title, होम स्क्रीन खोल दी।"
+                "RECENTS" -> "जी $title, रीसेंट ऐप्स दिखा रहा हूँ।"
+                "NOTIFICATIONS" -> "जी $title, नोटिफिकेशन खोल दिए।"
+                "QUICK_SETTINGS" -> "जी $title, क्विक सेटिंग्स खोल दी।"
+                "TAKE_SCREENSHOT", "SCREENSHOT" -> "जी $title, स्क्रीनशॉट ले लिया।"
+                else -> "जी $title, कर दिया।"
             }
         } else {
-            "सर, यह स्क्रीन एक्शन अभी उपलब्ध नहीं है।"
+            "$title, यह स्क्रीन एक्शन अभी उपलब्ध नहीं है।"
         }
     }
 
     private fun handleSetAlarm(context: Context, target: String): String {
+        val title = UserPrefs.getUserTitle(context)
         val parts = target.split(":")
-        val hour = parts.getOrNull(0)?.toIntOrNull() ?: return "सर, अलार्म का समय साफ़ नहीं मिला।"
+        val hour = parts.getOrNull(0)?.toIntOrNull() ?: return "$title, अलार्म का समय साफ़ नहीं मिला।"
         val minute = parts.getOrNull(1)?.toIntOrNull() ?: 0
         val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
             putExtra(AlarmClock.EXTRA_HOUR, hour.coerceIn(0, 23))
@@ -546,14 +563,15 @@ object IntentActionRouter {
         }
         return if (tryStartActivity(context, intent)) {
             val timeStr = String.format("%02d:%02d", hour.coerceIn(0, 23), minute.coerceIn(0, 59))
-            "जी बॉस, $timeStr का अलार्म खोल दिया।"
+            "जी $title, $timeStr का अलार्म खोल दिया।"
         } else {
-            "सर, इस फ़ोन पर अलार्म ऐप नहीं मिला।"
+            "$title, इस फ़ोन पर अलार्म ऐप नहीं मिला।"
         }
     }
 
     private fun handleSetTimer(context: Context, target: String): String {
-        val seconds = target.toIntOrNull() ?: return "सर, टाइमर का समय साफ़ नहीं मिला।"
+        val title = UserPrefs.getUserTitle(context)
+        val seconds = target.toIntOrNull() ?: return "$title, टाइमर का समय साफ़ नहीं मिला।"
         val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
             putExtra(AlarmClock.EXTRA_LENGTH, seconds.coerceIn(1, 86400))
             putExtra(AlarmClock.EXTRA_SKIP_UI, false)
@@ -561,12 +579,12 @@ object IntentActionRouter {
         }
         return if (tryStartActivity(context, intent)) {
             if (seconds >= 60) {
-                "जी बॉस, ${seconds / 60} मिनट का टाइमर खोल दिया।"
+                "जी $title, ${seconds / 60} मिनट का टाइमर खोल दिया।"
             } else {
-                "जी बॉस, $seconds सेकंड का टाइमर खोल दिया।"
+                "जी $title, $seconds सेकंड का टाइमर खोल दिया।"
             }
         } else {
-            "सर, इस फ़ोन पर टाइमर ऐप नहीं मिला।"
+            "$title, इस फ़ोन पर टाइमर ऐप नहीं मिला।"
         }
     }
 
@@ -583,10 +601,11 @@ object IntentActionRouter {
         if (pending.type != PendingTaskManager.TYPE_WHATSAPP_SEND) return null
         val trimmed = rawTranscript.trim()
         if (trimmed.isEmpty()) return null
+        val title = UserPrefs.getUserTitle(context)
 
         if (PendingTaskManager.looksLikeCancel(trimmed)) {
             PendingTaskManager.clear()
-            return ExecutionResult("ठीक है बॉस, मैसेज भेजना कैंसल कर दिया।")
+            return ExecutionResult("ठीक है $title, मैसेज भेजना कैंसल कर दिया।")
         }
 
         val extractedDigits = PendingTaskManager.extractPhoneDigits(trimmed)
@@ -610,12 +629,13 @@ object IntentActionRouter {
         rawTarget: String,
         onAsyncReply: ((String) -> Unit)?,
     ): ExecutionResult {
+        val title = UserPrefs.getUserTitle(context)
         val parts = rawTarget.split(LocalCommandParser.WHATSAPP_TARGET_SEPARATOR, limit = 2)
         val recipientRaw = parts.getOrNull(0)?.trim().orEmpty()
         val rawMessage = parts.getOrNull(1)?.trim().orEmpty()
 
         if (recipientRaw.isEmpty() || rawMessage.isEmpty()) {
-            return ExecutionResult("बॉस, नाम/नंबर और मैसेज दोनों साफ़ नहीं मिले। कृपया फिर से बोलें।")
+            return ExecutionResult("$title, नाम/नंबर और मैसेज दोनों साफ़ नहीं मिले। कृपया फिर से बोलें।")
         }
 
         // Compose natural fallback immediately at 0ms so PendingTaskState never stores raw command text
@@ -638,7 +658,7 @@ object IntentActionRouter {
                     messageText = localComposedMsg,
                     contactHint = recipientRaw,
                 )
-                return ExecutionResult("बॉस, कॉन्टैक्ट खोजने के लिए READ_CONTACTS अनुमति चालू करें, या सीधे 10 अंकों का नंबर बता दीजिए।")
+                return ExecutionResult("$title, कॉन्टैक्ट खोजने के लिए READ_CONTACTS अनुमति चालू करें, या सीधे 10 अंकों का नंबर बता दीजिए।")
             }
             val match = lookupContactMatch(context, recipientRaw)
             if (match == null) {
@@ -646,7 +666,7 @@ object IntentActionRouter {
                     messageText = localComposedMsg,
                     contactHint = recipientRaw,
                 )
-                return ExecutionResult("बॉस, इस नाम से कोई कॉन्टैक्ट नहीं मिला। कृपया सही नाम या नंबर बता दीजिए।")
+                return ExecutionResult("$title, इस नाम से कोई कॉन्टैक्ट नहीं मिला। कृपया सही नाम या नंबर बता दीजिए।")
             }
             match.number to match.displayName
         }
@@ -657,13 +677,11 @@ object IntentActionRouter {
                 messageText = localComposedMsg,
                 contactHint = recipientRaw,
             )
-            return ExecutionResult("बॉस, इस नाम से कोई कॉन्टैक्ट नहीं मिला। कृपया सही नाम या नंबर बता दीजिए।")
+            return ExecutionResult("$title, इस नाम से कोई कॉन्टैक्ट नहीं मिला। कृपया सही नाम या नंबर बता दीजिए।")
         }
 
         PendingTaskManager.clear()
 
-        // If message is a command-style phrase ("खाना खाने के लिए"), compose a natural message
-        // using fast gemma-4-26b-a4b-it (1 short call, 1.6s timeout), falling back to 0ms local composer.
         val appContext = context.applicationContext
         val prefs = try {
             SecurePrefsManager(appContext)
@@ -675,6 +693,7 @@ object IntentActionRouter {
             prefs != null &&
             prefs.getApiKey().isNotBlank()
 
+        val confirmBeforeSend = UserPrefs.isWhatsAppConfirmBeforeSend(appContext)
         if (shouldUseGemmaComposer) {
             helperScope.launch {
                 val composed = withTimeoutOrNull(1600L) {
@@ -684,17 +703,24 @@ object IntentActionRouter {
                     )
                 }?.takeIf { it.isNotBlank() } ?: localComposedMsg
                 mainHandler.post {
-                    launchWhatsAppAndAutoSend(
+                    val res = launchWhatsAppAndAutoSend(
                         context = appContext,
                         normalizedDigits = normalizedDigits,
                         displayName = displayName,
                         message = composed,
                         onAsyncReply = onAsyncReply,
                     )
+                    if (!res.awaitingAsyncReply) {
+                        onAsyncReply.invoke(res.reply)
+                    }
                 }
             }
             return ExecutionResult(
-                reply = "जी बॉस, $displayName के लिए मैसेज तैयार करके भेज रहा हूँ...",
+                reply = if (confirmBeforeSend) {
+                    "जी $title, $displayName के लिए मैसेज तैयार कर रहा हूँ..."
+                } else {
+                    "जी $title, $displayName के लिए मैसेज तैयार करके भेज रहा हूँ..."
+                },
                 awaitingAsyncReply = true,
             )
         }
@@ -716,6 +742,8 @@ object IntentActionRouter {
         dynamicSay: String = "",
         onAsyncReply: ((String) -> Unit)?,
     ): ExecutionResult {
+        val title = UserPrefs.getUserTitle(context)
+        val confirmBeforeSend = UserPrefs.isWhatsAppConfirmBeforeSend(context)
         val waUri = Uri.parse(
             "https://api.whatsapp.com/send?phone=$normalizedDigits&text=${Uri.encode(message)}",
         )
@@ -736,11 +764,18 @@ object IntentActionRouter {
             launched = tryStartActivity(context, waBizIntent)
         }
         if (!launched) {
-            return ExecutionResult("बॉस, आपके फ़ोन में WhatsApp इंस्टॉल नहीं है।")
+            return ExecutionResult("$title, आपके फ़ोन में WhatsApp इंस्टॉल नहीं है।")
+        }
+
+        // When "Confirm Before Send" is ON, open the chat with draft text only — NEVER auto-click Send.
+        if (confirmBeforeSend) {
+            return ExecutionResult(
+                "$title, $displayName के लिए व्हाट्सएप मैसेज लिखकर तैयार कर दिया है। कृपया जांचकर Send बटन दबा दें।",
+            )
         }
 
         if (DakshAccessibilityService.instance == null) {
-            return ExecutionResult("बॉस, व्हाट्सएप खोल दिया है। ऑटो-सेंड के लिए Settings में Accessibility Service चालू करें।")
+            return ExecutionResult("$title, व्हाट्सएप खोल दिया है। ऑटो-सेंड के लिए Settings में Accessibility Service चालू करें।")
         }
 
         if (onAsyncReply != null) {
@@ -752,7 +787,7 @@ object IntentActionRouter {
                 previousInputText = message,
             )
             return ExecutionResult(
-                reply = dynamicSay.ifBlank { "जी बॉस, $displayName को व्हाट्सएप मैसेज भेज रहा हूँ।" },
+                reply = dynamicSay.ifBlank { "जी $title, $displayName को व्हाट्सएप मैसेज भेज रहा हूँ।" },
                 awaitingAsyncReply = true,
             )
         }
@@ -764,7 +799,7 @@ object IntentActionRouter {
             onAsyncReply = {},
             previousInputText = message,
         )
-        return ExecutionResult(dynamicSay.ifBlank { "जी बॉस, $displayName को व्हाट्सएप मैसेज भेज रहा हूँ।" })
+        return ExecutionResult(dynamicSay.ifBlank { "जी $title, $displayName को व्हाट्सएप मैसेज भेज रहा हूँ।" })
     }
 
     private fun handleWhatsAppInAppTypeSend(
@@ -772,19 +807,26 @@ object IntentActionRouter {
         dynamicSay: String = "",
         onAsyncReply: ((String) -> Unit)?,
     ): ExecutionResult {
+        val title = UserPrefs.getUserTitle()
+        val confirmBeforeSend = UserPrefs.isWhatsAppConfirmBeforeSend()
         val cleanedMessage = message.trim()
         if (cleanedMessage.isEmpty()) {
-            return ExecutionResult("बॉस, क्या मैसेज भेजना है? कृपया फिर से बोलें।")
+            return ExecutionResult("$title, क्या मैसेज भेजना है? कृपया फिर से बोलें।")
         }
         val service = DakshAccessibilityService.instance
-            ?: return ExecutionResult("बॉस, लाइव टाइपिंग के लिए Settings में Accessibility Service चालू करें।")
+            ?: return ExecutionResult("$title, लाइव टाइपिंग के लिए Settings में Accessibility Service चालू करें।")
         if (!service.isWhatsAppOpen()) {
-            return ExecutionResult("बॉस, किसको मैसेज करना है? नाम या नंबर बता दीजिए।")
+            return ExecutionResult("$title, किसको मैसेज करना है? नाम या नंबर बता दीजिए।")
         }
         com.daksh.assistant.ui.FloatingDakshService.temporarilyHideOverlay(2000L)
         val typed = service.typeInWhatsAppChatBox(cleanedMessage)
         if (!typed) {
-            return ExecutionResult("बॉस, पहले चैट बॉक्स खोलिए या कॉन्टैक्ट का नाम बताइए।")
+            return ExecutionResult("$title, पहले चैट बॉक्स खोलिए या कॉन्टैक्ट का नाम बताइए।")
+        }
+        if (confirmBeforeSend) {
+            return ExecutionResult(
+                "$title, मैसेज टाइप करके तैयार कर दिया है। कृपया जांचकर Send बटन दबा दें।",
+            )
         }
         if (onAsyncReply != null) {
             scheduleWhatsAppAutoSend(
@@ -795,7 +837,7 @@ object IntentActionRouter {
                 previousInputText = cleanedMessage,
             )
             return ExecutionResult(
-                reply = dynamicSay.ifBlank { "बॉस, मैसेज टाइप करके भेज रहा हूँ।" },
+                reply = dynamicSay.ifBlank { "$title, मैसेज टाइप करके भेज रहा हूँ।" },
                 awaitingAsyncReply = true,
             )
         }
@@ -806,21 +848,22 @@ object IntentActionRouter {
             onAsyncReply = {},
             previousInputText = cleanedMessage,
         )
-        return ExecutionResult(dynamicSay.ifBlank { "भेज दिया बॉस।" })
+        return ExecutionResult(dynamicSay.ifBlank { "भेज दिया $title।" })
     }
 
     private fun handleInAppScroll(direction: String): String {
+        val title = UserPrefs.getUserTitle()
         val service = DakshAccessibilityService.instance
-            ?: return "बॉस, स्क्रॉल करने के लिए Settings में Accessibility Service चालू करें।"
+            ?: return "$title, स्क्रॉल करने के लिए Settings में Accessibility Service चालू करें।"
         val ok = service.scroll(direction)
         return if (ok) {
             if (direction.equals("DOWN", ignoreCase = true)) {
-                "नीचे स्क्रॉल कर दिया बॉस।"
+                "नीचे स्क्रॉल कर दिया $title।"
             } else {
-                "ऊपर स्क्रॉल कर दिया बॉस।"
+                "ऊपर स्क्रॉल कर दिया $title।"
             }
         } else {
-            "बॉस, यह स्क्रीन स्क्रॉल नहीं हो सकी।"
+            "$title, यह स्क्रीन स्क्रॉल नहीं हो सकी।"
         }
     }
 
@@ -828,22 +871,23 @@ object IntentActionRouter {
         userPrompt: String,
         onFallbackToTaskLoop: ((String) -> Unit)?,
     ): ExecutionResult {
+        val title = UserPrefs.getUserTitle()
         val service = DakshAccessibilityService.instance
-            ?: return ExecutionResult("बॉस, स्क्रीन पर क्लिक करने के लिए Settings में Accessibility Service चालू करें।")
+            ?: return ExecutionResult("$title, स्क्रीन पर क्लिक करने के लिए Settings में Accessibility Service चालू करें।")
         return when (service.clickFirstContentItem()) {
             DakshAccessibilityService.RESULT_CLICKED ->
-                ExecutionResult("पहला आइटम खोल दिया बॉस।")
+                ExecutionResult("पहला आइटम खोल दिया $title।")
             DakshAccessibilityService.RESULT_BLOCKED_SENSITIVE ->
-                ExecutionResult("बॉस, सुरक्षा के लिए यह काम (पैसा / पासवर्ड / डिलीट) आप खुद कन्फ़र्म कर दें।")
+                ExecutionResult("$title, सुरक्षा के लिए यह काम (पैसा / पासवर्ड / डिलीट) आप खुद कन्फ़र्म कर दें।")
             else -> {
                 if (onFallbackToTaskLoop != null && userPrompt.isNotBlank()) {
                     onFallbackToTaskLoop(userPrompt)
                     ExecutionResult(
-                        reply = "स्क्रीन देख रहा हूँ बॉस...",
+                        reply = "स्क्रीन देख रहा हूँ $title...",
                         awaitingAsyncReply = true,
                     )
                 } else {
-                    ExecutionResult("बॉस, स्क्रीन पर कोई आइटम नहीं मिला।")
+                    ExecutionResult("$title, स्क्रीन पर कोई आइटम नहीं मिला।")
                 }
             }
         }
@@ -857,9 +901,10 @@ object IntentActionRouter {
         onAsyncReply: ((String) -> Unit)?,
         onFallbackToTaskLoop: ((String) -> Unit)?,
     ): ExecutionResult {
+        val title = UserPrefs.getUserTitle(context)
         val cleanedQuery = query.trim()
         if (cleanedQuery.isEmpty()) {
-            return ExecutionResult("बॉस, क्या सर्च करना है? कृपया फिर से बोलें।")
+            return ExecutionResult("$title, क्या सर्च करना है? कृपया फिर से बोलें।")
         }
         val service = DakshAccessibilityService.instance
         val fgPkg = service?.getForegroundPackage().orEmpty()
@@ -873,15 +918,15 @@ object IntentActionRouter {
 
         service!!.searchInCurrentApp(cleanedQuery) { ok ->
             if (ok) {
-                onAsyncReply?.invoke("$cleanedQuery सर्च कर दिया बॉस।")
+                onAsyncReply?.invoke("$cleanedQuery सर्च कर दिया $title।")
             } else if (onFallbackToTaskLoop != null) {
                 onFallbackToTaskLoop(userPrompt.ifBlank { cleanedQuery })
             } else {
-                onAsyncReply?.invoke("बॉस, इस स्क्रीन पर सर्च बॉक्स नहीं मिला।")
+                onAsyncReply?.invoke("$title, इस स्क्रीन पर सर्च बॉक्स नहीं मिला।")
             }
         }
         return ExecutionResult(
-            reply = "$cleanedQuery सर्च कर रहा हूँ बॉस...",
+            reply = "$cleanedQuery सर्च कर रहा हूँ $title...",
             awaitingAsyncReply = true,
         )
     }
@@ -912,7 +957,7 @@ object IntentActionRouter {
             {
                 val service = DakshAccessibilityService.instance
                 if (service == null) {
-                    onAsyncReply("बॉस, व्हाट्सएप खोल दिया है। ऑटो-सेंड के लिए Accessibility Service चालू करें।")
+                    onAsyncReply("${UserPrefs.getUserTitle()}, व्हाट्सएप खोल दिया है। ऑटो-सेंड के लिए Accessibility Service चालू करें।")
                     return@postDelayed
                 }
 
@@ -928,9 +973,10 @@ object IntentActionRouter {
                     previousInputText
                 }
 
-                // Only claim "भेज दिया बॉस।" when send was fired AND EditText actually cleared!
+                val title = UserPrefs.getUserTitle()
+                // Only claim "भेज दिया ..." when send was fired AND EditText actually cleared!
                 if (sendFired && nowObservedDraft && service.isWhatsAppInputCleared(trackedText)) {
-                    onAsyncReply("भेज दिया बॉस।")
+                    onAsyncReply("भेज दिया $title।")
                     return@postDelayed
                 }
 
@@ -966,7 +1012,7 @@ object IntentActionRouter {
                     }
 
                     if (nextSendFired && nowObservedDraft && service.isWhatsAppInputCleared(trackedText)) {
-                        onAsyncReply("भेज दिया बॉस।")
+                        onAsyncReply("भेज दिया $title।")
                         return@postDelayed
                     }
                 }
@@ -984,7 +1030,7 @@ object IntentActionRouter {
                         gestureTriggered = nextGestureTriggered,
                     )
                 } else {
-                    onAsyncReply("बॉस, व्हाट्सएप पर मैसेज तैयार है, कृपया Send बटन देख लीजिए।")
+                    onAsyncReply("$title, व्हाट्सएप पर मैसेज तैयार है, कृपया Send बटन देख लीजिए।")
                 }
             },
             delayMs,
@@ -992,6 +1038,7 @@ object IntentActionRouter {
     }
 
     private fun handleReadNotifications(context: Context): String {
+        val title = UserPrefs.getUserTitle(context)
         val logs = try {
             TaskMemoryStore(context).use { store ->
                 store.getRecentNotificationLogs(limit = 5)
@@ -1000,20 +1047,20 @@ object IntentActionRouter {
             emptyList()
         }
         if (logs.isEmpty()) {
-            return "अभी कोई नया पर्सनल मैसेज नहीं है बॉस।"
+            return "अभी कोई नया पर्सनल मैसेज नहीं है $title।"
         }
         if (logs.size == 1) {
             val item = logs[0]
             val cleanText = item.messageText.replace(Regex("\\s+"), " ").trim()
             val shortText = if (cleanText.length > 140) cleanText.take(140).trimEnd() + "…" else cleanText
-            return "बॉस, ${item.senderName} का ${item.appLabel} मैसेज आया है — $shortText।"
+            return "$title, ${item.senderName} का ${item.appLabel} मैसेज आया है — $shortText।"
         }
         val itemsSummary = logs.mapIndexed { idx, item ->
             val cleanText = item.messageText.replace(Regex("\\s+"), " ").trim()
             val shortText = if (cleanText.length > 90) cleanText.take(90).trimEnd() + "…" else cleanText
             "${idx + 1}. ${item.senderName} (${item.appLabel}): $shortText"
         }.joinToString("। ")
-        return "बॉस, आपके ${logs.size} हाल के पर्सनल मैसेज हैं — $itemsSummary।"
+        return "$title, आपके ${logs.size} हाल के पर्सनल मैसेज हैं — $itemsSummary।"
     }
 
     fun fallbackWhatsAppDirectReply(
@@ -1024,6 +1071,7 @@ object IntentActionRouter {
         sentSpeechReply: String,
         onComplete: (handled: Boolean, speechReply: String?) -> Unit,
     ) {
+        val title = UserPrefs.getUserTitle(context)
         val isWhatsApp = packageName == WHATSAPP_PACKAGE || packageName == WHATSAPP_BUSINESS_PACKAGE
         val cleanedMsg = message.trim()
         if (!isWhatsApp || senderName.isBlank() || cleanedMsg.isEmpty()) {
@@ -1078,10 +1126,18 @@ object IntentActionRouter {
             return
         }
 
+        if (UserPrefs.isWhatsAppConfirmBeforeSend(context)) {
+            onComplete(
+                true,
+                "$title, व्हाट्सएप पर मैसेज लिखकर तैयार कर दिया है। कृपया जांचकर Send दबा दीजिए।",
+            )
+            return
+        }
+
         if (DakshAccessibilityService.instance == null) {
             onComplete(
                 true,
-                "नोटिफिकेशन हट गया था बॉस, व्हाट्सएप पर मैसेज लिखकर खोल दिया है। कृपया Send दबा दीजिए।",
+                "नोटिफिकेशन हट गया था $title, व्हाट्सएप पर मैसेज लिखकर खोल दिया है। कृपया Send दबा दीजिए।",
             )
             return
         }
@@ -1091,7 +1147,7 @@ object IntentActionRouter {
             attempt = 1,
             delayMs = WHATSAPP_SEND_INITIAL_DELAY_MS,
             onAsyncReply = { asyncReply ->
-                val finalSpeech = if (asyncReply == "भेज दिया बॉस।") {
+                val finalSpeech = if (asyncReply.startsWith("भेज दिया")) {
                     sentSpeechReply
                 } else {
                     asyncReply
@@ -1119,19 +1175,23 @@ object IntentActionRouter {
         userPrompt: String = "",
         onAsyncReply: ((String) -> Unit)? = null,
     ): ExecutionResult {
-        val localWantsAutoPlay = rawTarget.contains(LocalCommandParser.YOUTUBE_AUTOPLAY_MARKER) ||
+        val localWantsChannelLatest = rawTarget.contains(LocalCommandParser.YOUTUBE_CHANNEL_LATEST_MARKER) ||
+            LocalCommandParser.wantsYouTubeChannelLatest(userPrompt)
+        val localWantsAutoPlay = localWantsChannelLatest ||
+            rawTarget.contains(LocalCommandParser.YOUTUBE_AUTOPLAY_MARKER) ||
             run {
                 val lowerPrompt = userPrompt.lowercase()
                 val latinPrompt = LocalCommandParser.transliterateDevanagariToLatin(lowerPrompt)
                 LocalCommandParser.wantsYouTubeAutoPlay(lowerPrompt, latinPrompt)
             }
-        val strippedTarget = rawTarget.replace(LocalCommandParser.YOUTUBE_AUTOPLAY_MARKER, "").trim()
+        val strippedTarget = rawTarget
+            .replace(LocalCommandParser.YOUTUBE_AUTOPLAY_MARKER, "")
+            .replace(LocalCommandParser.YOUTUBE_CHANNEL_LATEST_MARKER, "")
+            .trim()
         val localCleanQuery = LocalCommandParser.cleanYouTubeQuery(strippedTarget).ifBlank { strippedTarget }
         val appContext = context.applicationContext
         val rawSpeechForCleaner = userPrompt.trim().ifBlank { strippedTarget }
 
-        // 0ms fast path: if local Hindi/Hinglish stripper leaves <= 5 words, launch immediately!
-        // Only invoke gemma-4-26b-a4b-it (1.5s timeout) when > 5 words remain.
         val localWordCount = localCleanQuery.split(Regex("\\s+")).count { it.isNotBlank() }
         val prefs = try {
             SecurePrefsManager(appContext)
@@ -1153,12 +1213,13 @@ object IntentActionRouter {
                     ?.takeIf { it.isNotBlank() }
                     ?.let { LocalCommandParser.cleanYouTubeQuery(it).ifBlank { it } }
                 val finalQuery = gemmaCleaned ?: localCleanQuery
-                val finalAutoPlay = gemmaResult?.second ?: localWantsAutoPlay
+                val finalAutoPlay = (gemmaResult?.second ?: localWantsAutoPlay) || localWantsChannelLatest
                 mainHandler.post {
                     launchYouTubeUriAndOptionallyPlay(
                         context = appContext,
                         cleanQuery = finalQuery,
                         wantsAutoPlay = finalAutoPlay,
+                        preferChannelLatest = localWantsChannelLatest,
                         defaultReply = defaultReply,
                         onAsyncReply = onAsyncReply,
                         invokeAsyncCallback = true,
@@ -1175,6 +1236,7 @@ object IntentActionRouter {
             context = context,
             cleanQuery = localCleanQuery,
             wantsAutoPlay = localWantsAutoPlay,
+            preferChannelLatest = localWantsChannelLatest,
             defaultReply = defaultReply,
             onAsyncReply = onAsyncReply,
             invokeAsyncCallback = false,
@@ -1185,11 +1247,13 @@ object IntentActionRouter {
         context: Context,
         cleanQuery: String,
         wantsAutoPlay: Boolean,
+        preferChannelLatest: Boolean = false,
         defaultReply: String,
         onAsyncReply: ((String) -> Unit)?,
         invokeAsyncCallback: Boolean,
         initialAsyncSay: String = "",
     ): ExecutionResult {
+        val title = UserPrefs.getUserTitle(context)
         val ytUri = if (cleanQuery.isNotEmpty()) {
             Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(cleanQuery)}")
         } else {
@@ -1207,7 +1271,7 @@ object IntentActionRouter {
             }
             launched = tryStartActivity(context, browserFallback)
             if (!launched) {
-                val msg = "सर, YouTube नहीं खुल सका।"
+                val msg = "$title, YouTube नहीं खुल सका।"
                 if (invokeAsyncCallback) onAsyncReply?.invoke(msg)
                 return ExecutionResult(msg)
             }
@@ -1216,15 +1280,18 @@ object IntentActionRouter {
             return ExecutionResult(msg)
         }
 
-        if (wantsAutoPlay && cleanQuery.isNotEmpty()) {
+        if ((wantsAutoPlay || preferChannelLatest) && cleanQuery.isNotEmpty()) {
             if (DakshAccessibilityService.instance == null) {
-                val msg = "बॉस, YouTube खोल दिया है। पहला वीडियो ऑटो-प्ले करने के लिए Settings में Accessibility Service चालू करें।"
+                val msg = "$title, YouTube खोल दिया है। पहला वीडियो ऑटो-प्ले करने के लिए Settings में Accessibility Service चालू करें।"
                 if (invokeAsyncCallback) onAsyncReply?.invoke(msg)
                 return ExecutionResult(msg)
             }
             if (onAsyncReply != null) {
                 scheduleYouTubeAutoPlay(
+                    channelQuery = cleanQuery,
+                    preferChannelLatest = preferChannelLatest,
                     attempt = 1,
+                    maxAttempts = if (preferChannelLatest) YOUTUBE_PLAY_MAX_ATTEMPTS + 4 else YOUTUBE_PLAY_MAX_ATTEMPTS,
                     delayMs = YOUTUBE_PLAY_INITIAL_DELAY_MS,
                     onAsyncReply = onAsyncReply,
                 )
@@ -1234,11 +1301,18 @@ object IntentActionRouter {
                 )
             }
             scheduleYouTubeAutoPlay(
+                channelQuery = cleanQuery,
+                preferChannelLatest = preferChannelLatest,
                 attempt = 1,
+                maxAttempts = if (preferChannelLatest) YOUTUBE_PLAY_MAX_ATTEMPTS + 4 else YOUTUBE_PLAY_MAX_ATTEMPTS,
                 delayMs = YOUTUBE_PLAY_INITIAL_DELAY_MS,
                 onAsyncReply = {},
             )
-            return ExecutionResult(defaultReply.ifBlank { "बॉस, पहला वीडियो प्ले कर दिया।" })
+            return ExecutionResult(
+                defaultReply.ifBlank {
+                    if (preferChannelLatest) "$title, लेटेस्ट वीडियो चला रहा हूँ।" else "$title, पहला वीडियो प्ले कर दिया।"
+                },
+            )
         }
 
         val msg = defaultReply.ifBlank {
@@ -1249,31 +1323,74 @@ object IntentActionRouter {
     }
 
     private fun scheduleYouTubeAutoPlay(
+        channelQuery: String = "",
+        preferChannelLatest: Boolean = false,
+        channelNavigated: Boolean = false,
         attempt: Int,
+        maxAttempts: Int = YOUTUBE_PLAY_MAX_ATTEMPTS,
         delayMs: Long,
         onAsyncReply: (String) -> Unit,
     ) {
         mainHandler.postDelayed(
             {
+                val title = UserPrefs.getUserTitle()
                 val service = DakshAccessibilityService.instance
                 if (service == null) {
-                    onAsyncReply("बॉस, YouTube खोल दिया है। ऑटो-प्ले के लिए Accessibility Service चालू करें।")
+                    onAsyncReply("$title, YouTube खोल दिया है। ऑटो-प्ले के लिए Accessibility Service चालू करें।")
                     return@postDelayed
                 }
-                when (service.clickFirstYouTubeVideoResult()) {
+                val clickRes = service.clickYouTubeChannelOrFirstVideo(
+                    channelQuery = channelQuery,
+                    preferChannelLatest = preferChannelLatest && !channelNavigated,
+                )
+                when (clickRes) {
+                    DakshAccessibilityService.RESULT_CHANNEL_OPENED -> {
+                        // Channel page is opening; poll next to pick Videos tab & latest video
+                        scheduleYouTubeAutoPlay(
+                            channelQuery = channelQuery,
+                            preferChannelLatest = true,
+                            channelNavigated = true,
+                            attempt = attempt + 1,
+                            maxAttempts = maxAttempts,
+                            delayMs = 850L,
+                            onAsyncReply = onAsyncReply,
+                        )
+                    }
+                    DakshAccessibilityService.RESULT_TAB_CLICKED -> {
+                        // Videos tab clicked; wait briefly then play the top (latest) video
+                        scheduleYouTubeAutoPlay(
+                            channelQuery = channelQuery,
+                            preferChannelLatest = false,
+                            channelNavigated = true,
+                            attempt = attempt + 1,
+                            maxAttempts = maxAttempts,
+                            delayMs = 650L,
+                            onAsyncReply = onAsyncReply,
+                        )
+                    }
                     DakshAccessibilityService.RESULT_CLICKED ->
-                        onAsyncReply("बॉस, पहला वीडियो प्ले कर दिया।")
+                        onAsyncReply(
+                            if (preferChannelLatest) {
+                                "$title, लेटेस्ट वीडियो प्ले कर दिया।"
+                            } else {
+                                "$title, पहला वीडियो प्ले कर दिया।"
+                            },
+                        )
                     DakshAccessibilityService.RESULT_BLOCKED_SENSITIVE ->
-                        onAsyncReply("बॉस, सुरक्षा के लिए यह काम (पैसा / पासवर्ड / डिलीट) आप खुद कन्फ़र्म कर दें।")
+                        onAsyncReply("$title, सुरक्षा के लिए यह काम (पैसा / पासवर्ड / डिलीट) आप खुद कन्फ़र्म कर दें।")
                     else -> {
-                        if (attempt < YOUTUBE_PLAY_MAX_ATTEMPTS) {
+                        if (attempt < maxAttempts) {
                             scheduleYouTubeAutoPlay(
+                                channelQuery = channelQuery,
+                                preferChannelLatest = preferChannelLatest,
+                                channelNavigated = channelNavigated,
                                 attempt = attempt + 1,
+                                maxAttempts = maxAttempts,
                                 delayMs = YOUTUBE_PLAY_RETRY_DELAY_MS,
                                 onAsyncReply = onAsyncReply,
                             )
                         } else {
-                            onAsyncReply("बॉस, YouTube सर्च खुल गया है।")
+                            onAsyncReply("$title, YouTube सर्च खुल गया है।")
                         }
                     }
                 }
@@ -1288,12 +1405,13 @@ object IntentActionRouter {
         userPrompt: String,
         defaultReply: String,
     ): String {
+        val title = UserPrefs.getUserTitle(context)
         val hasCameraPerm = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.CAMERA,
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasCameraPerm) {
-            return "कैमरा विज़न के लिए पहले CAMERA अनुमति चालू करें बॉस।"
+            return "कैमरा विज़न के लिए पहले CAMERA अनुमति चालू करें $title।"
         }
         val lens = CameraVisionHelper.resolveLens(target = target, prompt = userPrompt)
         val promptToSend = userPrompt.trim().ifBlank { target }.ifBlank {
@@ -1301,15 +1419,16 @@ object IntentActionRouter {
         }
         return try {
             CameraVisionHelper.launchCapture(context, lens = lens, prompt = promptToSend)
-            defaultReply.ifBlank { "देख रहा हूँ बॉस..." }
+            defaultReply.ifBlank { "देख रहा हूँ $title..." }
         } catch (_: Exception) {
-            "सर, कैमरा विज़न शुरू नहीं हो सका।"
+            "$title, कैमरा विज़न शुरू नहीं हो सका।"
         }
     }
 
     private fun handleCall(context: Context, rawTarget: String, defaultReply: String): String {
+        val title = UserPrefs.getUserTitle(context)
         if (rawTarget.isBlank()) {
-            return "सर, कॉल करने के लिए नंबर या नाम नहीं मिला।"
+            return "$title, कॉल करने के लिए नंबर या नाम नहीं मिला।"
         }
 
         val normalizedDigits = rawTarget.replace(Regex("[\\s\\-()]"), "")
@@ -1323,10 +1442,10 @@ object IntentActionRouter {
                 Manifest.permission.READ_CONTACTS,
             ) == PackageManager.PERMISSION_GRANTED
             if (!hasContactsPerm) {
-                return "बॉस, कॉन्टैक्ट खोजने के लिए READ_CONTACTS अनुमति चालू करें।"
+                return "$title, कॉन्टैक्ट खोजने के लिए READ_CONTACTS अनुमति चालू करें।"
             }
             lookupContactPhoneNumber(context, rawTarget)
-                ?: return "बॉस, \"$rawTarget\" नाम का कोई नंबर कॉन्टैक्ट्स में नहीं मिला।"
+                ?: return "$title, \"$rawTarget\" नाम का कोई नंबर कॉन्टैक्ट्स में नहीं मिला।"
         }
 
         val telUri = Uri.parse("tel:${Uri.encode(phoneNumber)}")
@@ -1340,7 +1459,7 @@ object IntentActionRouter {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             if (tryStartActivity(context, callIntent)) {
-                return defaultReply.ifBlank { "जी बॉस, $rawTarget को कॉल लगा रहा हूँ।" }
+                return defaultReply.ifBlank { "जी $title, $rawTarget को कॉल लगा रहा हूँ।" }
             }
         }
 
@@ -1349,12 +1468,12 @@ object IntentActionRouter {
         }
         return if (tryStartActivity(context, dialIntent)) {
             if (hasCallPerm) {
-                "सर, $rawTarget के लिए डायलर खोल दिया है।"
+                "$title, $rawTarget के लिए डायलर खोल दिया है।"
             } else {
-                "बॉस, कॉल अनुमति नहीं थी इसलिए $rawTarget का नंबर डायलर में खोल दिया है।"
+                "$title, कॉल अनुमति नहीं थी इसलिए $rawTarget का नंबर डायलर में खोल दिया है।"
             }
         } else {
-            "सर, इस डिवाइस पर कॉल ऐप उपलब्ध नहीं है।"
+            "$title, इस डिवाइस पर कॉल ऐप उपलब्ध नहीं है।"
         }
     }
 
@@ -1368,6 +1487,7 @@ object IntentActionRouter {
     }
 
     private fun handleMaps(context: Context, target: String, defaultReply: String): String {
+        val title = UserPrefs.getUserTitle(context)
         val query = target.ifBlank { "" }
         val geoUri = Uri.parse("geo:0,0?q=" + Uri.encode(query))
 
@@ -1376,14 +1496,14 @@ object IntentActionRouter {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         if (tryStartActivity(context, mapsIntent)) {
-            return defaultReply.ifBlank { "जी बॉस, Maps खोल रहा हूँ।" }
+            return defaultReply.ifBlank { "जी $title, Maps खोल रहा हूँ।" }
         }
 
         val genericGeoIntent = Intent(Intent.ACTION_VIEW, geoUri).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         if (tryStartActivity(context, genericGeoIntent)) {
-            return defaultReply.ifBlank { "जी बॉस, Maps खोल रहा हूँ।" }
+            return defaultReply.ifBlank { "जी $title, Maps खोल रहा हूँ।" }
         }
 
         val webMapsUri = Uri.parse("https://www.google.com/maps/search/?api=1&query=${Uri.encode(query)}")
@@ -1391,15 +1511,16 @@ object IntentActionRouter {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return if (tryStartActivity(context, webIntent)) {
-            defaultReply.ifBlank { "जी बॉस, ब्राउज़र में Maps खोल रहा हूँ।" }
+            defaultReply.ifBlank { "जी $title, ब्राउज़र में Maps खोल रहा हूँ।" }
         } else {
-            "सर, Maps खोलने के लिए कोई ऐप नहीं मिला।"
+            "$title, Maps खोलने के लिए कोई ऐप नहीं मिला।"
         }
     }
 
     private fun handleChrome(context: Context, target: String, defaultReply: String): String {
+        val title = UserPrefs.getUserTitle(context)
         if (target.isBlank()) {
-            return "सर, खोलने के लिए URL या सर्च शब्द नहीं मिला।"
+            return "$title, खोलने के लिए URL या सर्च शब्द नहीं मिला।"
         }
 
         val isUrl = target.startsWith("http://", ignoreCase = true) ||
@@ -1417,7 +1538,7 @@ object IntentActionRouter {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             if (tryStartActivity(context, ytIntent)) {
-                return defaultReply.ifBlank { "जी बॉस, YouTube खोल रहा हूँ।" }
+                return defaultReply.ifBlank { "जी $title, YouTube खोल रहा हूँ।" }
             }
         }
 
@@ -1432,16 +1553,16 @@ object IntentActionRouter {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         if (tryStartActivity(context, chromeIntent)) {
-            return defaultReply.ifBlank { "जी बॉस, Chrome में खोल रहा हूँ।" }
+            return defaultReply.ifBlank { "जी $title, Chrome में खोल रहा हूँ।" }
         }
 
         val browserIntent = Intent(Intent.ACTION_VIEW, uri).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return if (tryStartActivity(context, browserIntent)) {
-            defaultReply.ifBlank { "जी बॉस, ब्राउज़र में खोल रहा हूँ।" }
+            defaultReply.ifBlank { "जी $title, ब्राउज़र में खोल रहा हूँ।" }
         } else {
-            "सर, वेब लिंक खोलने के लिए कोई ब्राउज़र नहीं मिला।"
+            "$title, वेब लिंक खोलने के लिए कोई ब्राउज़र नहीं मिला।"
         }
     }
 

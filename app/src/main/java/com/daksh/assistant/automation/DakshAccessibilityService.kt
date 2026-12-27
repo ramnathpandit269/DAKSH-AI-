@@ -413,6 +413,120 @@ class DakshAccessibilityService : AccessibilityService() {
         return RESULT_NOT_FOUND
     }
 
+    fun clickYouTubeChannelOrFirstVideo(
+        channelQuery: String,
+        preferChannelLatest: Boolean,
+    ): String {
+        val root = rootInActiveWindow ?: return RESULT_NOT_FOUND
+        val pkg = root.packageName?.toString()?.lowercase().orEmpty()
+        if (pkg.isNotBlank() && !pkg.contains("youtube")) {
+            return RESULT_NOT_FOUND
+        }
+
+        val displayHeight = resources.displayMetrics.heightPixels.coerceAtLeast(1)
+        if (preferChannelLatest) {
+            // If we are inside a channel page, switch to the "Videos" tab first if it isn't selected
+            val videosTabRes = clickYouTubeVideosTabIfPresent(root, displayHeight)
+            if (videosTabRes == RESULT_TAB_CLICKED) {
+                return RESULT_TAB_CLICKED
+            }
+
+            // If we are on search results, try clicking the matching Channel row first
+            val cleanTokens = channelQuery.lowercase()
+                .split(Regex("\\s+"))
+                .filter { it.length >= 2 }
+            if (cleanTokens.isNotEmpty()) {
+                val allClickable = mutableListOf<AccessibilityNodeInfo>()
+                collectVisibleClickableNodes(root, allClickable)
+                val boundsOut = Rect()
+                val topCutoff = (displayHeight * 0.14f).toInt()
+                val bottomCutoff = (displayHeight * 0.85f).toInt()
+                for (node in allClickable) {
+                    if (isSensitiveNode(node)) continue
+                    val label = buildNodeCombinedText(node).lowercase()
+                    if (label.isBlank()) continue
+                    if (CHROME_SKIP_TOKENS.any { label.startsWith(it) }) continue
+                    val rect = try {
+                        node.getBoundsInScreen(boundsOut)
+                        Rect(boundsOut)
+                    } catch (_: Exception) {
+                        continue
+                    }
+                    if (rect.top < topCutoff || rect.bottom > bottomCutoff) continue
+                    if (rect.height() < (displayHeight * 0.06f)) continue
+
+                    val isChannelRow = label.contains("@") ||
+                        label.contains("subscribers") ||
+                        label.contains("सब्सक्राइबर") ||
+                        label.contains("channel")
+                    val matchesName = cleanTokens.any { token -> label.contains(token) }
+                    if (isChannelRow && matchesName && !label.contains("subscribed") && label != "subscribe") {
+                        val res = clickNodeHierarchy(node)
+                        if (res == RESULT_CLICKED) {
+                            return RESULT_CHANNEL_OPENED
+                        }
+                    }
+                }
+            }
+        }
+
+        return clickFirstYouTubeVideoResult()
+    }
+
+    private fun clickYouTubeVideosTabIfPresent(
+        root: AccessibilityNodeInfo,
+        displayHeight: Int,
+    ): String {
+        val allClickable = mutableListOf<AccessibilityNodeInfo>()
+        collectVisibleClickableNodes(root, allClickable)
+        val boundsOut = Rect()
+        val minTop = (displayHeight * 0.12f).toInt()
+        val maxBottom = (displayHeight * 0.55f).toInt()
+        for (node in allClickable) {
+            val label = extractLabel(node).trim().lowercase()
+            if (label == "videos" || label == "वीडियो") {
+                val rect = try {
+                    node.getBoundsInScreen(boundsOut)
+                    Rect(boundsOut)
+                } catch (_: Exception) {
+                    continue
+                }
+                if (rect.top in minTop..maxBottom) {
+                    if (node.isSelected) {
+                        return RESULT_NOT_FOUND
+                    }
+                    if (clickNodeHierarchy(node) == RESULT_CLICKED) {
+                        return RESULT_TAB_CLICKED
+                    }
+                }
+            }
+        }
+        return RESULT_NOT_FOUND
+    }
+
+    private fun buildNodeCombinedText(node: AccessibilityNodeInfo): String {
+        val sb = StringBuilder()
+        sb.append(extractLabel(node))
+        val count = try {
+            node.childCount.coerceAtMost(8)
+        } catch (_: Exception) {
+            0
+        }
+        for (i in 0 until count) {
+            val child = try {
+                node.getChild(i)
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            val t = extractLabel(child)
+            if (t.isNotBlank()) {
+                if (sb.isNotEmpty()) sb.append(' ')
+                sb.append(t)
+            }
+        }
+        return sb.toString()
+    }
+
     fun clickFirstYouTubeVideoResult(): String {
         val root = rootInActiveWindow ?: return RESULT_NOT_FOUND
         val pkg = root.packageName?.toString()?.lowercase().orEmpty()
@@ -1245,6 +1359,8 @@ class DakshAccessibilityService : AccessibilityService() {
 
     companion object {
         const val RESULT_CLICKED = "CLICKED"
+        const val RESULT_CHANNEL_OPENED = "CHANNEL_OPENED"
+        const val RESULT_TAB_CLICKED = "TAB_CLICKED"
         const val RESULT_BLOCKED_SENSITIVE = "BLOCKED_SENSITIVE"
         const val RESULT_NOT_FOUND = "NOT_FOUND"
         const val RESULT_FAILED = "FAILED"

@@ -8,6 +8,7 @@ import com.daksh.assistant.brain.DakshAction
 import com.daksh.assistant.brain.GeminiBrainClient
 import com.daksh.assistant.data.PersonaConfig
 import com.daksh.assistant.data.PersonaRegistry
+import com.daksh.assistant.data.UserPrefs
 import com.daksh.assistant.memory.TaskLogEntry
 import com.daksh.assistant.memory.TaskMemoryStore
 import com.daksh.assistant.voice.FillerVoiceEngine
@@ -122,7 +123,7 @@ class DakshTaskLoop(
 
         if (reportToAgentTimeline) {
             if (startTimelineAtStep <= 1) {
-                AgentTimelineStore.startSession(cleanedGoal, "Gemma-26B")
+                AgentTimelineStore.startSession(cleanedGoal, "Flash-3.5")
             }
             AgentTimelineStore.registerActiveController(
                 onStop = { stopTask() },
@@ -213,14 +214,15 @@ class DakshTaskLoop(
                 initialTargetApp.equals("browser", ignoreCase = true)
             val displayApp = LocalCommandParser.getDisplayNameForApp(initialTargetApp)
 
+            val title = UserPrefs.getUserTitle(appContext)
             val initialPersona = PersonaRegistry.getActivePersona(appContext)
             if (initialTargetApp.isNotEmpty()) {
                 setStatus(TaskStatus.ACTING)
                 val openStepNo = nextTimelineStep++
                 if (isChromeLaunch && !inlineQuery.isNullOrBlank()) {
-                    val narration = initialDynamicSay.ifBlank { "बॉस, Chrome खोल दिया, अब $inlineQuery सर्च कर रहा हूँ।" }
+                    val narration = initialDynamicSay.ifBlank { "$title, Chrome खोल दिया, अब $inlineQuery सर्च कर रहा हूँ।" }
                     if (reportToAgentTimeline) {
-                        AgentTimelineStore.upsertStep(openStepNo, AgentStepStatus.RUNNING, "Gemma-26B", narration)
+                        AgentTimelineStore.upsertStep(openStepNo, AgentStepStatus.RUNNING, "Flash-3.5", narration)
                     }
                     val launchMsg = IntentActionRouter.execute(
                         context = appContext,
@@ -235,15 +237,15 @@ class DakshTaskLoop(
                     history.add("OPEN_CHROME('$inlineQuery') -> $launchMsg")
                     updateMemory(taskId, 0, "Chrome: $inlineQuery", TaskMemoryStore.STATUS_ACTING)
                     if (reportToAgentTimeline) {
-                        AgentTimelineStore.upsertStep(openStepNo, AgentStepStatus.COMPLETED, "Gemma-26B", narration)
+                        AgentTimelineStore.upsertStep(openStepNo, AgentStepStatus.COMPLETED, "Flash-3.5", narration)
                     }
                     postHud(onHudUpdate, narration)
                     speakStepNarration(narration)
                     delay(initialPersona.appLaunchSettleMs)
                 } else {
-                    val preNarration = initialDynamicSay.ifBlank { "जी बॉस, $displayApp खोल रहा हूँ।" }
+                    val preNarration = initialDynamicSay.ifBlank { "जी $title, $displayApp खोल रहा हूँ।" }
                     if (reportToAgentTimeline) {
-                        AgentTimelineStore.upsertStep(openStepNo, AgentStepStatus.RUNNING, "Gemma-26B", preNarration)
+                        AgentTimelineStore.upsertStep(openStepNo, AgentStepStatus.RUNNING, "Flash-3.5", preNarration)
                     }
                     val launchMsg = IntentActionRouter.execute(
                         context = appContext,
@@ -263,7 +265,7 @@ class DakshTaskLoop(
                         activeTaskId = -1L
                         setStatus(TaskStatus.IDLE)
                         if (reportToAgentTimeline) {
-                            AgentTimelineStore.upsertStep(openStepNo, AgentStepStatus.BLOCKED, "Gemma-26B", launchMsg)
+                            AgentTimelineStore.upsertStep(openStepNo, AgentStepStatus.BLOCKED, "Flash-3.5", launchMsg)
                             AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = null)
                         }
                         postHud(onHudUpdate, launchMsg)
@@ -273,15 +275,15 @@ class DakshTaskLoop(
                     }
                     val openNarration = initialDynamicSay.ifBlank {
                         if (!inlineQuery.isNullOrBlank()) {
-                            "बॉस, $displayApp खोल दिया, अब $inlineQuery सर्च कर रहा हूँ।"
+                            "$title, $displayApp खोल दिया, अब $inlineQuery सर्च कर रहा हूँ।"
                         } else {
-                            "बॉस, $displayApp खोल दिया, अब स्क्रीन देख रहा हूँ।"
+                            "$title, $displayApp खोल दिया, अब स्क्रीन देख रहा हूँ।"
                         }
                     }
                     history.add("OPEN_APP('$displayApp') -> $launchMsg")
                     updateMemory(taskId, 0, "OPEN_APP $displayApp", TaskMemoryStore.STATUS_ACTING)
                     if (reportToAgentTimeline) {
-                        AgentTimelineStore.upsertStep(openStepNo, AgentStepStatus.COMPLETED, "Gemma-26B", openNarration)
+                        AgentTimelineStore.upsertStep(openStepNo, AgentStepStatus.COMPLETED, "Flash-3.5", openNarration)
                     }
                     postHud(onHudUpdate, openNarration)
                     speakStepNarration(openNarration)
@@ -290,7 +292,7 @@ class DakshTaskLoop(
             } else if (initialDynamicSay.isNotBlank()) {
                 if (reportToAgentTimeline && startTimelineAtStep <= 1) {
                     val introStep = nextTimelineStep++
-                    AgentTimelineStore.upsertStep(introStep, AgentStepStatus.COMPLETED, "Gemma-26B", initialDynamicSay)
+                    AgentTimelineStore.upsertStep(introStep, AgentStepStatus.COMPLETED, "Flash-3.5", initialDynamicSay)
                 }
                 postHud(onHudUpdate, initialDynamicSay)
                 speakStepNarration(initialDynamicSay)
@@ -298,12 +300,12 @@ class DakshTaskLoop(
 
             val initialService = DakshAccessibilityService.instance
             if (initialService == null) {
-                val msg = "बॉस, ऑटो क्लिकिंग के लिए Settings में Accessibility Service चालू करें।"
+                val msg = "$title, ऑटो क्लिकिंग के लिए Settings में Accessibility Service चालू करें।"
                 updateMemory(taskId, 0, "Waiting for AccessibilityService", TaskMemoryStore.STATUS_PAUSED_CONFIRM)
                 activeTaskId = -1L
                 setStatus(TaskStatus.IDLE)
                 if (reportToAgentTimeline) {
-                    AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = msg, modelBadge = "Gemma-26B")
+                    AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = msg, modelBadge = "Flash-3.5")
                 }
                 postHud(onHudUpdate, msg)
                 voice.speakAndAwait(msg)
@@ -315,12 +317,12 @@ class DakshTaskLoop(
             if (!isChromeLaunch && !inlineQuery.isNullOrBlank() && !isCancelled.get()) {
                 val searchOk = performInAppSearchAwait(initialService, inlineQuery)
                 if (searchOk) {
-                    val searchedMsg = "$displayApp खोल दिया, $inlineQuery सर्च कर दिया बॉस।"
+                    val searchedMsg = "$displayApp खोल दिया, $inlineQuery सर्च कर दिया $title।"
                     val searchStep = nextTimelineStep++
                     history.add("IN_APP_SEARCH('$inlineQuery') -> OK")
                     updateMemory(taskId, 0, "Search '$inlineQuery'", TaskMemoryStore.STATUS_ACTING)
                     if (reportToAgentTimeline) {
-                        AgentTimelineStore.upsertStep(searchStep, AgentStepStatus.COMPLETED, "Gemma-26B", searchedMsg)
+                        AgentTimelineStore.upsertStep(searchStep, AgentStepStatus.COMPLETED, "Flash-3.5", searchedMsg)
                     }
                     postHud(onHudUpdate, searchedMsg)
                     speakStepNarration(searchedMsg)
@@ -341,24 +343,24 @@ class DakshTaskLoop(
 
             if (!brain.hasApiKey()) {
                 if (isChromeLaunch && !inlineQuery.isNullOrBlank()) {
-                    val doneMsg = "बॉस, Chrome खोल दिया, $inlineQuery सर्च कर दिया।"
+                    val doneMsg = "$title, Chrome खोल दिया, $inlineQuery सर्च कर दिया।"
                     updateMemory(taskId, 1, "Chrome search opened", TaskMemoryStore.STATUS_COMPLETED)
                     activeTaskId = -1L
                     setStatus(TaskStatus.COMPLETED)
                     if (reportToAgentTimeline) {
-                        AgentTimelineStore.finishSession(completedCleanly = true, finalMessage = doneMsg, modelBadge = "Gemma-26B")
+                        AgentTimelineStore.finishSession(completedCleanly = true, finalMessage = doneMsg, modelBadge = "Flash-3.5")
                     }
                     postHud(onHudUpdate, doneMsg)
                     voice.speakAndAwait(doneMsg)
                     notifyFinished(onTaskFinished, true)
                     return
                 }
-                val noKeyMsg = "बॉस, ऐप खोल दिया है। आगे के स्मार्ट स्टेप्स के लिए Settings में Gemini API Key सेव करें।"
+                val noKeyMsg = "$title, ऐप खोल दिया है। आगे के स्मार्ट स्टेप्स के लिए Settings में Gemini API Key सेव करें।"
                 updateMemory(taskId, 0, "API key required for screen loop", TaskMemoryStore.STATUS_STOPPED)
                 activeTaskId = -1L
                 setStatus(TaskStatus.IDLE)
                 if (reportToAgentTimeline) {
-                    AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = noKeyMsg, modelBadge = "Gemma-26B")
+                    AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = noKeyMsg, modelBadge = "Flash-3.5")
                 }
                 postHud(onHudUpdate, noKeyMsg)
                 voice.speakAndAwait(noKeyMsg)
@@ -379,12 +381,12 @@ class DakshTaskLoop(
 
                 val service = DakshAccessibilityService.instance
                 if (service == null) {
-                    val msg = "सर, Accessibility Service बंद हो गई है। कृपया दोबारा चालू करें।"
+                    val msg = "$title, Accessibility Service बंद हो गई है। कृपया दोबारा चालू करें।"
                     updateMemory(taskId, step, "AccessibilityService lost", TaskMemoryStore.STATUS_PAUSED_CONFIRM)
                     activeTaskId = -1L
                     setStatus(TaskStatus.IDLE)
                     if (reportToAgentTimeline) {
-                        AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = msg, modelBadge = lastModelTag.ifBlank { "Gemma-26B" })
+                        AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = msg, modelBadge = lastModelTag.ifBlank { "Flash-3.5" })
                     }
                     postHud(onHudUpdate, msg)
                     voice.speakAndAwait(msg)
@@ -475,7 +477,7 @@ class DakshTaskLoop(
                         )
                     }
                     if (consecutiveFailures >= MAX_SAME_ACTION_FAILURES) {
-                        val failMsg = "बॉस, आगे का कदम तय नहीं हो सका। कृपया दोबारा कोशिश करें।"
+                        val failMsg = "$title, आगे का कदम तय नहीं हो सका। कृपया दोबारा कोशिश करें।"
                         updateMemory(taskId, step, formatWithModelTag("Failed after retries", lastModelTag), TaskMemoryStore.STATUS_STOPPED)
                         activeTaskId = -1L
                         setStatus(TaskStatus.IDLE)
@@ -531,7 +533,7 @@ class DakshTaskLoop(
                 var shouldAdvanceTimelineStep = true
                 when (decision.action) {
                     ACTION_DONE -> {
-                        val doneSummary = decision.say.ifBlank { "जी बॉस, आपका काम पूरा हो गया है।" }
+                        val doneSummary = decision.say.ifBlank { "जी $title, आपका काम पूरा हो गया है।" }
                         updateMemory(taskId, step, "DONE", TaskMemoryStore.STATUS_COMPLETED)
                         memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, doneSummary)
                         activeTaskId = -1L
@@ -547,7 +549,7 @@ class DakshTaskLoop(
                     }
 
                     ACTION_ASK_USER -> {
-                        val question = decision.say.ifBlank { "बॉस, आगे कौन-सा विकल्प चुनूँ?" }
+                        val question = decision.say.ifBlank { "$title, आगे कौन-सा विकल्प चुनूँ?" }
                         setStatus(TaskStatus.NEED_USER_INPUT)
                         updateMemory(taskId, step, "ASK_USER: ${question.take(40)}", TaskMemoryStore.STATUS_NEED_USER_INPUT)
                         memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, question)
@@ -907,7 +909,7 @@ class DakshTaskLoop(
                     ACTION_OPEN_APP, ACTION_SWITCH_APP -> {
                         setStatus(TaskStatus.ACTING)
                         val appToOpen = decision.target.ifBlank { decision.text }
-                        val switchNarration = decision.say.ifBlank { "बॉस, अब $appToOpen खोल रहा हूँ।" }
+                        val switchNarration = decision.say.ifBlank { "$title, अब $appToOpen खोल रहा हूँ।" }
                         postHud(onHudUpdate, switchNarration)
                         speakStepNarration(switchNarration)
                         val msg = IntentActionRouter.execute(
@@ -952,7 +954,7 @@ class DakshTaskLoop(
                             lastFailedActionSig = ""
                             sameActionFailCount = 0
                             taskEscalationLevel = 0
-                            val sayCopy = decision.say.ifBlank { "बॉस, टेक्स्ट कॉपी कर लिया है।" }
+                            val sayCopy = decision.say.ifBlank { "$title, टेक्स्ट कॉपी कर लिया है।" }
                             postHud(onHudUpdate, sayCopy)
                             speakStepNarration(sayCopy)
                             history.add("COPY_TEXT -> OK (${textToCopy.length} chars)")
@@ -1015,7 +1017,7 @@ class DakshTaskLoop(
                                 lastFailedActionSig = ""
                                 sameActionFailCount = 0
                                 taskEscalationLevel = 0
-                                val sayPaste = decision.say.ifBlank { "बॉस, कॉपी किया हुआ प्रॉम्प्ट पेस्ट कर दिया।" }
+                                val sayPaste = decision.say.ifBlank { "$title, कॉपी किया हुआ प्रॉम्प्ट पेस्ट कर दिया।" }
                                 postHud(onHudUpdate, sayPaste)
                                 speakStepNarration(sayPaste)
                                 history.add("PASTE_CLIPBOARD[$resolvedIdx] -> OK")
@@ -1043,7 +1045,7 @@ class DakshTaskLoop(
                 }
 
                 if (sameActionFailCount >= MAX_SAME_ACTION_FAILURES) {
-                    val failMsg = "बॉस, यही एक्शन लगातार 3 बार पूरा नहीं हुआ। कृपया स्क्रीन देख लें।"
+                    val failMsg = "$title, यही एक्शन लगातार 3 बार पूरा नहीं हुआ। कृपया स्क्रीन देख लें।"
                     updateMemory(taskId, step, "Stopped: same action failed 3x", TaskMemoryStore.STATUS_STOPPED)
                     activeTaskId = -1L
                     setStatus(TaskStatus.IDLE)
@@ -1063,12 +1065,12 @@ class DakshTaskLoop(
                 delay(persona.taskPollDelayMs)
             }
 
-            val limitMsg = "बॉस, मैंने $MAX_STEPS कदम पूरे कर लिए हैं। आगे कुछ और करना हो तो बताइए।"
+            val limitMsg = "$title, मैंने $MAX_STEPS कदम पूरे कर लिए हैं। आगे कुछ और करना हो तो बताइए।"
             updateMemory(taskId, MAX_STEPS, "Finished 60 steps", TaskMemoryStore.STATUS_STOPPED)
             activeTaskId = -1L
             setStatus(TaskStatus.IDLE)
             if (reportToAgentTimeline) {
-                AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = limitMsg, modelBadge = lastModelTag.ifBlank { "Gemma-26B" })
+                AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = limitMsg, modelBadge = lastModelTag.ifBlank { "Flash-3.5" })
             }
             postHud(onHudUpdate, limitMsg)
             voice.speakAndAwait(limitMsg)
@@ -1076,12 +1078,12 @@ class DakshTaskLoop(
         } catch (_: CancellationException) {
             markStopped(taskId, currentStepNumber, "Cancelled")
         } catch (e: Exception) {
-            val errMsg = "सर, टास्क लूप में त्रुटि आई: ${e.localizedMessage ?: "error"}"
+            val errMsg = "${UserPrefs.getUserTitle(appContext)}, टास्क लूप में त्रुटि आई: ${e.localizedMessage ?: "error"}"
             updateMemory(taskId, currentStepNumber, "Error: ${e.localizedMessage.orEmpty()}", TaskMemoryStore.STATUS_STOPPED)
             activeTaskId = -1L
             setStatus(TaskStatus.IDLE)
             if (reportToAgentTimeline) {
-                AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = errMsg, modelBadge = lastModelTag.ifBlank { "Gemma-26B" })
+                AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = errMsg, modelBadge = lastModelTag.ifBlank { "Flash-3.5" })
             }
             postHud(onHudUpdate, errMsg)
             voice.speakAndAwait(errMsg)
@@ -1107,17 +1109,18 @@ class DakshTaskLoop(
             "BLOCKED_SENSITIVE",
             TaskMemoryStore.STATUS_BLOCKED_SENSITIVE,
         )
-        memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, SENSITIVE_STOP_MESSAGE_HI)
+        val stopMsg = sensitiveStopMessage(appContext)
+        memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, stopMsg)
         if (reportToAgentTimeline) {
             AgentTimelineStore.setWaitingForUser(
                 stepNumber = timelineStepNo,
-                question = SENSITIVE_STOP_MESSAGE_HI,
+                question = stopMsg,
                 modelBadge = modelBadge,
                 blockedSensitive = true,
             )
         }
-        postHud(onHudUpdate, SENSITIVE_STOP_MESSAGE_HI)
-        voice.speakAndAwait(SENSITIVE_STOP_MESSAGE_HI)
+        postHud(onHudUpdate, stopMsg)
+        voice.speakAndAwait(stopMsg)
 
         if (isCancelled.get() || !scope.isActive) {
             markStopped(taskId, step, "Cancelled during sensitive check")
@@ -1130,7 +1133,7 @@ class DakshTaskLoop(
             if (onNeedUserInput != null) {
                 withContext(Dispatchers.Main) {
                     if (!isCancelled.get()) {
-                        onNeedUserInput(SENSITIVE_STOP_MESSAGE_HI)
+                        onNeedUserInput(stopMsg)
                     } else if (deferred.isActive) {
                         deferred.complete(null)
                     }
@@ -1244,18 +1247,20 @@ class DakshTaskLoop(
         }
     }
 
-    private fun buildTaskSystemInstruction(persona: PersonaConfig): String =
-        "You are ${persona.hindiName} (${persona.codeName}), an interactive Hindi/Hinglish Android UI assistant. " +
-            "Personality: ${persona.styleBadge} (${persona.styleSubtitle}). Speed profile: ${persona.replyPaceHint} Address user as \"बॉस\" or \"सर\". " +
+    private fun buildTaskSystemInstruction(persona: PersonaConfig): String {
+        val userTitle = UserPrefs.getUserTitle(appContext)
+        return "You are ${persona.hindiName} (${persona.codeName}), an interactive Hindi/Hinglish Android UI assistant named दक्ष (Daksh) created by अक्षय कुमार (Akshay Kumar). " +
+            "Personality: ${persona.styleBadge} (${persona.styleSubtitle}). Speed profile: ${persona.replyPaceHint} Address user as \"$userTitle\". " +
             "Execute the user's goal step by step on the visible screen. " +
-            "Whenever the screen shows user choices (e.g. clothing size S/M/L/XL, color, variant, price options, website/result choice, or missing form info), DO NOT guess — return action=\"ask_user\" and ask naturally in 1 short Hindi sentence in \"say\" (example: \"बॉस, यहाँ कीमत ₹499 है। कौन-सा साइज चुनूँ?\"). " +
+            "Whenever the screen shows user choices (e.g. clothing size S/M/L/XL, color, variant, price options, website/result choice, or missing form info), DO NOT guess — return action=\"ask_user\" and ask naturally in 1 short Hindi sentence in \"say\" (example: \"$userTitle, यहाँ कीमत ₹499 है। कौन-सा साइज चुनूँ?\"). " +
             "CROSS-APP CLIPBOARD WORKFLOWS: You can act like a human across multiple apps using copy_text, paste_clipboard, and switch_app. " +
-            "Example: Open Gemini app -> find chat or open New Chat -> type user prompt -> wait for reply -> use copy_text (text=\"SCREEN\" to auto-copy the latest generated reply, or exact text) -> ask_user \"बॉस, प्रॉम्प्ट कॉपी कर लिया है, अब Google AI Studio (या कहाँ) में पेस्ट करूँ?\" -> switch_app (target=\"Google AI Studio\" or target app) -> select project/input -> paste_clipboard! " +
-            "CRITICAL SAFETY LOCK (STRICTLY ONLY THESE THREE): NEVER type/paste into or click Password/Login fields (isPassword / password / पासवर्ड), Money/Payment/UPI actions (\"UPI PIN\", \"MPIN\", \"Bank PIN\", \"Pay Now\", \"Send Money\", \"Transfer\", \"पैसे भेजें\", \"पेमेंट करें\"), or Delete/Reset/Uninstall actions on personal media/critical data (\"Delete photo\", \"Delete video\", \"Move to Trash\", \"Delete permanently\", \"हटाएं\", \"डिलीट करें\", \"Factory Reset\", \"Uninstall\"). If encountered, immediately return action=\"blocked\" with say=\"बॉस, सुरक्षा के लिए यह काम (पैसा / पासवर्ड / डिलीट) आप खुद कन्फ़र्म कर दें।\". All normal actions (opening/switching apps, copying/pasting text, sending messages, searching, scrolling, clicking products/websites) are ALLOWED. " +
+            "Example: Open Gemini app -> find chat or open New Chat -> type user prompt -> wait for reply -> use copy_text (text=\"SCREEN\" to auto-copy the latest generated reply, or exact text) -> ask_user \"$userTitle, प्रॉम्प्ट कॉपी कर लिया है, अब Google AI Studio (या कहाँ) में पेस्ट करूँ?\" -> switch_app (target=\"Google AI Studio\" or target app) -> select project/input -> paste_clipboard! " +
+            "CRITICAL SAFETY LOCK (STRICTLY ONLY THESE THREE): NEVER type/paste into or click Password/Login fields (isPassword / password / पासवर्ड), Money/Payment/UPI actions (\"UPI PIN\", \"MPIN\", \"Bank PIN\", \"Pay Now\", \"Send Money\", \"Transfer\", \"पैसे भेजें\", \"पेमेंट करें\"), or Delete/Reset/Uninstall actions on personal media/critical data (\"Delete photo\", \"Delete video\", \"Move to Trash\", \"Delete permanently\", \"हटाएं\", \"डिलीट करें\", \"Factory Reset\", \"Uninstall\"). If encountered, immediately return action=\"blocked\" with say=\"${sensitiveStopMessage(appContext)}\". All normal actions (opening/switching apps, copying/pasting text, sending messages, searching, scrolling, clicking products/websites) are ALLOWED. " +
             "DYNAMIC LIVE NARRATION: For every single step, generate a fresh, natural, conversational 1-line Hindi status in \"say\" describing what you are specifically doing right now on this screen in ${persona.hindiName}'s personality (NEVER repeat canned/robotic templates). " +
             "For \"target\", pass the numeric element index (e.g. \"5\") or exact visible label, \"DOWN\"/\"UP\" for scroll, or app name for switch_app/open_app. " +
             "Respond ONLY in raw JSON with no markdown fences matching this exact schema: " +
             "{\"action\":\"click|type|scroll|back|open_app|switch_app|copy_text|paste_clipboard|ask_user|done|blocked\",\"target\":\"...\",\"text\":\"...\",\"say\":\"fresh 1-line Hindi narration\"}"
+    }
 
     internal fun parseStepDecision(rawText: String?): StepDecision? {
         if (rawText.isNullOrBlank()) return null
@@ -1346,8 +1351,8 @@ class DakshTaskLoop(
     }
 
     private fun badgeForEscalation(level: Int): String = when {
-        level <= 0 -> "Gemma-26B"
-        level == 1 -> "Gemma-31B"
+        level <= 0 -> "Flash-3.5"
+        level == 1 -> "Flash-3.1"
         else -> "Flash-3.8"
     }
 
@@ -1402,8 +1407,8 @@ class DakshTaskLoop(
         private const val ACTION_DONE = "done"
         private const val ACTION_BLOCKED = "blocked"
 
-        const val SENSITIVE_STOP_MESSAGE_HI =
-            "बॉस, सुरक्षा के लिए यह काम (पैसा / पासवर्ड / डिलीट) आप खुद कन्फ़र्म कर दें।"
+        fun sensitiveStopMessage(context: Context? = null): String =
+            "${UserPrefs.getUserTitle(context)}, सुरक्षा के लिए यह काम (पैसा / पासवर्ड / डिलीट) आप खुद कन्फ़र्म कर दें।"
 
         private val _latestTaskUpdate = MutableStateFlow<TaskLogEntry?>(null)
         val latestTaskUpdate: StateFlow<TaskLogEntry?> = _latestTaskUpdate.asStateFlow()

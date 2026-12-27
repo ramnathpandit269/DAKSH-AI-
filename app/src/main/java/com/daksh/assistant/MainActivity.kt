@@ -29,6 +29,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.daksh.assistant.agent.DakshTaskLoop
 import com.daksh.assistant.automation.DakshAccessibilityService
+import com.daksh.assistant.data.UserPrefs
 import com.daksh.assistant.memory.TaskMemoryStore
 import com.daksh.assistant.notifications.DakshNotificationListener
 import com.daksh.assistant.notifications.NotificationPrefs
@@ -238,7 +239,7 @@ class MainActivity : ComponentActivity() {
                         if (!isGranted) {
                             Toast.makeText(
                                 this,
-                                getString(R.string.camera_permission_required_msg),
+                                getString(R.string.camera_permission_required_msg, UserPrefs.getUserTitle(this)),
                                 Toast.LENGTH_SHORT,
                             ).show()
                         }
@@ -336,7 +337,7 @@ class MainActivity : ComponentActivity() {
                         if (!FloatingDakshService.canDrawOverlay(this)) {
                             Toast.makeText(
                                 this,
-                                getString(R.string.overlay_permission_required_msg),
+                                getString(R.string.overlay_permission_required_msg, UserPrefs.getUserTitle(this)),
                                 Toast.LENGTH_SHORT,
                             ).show()
                             openOverlaySettings()
@@ -354,7 +355,7 @@ class MainActivity : ComponentActivity() {
                         if (!FloatingDakshService.canDrawOverlay(this)) {
                             Toast.makeText(
                                 this,
-                                getString(R.string.overlay_permission_required_msg),
+                                getString(R.string.overlay_permission_required_msg, UserPrefs.getUserTitle(this)),
                                 Toast.LENGTH_SHORT,
                             ).show()
                             openOverlaySettings()
@@ -372,6 +373,9 @@ class MainActivity : ComponentActivity() {
                     isTaskModeActive = isTaskModeActive,
                     onClearTtsError = viewModel::onClearTtsError,
                     onToggleCinematicOrbDance = viewModel::onToggleCinematicOrbDance,
+                    onUserTitleInputChanged = viewModel::onUserTitleInputChanged,
+                    onSaveUserTitleClicked = viewModel::onSaveUserTitleClicked,
+                    onToggleWhatsAppConfirmBeforeSend = viewModel::onToggleWhatsAppConfirmBeforeSend,
                     agentTimelineState = agentTimelineState,
                     agentInlineReplyInput = agentInlineReplyInput,
                     isAgentPromptListening = isAgentPromptListening,
@@ -459,7 +463,7 @@ class MainActivity : ComponentActivity() {
         } catch (_: Exception) {
             Toast.makeText(
                 this,
-                "सर, Accessibility सेटिंग्स नहीं खुल सकीं।",
+                "${UserPrefs.getUserTitle(this)}, Accessibility सेटिंग्स नहीं खुल सकीं।",
                 Toast.LENGTH_SHORT,
             ).show()
         }
@@ -471,7 +475,7 @@ class MainActivity : ComponentActivity() {
         } catch (_: Exception) {
             Toast.makeText(
                 this,
-                "सर, Notification Access सेटिंग्स नहीं खुल सकीं।",
+                "${UserPrefs.getUserTitle(this)}, Notification Access सेटिंग्स नहीं खुल सकीं।",
                 Toast.LENGTH_SHORT,
             ).show()
         }

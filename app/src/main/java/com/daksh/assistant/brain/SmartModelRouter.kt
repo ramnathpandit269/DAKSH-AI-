@@ -20,11 +20,12 @@ object SmartModelRouter {
     }
 
     /**
-     * Ordered model fallback chain for task automation, button picking,
-     * query cleaning, and notification auto-reply:
-     * 0 (Primary) -> gemma-4-26b-a4b-it (thinkingLevel="minimal")
-     * 1 (Escalate on invalid JSON / uncertain target / 1 failure) -> gemma-4-31b-it
-     * 2 (Final escalate on complex screen) -> gemini-3.8-flash
+     * Ordered fast model fallback chain for tasks, button picking, query cleaning,
+     * and notification auto-reply:
+     * 0 (Primary) -> gemini-3.5-flash-lite
+     * 1 (Escalate) -> gemini-3.1-flash-lite
+     * 2 (Smart Escalate) -> gemini-3.8-flash
+     * Backup: gemini-helium (only falls back to Gemma if all 4 Gemini models fail)
      */
     fun planTaskModels(
         savedModel: String,
@@ -41,24 +42,27 @@ object SmartModelRouter {
         } else {
             when {
                 escalationLevel <= 0 -> {
-                    ordered.add(GeminiModels.GEMMA_26B)
-                    ordered.add(GeminiModels.GEMMA_31B)
+                    ordered.add(GeminiModels.FLASH_LITE)
+                    ordered.add(GeminiModels.FLASH_31)
                     ordered.add(GeminiModels.FLASH_38)
+                    ordered.add(GeminiModels.HELIUM)
                 }
                 escalationLevel == 1 -> {
-                    ordered.add(GeminiModels.GEMMA_31B)
+                    ordered.add(GeminiModels.FLASH_31)
                     ordered.add(GeminiModels.FLASH_38)
-                    ordered.add(GeminiModels.GEMMA_26B)
+                    ordered.add(GeminiModels.HELIUM)
+                    ordered.add(GeminiModels.FLASH_LITE)
                 }
                 else -> {
                     ordered.add(GeminiModels.FLASH_38)
-                    ordered.add(GeminiModels.GEMMA_31B)
-                    ordered.add(GeminiModels.GEMMA_26B)
+                    ordered.add(GeminiModels.FLASH_31)
+                    ordered.add(GeminiModels.HELIUM)
+                    ordered.add(GeminiModels.FLASH_LITE)
                 }
             }
         }
 
-        // Silent HTTP 429 / 503 free-tier fallback chain
+        // Immediate fallback across Gemini priority chain first, Gemma only as last resort
         ordered.addAll(FALLBACK_CHAIN_429_503)
         return ordered.toList()
     }
@@ -66,8 +70,8 @@ object SmartModelRouter {
     /**
      * Routes Q&A / chat questions by complexity when AUTO is selected:
      * - Image or heavy math/reasoning/code -> gemini-3.8-flash
-     * - Very short/light chat (<= 4 words, casual greeting, quick reply) -> gemma-4-26b-a4b-it
-     * - Normal detailed Hindi/GK/theory answers -> gemini-3.5-flash-lite (SSE streaming)
+     * - All other chat/Q&A -> gemini-3.5-flash-lite (fastest + SSE streaming)
+     * Priority fallback chain: 3.5-flash-lite -> 3.1-flash-lite -> 3.8-flash -> gemini-helium
      */
     fun planChatModels(
         savedModel: String,
@@ -86,7 +90,6 @@ object SmartModelRouter {
             ordered.add(primary)
         }
 
-        // Silent HTTP 429 / 503 fallback chain
         ordered.addAll(FALLBACK_CHAIN_429_503)
         return ordered.toList()
     }
@@ -120,7 +123,7 @@ object SmartModelRouter {
     internal fun classifyChatPrimaryModel(
         userText: String,
         hasImage: Boolean,
-        forceDetailedChat: Boolean = false,
+        @Suppress("UNUSED_PARAMETER") forceDetailedChat: Boolean = false,
     ): String {
         if (hasImage) return GeminiModels.FLASH_38
 
@@ -131,42 +134,40 @@ object SmartModelRouter {
             return GeminiModels.FLASH_38
         }
 
-        if (forceDetailedChat && !isCasualGreeting(cleaned)) {
-            return GeminiModels.FLASH_LITE
-        }
-
-        val words = cleaned.split(Regex("\\s+")).filter { it.isNotBlank() }
-        val isLightGreeting = isCasualGreeting(cleaned)
-        val asksDetailedExplanation = lower.contains("?") ||
-            DETAIL_QUESTION_KEYWORDS.any { lower.contains(it) }
-
-        if ((words.size <= 3 && !asksDetailedExplanation) || isLightGreeting) {
-            return GeminiModels.GEMMA_26B
-        }
-
         return GeminiModels.FLASH_LITE
     }
 
     fun shortModelTag(model: String): String = when (model.trim()) {
+        GeminiModels.FLASH_LITE -> "Flash-3.5"
+        GeminiModels.FLASH_31 -> "Flash-3.1"
+        GeminiModels.FLASH_38 -> "Flash-3.8"
+        GeminiModels.HELIUM -> "Helium"
         GeminiModels.GEMMA_26B -> "Gemma-26B"
         GeminiModels.GEMMA_31B -> "Gemma-31B"
-        GeminiModels.FLASH_LITE -> "Flash-Lite"
-        GeminiModels.FLASH_38 -> "Flash-3.8"
         GeminiModels.AUTO -> "AUTO"
         "gemini-4-hydrogen" -> "Hydrogen-4"
         "gemma-4" -> "Gemma-4"
         else -> model.trim().take(12).ifBlank { "AI" }
     }
 
-    /**
-     * Exact silent step-down chain on HTTP 429 / 503:
-     * gemma-4-31b-it -> gemma-4-26b-a4b-it -> gemini-3.5-flash-lite
-     */
-    val FALLBACK_CHAIN_429_503: List<String> = listOf(
-        GeminiModels.GEMMA_31B,
-        GeminiModels.GEMMA_26B,
+    val AUTO_PRIORITY_CHAIN: List<String> = listOf(
         GeminiModels.FLASH_LITE,
+        GeminiModels.FLASH_31,
+        GeminiModels.FLASH_38,
+        GeminiModels.HELIUM,
     )
+
+    private val GEMMA_BACKUP_TAIL: List<String> = listOf(
+        GeminiModels.GEMMA_26B,
+        GeminiModels.GEMMA_31B,
+    )
+
+    /**
+     * Exact instant step-down chain on HTTP 429 / error / >5s timeout:
+     * gemini-3.5-flash-lite -> gemini-3.1-flash-lite -> gemini-3.8-flash -> gemini-helium
+     * (Gemma models are only attempted if all 4 Gemini models fail.)
+     */
+    val FALLBACK_CHAIN_429_503: List<String> = AUTO_PRIORITY_CHAIN + GEMMA_BACKUP_TAIL
 
     private val HEAVY_KEYWORDS = listOf(
         "सिद्ध करो",

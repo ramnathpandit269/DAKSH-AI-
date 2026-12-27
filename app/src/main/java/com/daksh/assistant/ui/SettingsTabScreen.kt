@@ -166,6 +166,9 @@ fun SettingsTabScreen(
     onStopOverlayService: () -> Unit,
     onClearTtsError: () -> Unit = {},
     onToggleCinematicOrbDance: (Boolean) -> Unit = {},
+    onUserTitleInputChanged: (String) -> Unit = {},
+    onSaveUserTitleClicked: () -> Unit = {},
+    onToggleWhatsAppConfirmBeforeSend: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val focusManager = LocalFocusManager.current
@@ -202,6 +205,22 @@ fun SettingsTabScreen(
                 enabled = uiState.cinematicOrbDance,
                 activePersona = activePersona,
                 onToggle = onToggleCinematicOrbDance,
+            )
+
+            UserHonorificCard(
+                value = uiState.userTitleInput,
+                activePersona = activePersona,
+                onValueChange = onUserTitleInputChanged,
+                onSaveClick = {
+                    focusManager.clearFocus()
+                    onSaveUserTitleClicked()
+                },
+            )
+
+            WhatsAppConfirmToggleCard(
+                enabled = uiState.whatsappConfirmBeforeSend,
+                activePersona = activePersona,
+                onToggle = onToggleWhatsAppConfirmBeforeSend,
             )
 
             ApiConfigPanel(
@@ -1261,12 +1280,13 @@ private fun BrainTestPanel(
                             .padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text(
-                            text = brainAction.replyHi,
-                            style = MaterialTheme.typography.bodyMedium.copy(
+                        FormattedDakshResponseText(
+                            rawText = brainAction.replyHi,
+                            textColor = TextPrimary,
+                            accentColor = EmeraldPrimary,
+                            baseStyle = MaterialTheme.typography.bodyMedium.copy(
                                 fontFamily = NotoSansDevanagariFontFamily,
                             ),
-                            color = TextPrimary,
                             modifier = Modifier.testTag("brain_reply_text"),
                         )
 
@@ -1979,3 +1999,188 @@ private fun CinematicOrbDanceToggleCard(
         )
     }
 }
+
+@Composable
+private fun UserHonorificCard(
+    value: String,
+    activePersona: PersonaConfig,
+    onValueChange: (String) -> Unit,
+    onSaveClick: () -> Unit,
+) {
+    val accent = Color(activePersona.primaryColorHex)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(InputSurface.copy(alpha = 0.78f))
+            .border(
+                width = 1.dp,
+                color = accent.copy(alpha = 0.38f),
+                shape = RoundedCornerShape(14.dp),
+            )
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+            .testTag("user_honorific_card"),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = stringResource(R.string.user_title_label),
+            style = MaterialTheme.typography.bodyMedium.copy(
+                fontFamily = NotoSansDevanagariFontFamily,
+                fontWeight = FontWeight.SemiBold,
+            ),
+            color = TextPrimary,
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                placeholder = {
+                    Text(
+                        text = stringResource(R.string.user_title_placeholder),
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = NotoSansDevanagariFontFamily,
+                        ),
+                        color = TextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = accent,
+                    unfocusedBorderColor = EmeraldSubtleBorder,
+                    focusedTextColor = TextPrimary,
+                    unfocusedTextColor = TextPrimary,
+                    cursorColor = accent,
+                    focusedContainerColor = VoidBlack.copy(alpha = 0.45f),
+                    unfocusedContainerColor = VoidBlack.copy(alpha = 0.35f),
+                ),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("user_title_input"),
+            )
+            Button(
+                onClick = onSaveClick,
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = accent,
+                    contentColor = VoidBlack,
+                ),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("save_user_title_button"),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Save,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.save_user_title_button),
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontFamily = NotoSansDevanagariFontFamily,
+                        fontWeight = FontWeight.Bold,
+                    ),
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
+        Text(
+            text = stringResource(R.string.user_title_caption),
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = NotoSansDevanagariFontFamily,
+                lineHeight = 16.sp,
+            ),
+            color = TextMuted,
+            modifier = Modifier.testTag("user_title_caption"),
+        )
+    }
+}
+
+@Composable
+private fun WhatsAppConfirmToggleCard(
+    enabled: Boolean,
+    activePersona: PersonaConfig,
+    onToggle: (Boolean) -> Unit,
+) {
+    val accent = Color(activePersona.primaryColorHex)
+    val switchDesc = stringResource(R.string.whatsapp_confirm_send_desc)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(InputSurface.copy(alpha = 0.78f))
+            .border(
+                width = 1.dp,
+                color = if (enabled) accent.copy(alpha = 0.45f) else EmeraldSubtleBorder,
+                shape = RoundedCornerShape(14.dp),
+            )
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .testTag("whatsapp_confirm_send_card"),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Shield,
+                    contentDescription = null,
+                    tint = if (enabled) accent else TextMuted,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = stringResource(R.string.whatsapp_confirm_send_label),
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontFamily = NotoSansDevanagariFontFamily,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    color = if (enabled) TextPrimary else TextSecondary,
+                )
+            }
+            Switch(
+                checked = enabled,
+                onCheckedChange = onToggle,
+                modifier = Modifier
+                    .semantics { contentDescription = switchDesc }
+                    .testTag("whatsapp_confirm_send_switch"),
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = VoidBlack,
+                    checkedTrackColor = accent,
+                    uncheckedThumbColor = TextSecondary,
+                    uncheckedTrackColor = PanelElevated,
+                    uncheckedBorderColor = EmeraldSubtleBorder,
+                ),
+            )
+        }
+        Text(
+            text = stringResource(R.string.whatsapp_confirm_send_caption),
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = NotoSansDevanagariFontFamily,
+                lineHeight = 16.sp,
+            ),
+            color = TextMuted,
+            modifier = Modifier.testTag("whatsapp_confirm_send_caption"),
+        )
+    }
+}
+

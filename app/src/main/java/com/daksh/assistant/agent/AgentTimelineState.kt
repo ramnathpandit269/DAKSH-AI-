@@ -1,5 +1,6 @@
 package com.daksh.assistant.agent
 
+import com.daksh.assistant.data.UserPrefs
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -36,7 +37,7 @@ data class AgentTimelineUiState(
     val steps: List<AgentTimelineStep> = emptyList(),
     val pendingQuestion: String? = null,
     val isBlockedSensitive: Boolean = false,
-    val activeModelBadge: String = "Gemma-26B",
+    val activeModelBadge: String = "Flash-3.5",
 )
 
 /**
@@ -104,7 +105,7 @@ object AgentTimelineStore {
 
     fun startSession(
         goal: String,
-        defaultModelBadge: String = "Gemma-26B",
+        defaultModelBadge: String = "Flash-3.5",
     ) {
         val cleanedGoal = goal.trim()
         _state.update { current ->
@@ -127,7 +128,7 @@ object AgentTimelineStore {
         narration: String,
     ) {
         val safeStep = stepNumber.coerceAtLeast(1)
-        val cleanBadge = modelBadge.trim().ifBlank { "Gemma-26B" }
+        val cleanBadge = modelBadge.trim().ifBlank { "Flash-3.5" }
         val cleanNarration = narration.trim().ifBlank { "कदम $safeStep चल रहा है..." }
         _state.update { current ->
             val updatedList = current.steps.toMutableList()
@@ -166,12 +167,12 @@ object AgentTimelineStore {
     ) {
         val cleanQuestion = question.trim().ifBlank {
             if (blockedSensitive) {
-                DakshTaskLoop.SENSITIVE_STOP_MESSAGE_HI
+                DakshTaskLoop.sensitiveStopMessage()
             } else {
-                "बॉस, आगे के लिए आपका जवाब चाहिए।"
+                "${UserPrefs.getUserTitle()}, आगे के लिए आपका जवाब चाहिए।"
             }
         }
-        val cleanBadge = modelBadge.trim().ifBlank { "Gemma-26B" }
+        val cleanBadge = modelBadge.trim().ifBlank { "Flash-3.5" }
         val stepStatus = if (blockedSensitive) {
             AgentStepStatus.BLOCKED
         } else {
@@ -272,6 +273,7 @@ object AgentTimelineStore {
             }
 
             current.copy(
+                taskPrompt = "",
                 runStatus = nextRunStatus,
                 steps = updatedList,
                 pendingQuestion = null,

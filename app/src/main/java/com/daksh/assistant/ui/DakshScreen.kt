@@ -140,6 +140,9 @@ fun DakshScreen(
     isTaskModeActive: Boolean = false,
     onClearTtsError: () -> Unit = {},
     onToggleCinematicOrbDance: (Boolean) -> Unit = {},
+    onUserTitleInputChanged: (String) -> Unit = {},
+    onSaveUserTitleClicked: () -> Unit = {},
+    onToggleWhatsAppConfirmBeforeSend: (Boolean) -> Unit = {},
     agentTimelineState: AgentTimelineUiState = AgentTimelineUiState(),
     agentInlineReplyInput: String = "",
     isAgentPromptListening: Boolean = false,
@@ -304,6 +307,9 @@ fun DakshScreen(
                             onStopOverlayService = onStopOverlayService,
                             onClearTtsError = onClearTtsError,
                             onToggleCinematicOrbDance = onToggleCinematicOrbDance,
+                            onUserTitleInputChanged = onUserTitleInputChanged,
+                            onSaveUserTitleClicked = onSaveUserTitleClicked,
+                            onToggleWhatsAppConfirmBeforeSend = onToggleWhatsAppConfirmBeforeSend,
                         )
                     }
                 }

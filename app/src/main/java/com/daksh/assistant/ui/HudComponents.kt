@@ -13,15 +13,19 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -31,7 +35,15 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.daksh.assistant.ui.theme.AmberWash
 import com.daksh.assistant.ui.theme.DangerWash
 import com.daksh.assistant.ui.theme.EmeraldBorder
@@ -231,3 +243,154 @@ fun HudMetaBadge(
             .padding(horizontal = 8.dp, vertical = 3.dp),
     )
 }
+
+private sealed interface FormattedLine {
+    data class Heading(val text: String) : FormattedLine
+    data class Bullet(val text: String) : FormattedLine
+    data class Paragraph(val text: String) : FormattedLine
+}
+
+@Composable
+fun FormattedDakshResponseText(
+    rawText: String,
+    textColor: Color,
+    accentColor: Color = NeonMint,
+    baseStyle: TextStyle = MaterialTheme.typography.bodyMedium,
+    centerPlainSingleLine: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val lines = remember(rawText) { parseFormattedLines(rawText) }
+    val hasStructuredFormatting = remember(lines) {
+        lines.any { it is FormattedLine.Heading || it is FormattedLine.Bullet } || lines.size > 1
+    }
+
+    if (!hasStructuredFormatting && centerPlainSingleLine) {
+        val singleText = (lines.firstOrNull() as? FormattedLine.Paragraph)?.text ?: rawText.trim()
+        Text(
+            text = parseInlineBold(singleText),
+            style = baseStyle,
+            color = textColor,
+            textAlign = TextAlign.Center,
+            modifier = modifier,
+        )
+        return
+    }
+
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        lines.forEach { item ->
+            when (item) {
+                is FormattedLine.Heading -> {
+                    Text(
+                        text = parseInlineBold(item.text),
+                        style = baseStyle.copy(
+                            fontWeight = FontWeight.Bold,
+                            fontSize = ((baseStyle.fontSize.value.takeIf { !it.isNaN() } ?: 15f) + 1f).sp,
+                        ),
+                        color = accentColor,
+                        textAlign = TextAlign.Start,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                is FormattedLine.Bullet -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .padding(top = 7.dp)
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(accentColor),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = parseInlineBold(item.text),
+                            style = baseStyle,
+                            color = textColor,
+                            textAlign = TextAlign.Start,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+
+                is FormattedLine.Paragraph -> {
+                    Text(
+                        text = parseInlineBold(item.text),
+                        style = baseStyle,
+                        color = textColor,
+                        textAlign = if (centerPlainSingleLine && lines.size == 1) TextAlign.Center else TextAlign.Start,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun parseFormattedLines(rawText: String): List<FormattedLine> {
+    val cleanedRaw = rawText
+        .replace(Regex("```[a-zA-Z0-9]*"), "")
+        .replace("```", "")
+        .trim()
+    if (cleanedRaw.isEmpty()) return emptyList()
+
+    val result = mutableListOf<FormattedLine>()
+    cleanedRaw.lines().forEach { rawLine ->
+        val trimmed = rawLine.trim()
+        if (trimmed.isEmpty()) return@forEach
+        when {
+            trimmed.startsWith("#") -> {
+                val heading = trimmed.trimStart('#').trim().replace("*", "")
+                if (heading.isNotEmpty()) result.add(FormattedLine.Heading(heading))
+            }
+            trimmed.startsWith("- ") || trimmed.startsWith("* ") || trimmed.startsWith("• ") -> {
+                val bullet = trimmed.drop(2).trim()
+                if (bullet.isNotEmpty()) result.add(FormattedLine.Bullet(bullet))
+            }
+            trimmed.startsWith("•") && trimmed.length > 1 -> {
+                val bullet = trimmed.drop(1).trim()
+                if (bullet.isNotEmpty()) result.add(FormattedLine.Bullet(bullet))
+            }
+            else -> {
+                result.add(FormattedLine.Paragraph(trimmed))
+            }
+        }
+    }
+    return result
+}
+
+private fun parseInlineBold(text: String): AnnotatedString {
+    val strippedCode = text.replace("`", "")
+    if (!strippedCode.contains("**")) {
+        return AnnotatedString(strippedCode.replace("*", ""))
+    }
+    return buildAnnotatedString {
+        var idx = 0
+        while (idx < strippedCode.length) {
+            val start = strippedCode.indexOf("**", idx)
+            if (start == -1) {
+                append(strippedCode.substring(idx).replace("*", ""))
+                break
+            }
+            if (start > idx) {
+                append(strippedCode.substring(idx, start).replace("*", ""))
+            }
+            val end = strippedCode.indexOf("**", start + 2)
+            if (end == -1) {
+                append(strippedCode.substring(start + 2).replace("*", ""))
+                break
+            }
+            val boldSlice = strippedCode.substring(start + 2, end).replace("*", "")
+            withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                append(boldSlice)
+            }
+            idx = end + 2
+        }
+    }
+}
+

@@ -1,0 +1,83 @@
+package com.daksh.assistant.data
+
+import android.content.Context
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+object UserPrefs {
+    private const val PREFS_NAME = "daksh_user_prefs"
+    const val KEY_USER_TITLE = "user_title"
+    const val DEFAULT_USER_TITLE = "बॉस"
+    const val KEY_WHATSAPP_CONFIRM_BEFORE_SEND = "whatsapp_confirm_before_send"
+    const val DEFAULT_WHATSAPP_CONFIRM = true
+
+    @Volatile
+    private var initialized = false
+
+    @Volatile
+    private var cachedUserTitle: String = DEFAULT_USER_TITLE
+
+    @Volatile
+    private var cachedWhatsAppConfirm: Boolean = DEFAULT_WHATSAPP_CONFIRM
+
+    private val _userTitleFlow = MutableStateFlow(DEFAULT_USER_TITLE)
+    val userTitleFlow: StateFlow<String> = _userTitleFlow.asStateFlow()
+
+    private val _whatsappConfirmFlow = MutableStateFlow(DEFAULT_WHATSAPP_CONFIRM)
+    val whatsappConfirmFlow: StateFlow<Boolean> = _whatsappConfirmFlow.asStateFlow()
+
+    fun init(context: Context) {
+        if (initialized) return
+        synchronized(this) {
+            if (initialized) return
+            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val savedTitle = prefs.getString(KEY_USER_TITLE, null)?.trim()?.takeIf { it.isNotEmpty() }
+                ?: DEFAULT_USER_TITLE
+            val savedConfirm = prefs.getBoolean(KEY_WHATSAPP_CONFIRM_BEFORE_SEND, DEFAULT_WHATSAPP_CONFIRM)
+            cachedUserTitle = savedTitle
+            cachedWhatsAppConfirm = savedConfirm
+            _userTitleFlow.value = savedTitle
+            _whatsappConfirmFlow.value = savedConfirm
+            initialized = true
+        }
+    }
+
+    fun getUserTitle(context: Context? = null): String {
+        if (!initialized && context != null) {
+            init(context)
+        }
+        return cachedUserTitle
+    }
+
+    fun saveUserTitle(context: Context, title: String): String {
+        init(context)
+        val cleanTitle = title.trim().take(24).ifBlank { DEFAULT_USER_TITLE }
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_USER_TITLE, cleanTitle)
+            .apply()
+        cachedUserTitle = cleanTitle
+        _userTitleFlow.value = cleanTitle
+        return cleanTitle
+    }
+
+    fun isWhatsAppConfirmBeforeSend(context: Context? = null): Boolean {
+        if (!initialized && context != null) {
+            init(context)
+        }
+        return cachedWhatsAppConfirm
+    }
+
+    fun setWhatsAppConfirmBeforeSend(context: Context, enabled: Boolean) {
+        init(context)
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_WHATSAPP_CONFIRM_BEFORE_SEND, enabled)
+            .apply()
+        cachedWhatsAppConfirm = enabled
+        _whatsappConfirmFlow.value = enabled
+    }
+}

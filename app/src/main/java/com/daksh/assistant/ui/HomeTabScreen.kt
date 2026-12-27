@@ -101,15 +101,15 @@ fun HomeTabScreen(
     val streamedReply = uiState.brainAction?.replyHi?.takeIf { it.isNotBlank() }
     val statusText = when {
         uiState.voiceError != null -> uiState.voiceError
-        uiState.isListening -> stringResource(R.string.home_listening_status)
+        uiState.isListening -> stringResource(R.string.home_listening_status, uiState.savedUserTitle)
         uiState.isAskingBrain && streamedReply != null -> streamedReply
-        uiState.isSpeaking -> streamedReply ?: stringResource(R.string.home_speaking_status)
+        uiState.isSpeaking -> streamedReply ?: stringResource(R.string.home_speaking_status, uiState.savedUserTitle)
         uiState.brainStatus == GeminiBrainClient.STATUS_RETRYING -> stringResource(R.string.home_retrying_status)
-        uiState.isAskingBrain -> stringResource(R.string.home_thinking_status)
+        uiState.isAskingBrain -> stringResource(R.string.home_thinking_status, uiState.savedUserTitle)
         isLiveMode -> stringResource(R.string.home_live_status)
         streamedReply != null -> streamedReply
         uiState.brainInput.isNotBlank() -> uiState.brainInput
-        else -> stringResource(R.string.home_ready_status)
+        else -> stringResource(R.string.home_ready_status, uiState.savedUserTitle)
     }
 
     val statusColor = when {
@@ -208,16 +208,17 @@ fun HomeTabScreen(
                         .verticalScroll(rememberScrollState()),
                     contentAlignment = Alignment.TopCenter,
                 ) {
-                    Text(
-                        text = statusText,
-                        style = MaterialTheme.typography.bodyLarge.copy(
+                    FormattedDakshResponseText(
+                        rawText = statusText,
+                        textColor = statusColor,
+                        accentColor = Color(activePersona.primaryColorHex),
+                        baseStyle = MaterialTheme.typography.bodyLarge.copy(
                             fontFamily = NotoSansDevanagariFontFamily,
                             fontWeight = FontWeight.Medium,
                             fontSize = 17.sp,
                             lineHeight = 25.sp,
                         ),
-                        color = statusColor,
-                        textAlign = TextAlign.Center,
+                        centerPlainSingleLine = true,
                         modifier = Modifier
                             .padding(horizontal = 12.dp)
                             .testTag("home_status_text"),

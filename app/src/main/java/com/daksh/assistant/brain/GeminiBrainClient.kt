@@ -1,15 +1,16 @@
 package com.daksh.assistant.brain
 
 import android.util.Base64
+import com.daksh.assistant.actions.LocalCommandParser
 import com.daksh.assistant.actions.PendingTaskState
 import com.daksh.assistant.data.GeminiModels
 import com.daksh.assistant.data.PersonaConfig
 import com.daksh.assistant.data.PersonaRegistry
 import com.daksh.assistant.data.SecurePrefsManager
+import com.daksh.assistant.data.UserPrefs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -59,11 +60,12 @@ class GeminiBrainClient(
         onResult: (DakshAction) -> Unit,
     ) {
         val cleanedInput = userText.trim()
+        val userTitle = UserPrefs.getUserTitle()
         if (cleanedInput.isEmpty()) {
             emitResult(
                 onResult,
                 DakshAction(
-                    replyHi = "बॉस, कृपया कुछ लिखें ताकि मैं आपकी मदद कर सकूँ।",
+                    replyHi = "$userTitle, कृपया कुछ लिखें ताकि मैं आपकी मदद कर सकूँ।",
                     action = ACTION_REPLY_ONLY,
                     target = "",
                     needsConfirm = false,
@@ -72,12 +74,13 @@ class GeminiBrainClient(
             return
         }
 
+        val offlineIdentityReply = LocalCommandParser.parseOfflineIdentityFallback(cleanedInput, userTitle)?.replyHi
         val apiKey = prefsManager.getApiKey().trim()
         if (apiKey.isEmpty()) {
             emitResult(
                 onResult,
                 DakshAction(
-                    replyHi = OFFLINE_FRIENDLY_REPLY_HI,
+                    replyHi = offlineIdentityReply ?: OFFLINE_FRIENDLY_REPLY_HI,
                     action = ACTION_REPLY_ONLY,
                     target = "",
                     needsConfirm = false,
@@ -102,6 +105,7 @@ class GeminiBrainClient(
             apiKey = apiKey,
             models = models,
             payloadJson = payload,
+            fallbackReplyHi = offlineIdentityReply ?: OFFLINE_FRIENDLY_REPLY_HI,
             onStatus = onStatus,
             onStreamReply = onStreamReply,
             onSentenceChunk = onSentenceChunk,
@@ -115,11 +119,12 @@ class GeminiBrainClient(
         onStatus: (String) -> Unit,
         onResult: (DakshAction) -> Unit,
     ) {
+        val userTitle = UserPrefs.getUserTitle()
         if (jpegBytes.isEmpty()) {
             emitResult(
                 onResult,
                 DakshAction(
-                    replyHi = "बॉस, फ़ोटो कैप्चर नहीं हो पाई। कृपया दोबारा कोशिश करें।",
+                    replyHi = "$userTitle, फ़ोटो कैप्चर नहीं हो पाई। कृपया दोबारा कोशिश करें।",
                     action = ACTION_REPLY_ONLY,
                     target = "",
                     needsConfirm = false,
@@ -161,8 +166,9 @@ class GeminiBrainClient(
         val apiKey = prefsManager.getApiKey().trim()
         if (apiKey.isEmpty()) return@withContext null
 
+        val userTitle = UserPrefs.getUserTitle()
         val systemInstructionText =
-            "You are drafting a 1-line personal reply on behalf of the user (Boss) for an incoming $appLabel message. " +
+            "You are drafting a 1-line personal reply on behalf of the user ($userTitle) for an incoming $appLabel message. " +
                 "Write ONLY 1 natural, polite, concise reply in Hindi or Hinglish matching the message tone (max 1-2 short sentences, no quotes, no prefix). " +
                 "STRICT SECURITY RULE: NEVER reveal, share, guess, or mention any OTP, PIN, password, CVV, bank detail, or confirm/approve any money transfer or payment. " +
                 "If the message asks for an OTP, PIN, password, or payment confirmation, politely decline and say you will check personally later."
@@ -184,42 +190,19 @@ class GeminiBrainClient(
         )
         var draftedReply: String? = null
 
-        for ((index, model) in models.withIndex()) {
-            val hasNext = index < models.lastIndex
-            var sameModel503Retried = false
-            while (true) {
-                when (val attempt = executePlainTextWithThinkingFallback(apiKey, model, basePayload)) {
-                    is RawAttemptResult.Success -> {
-                        draftedReply = sanitizeDraftReply(attempt.text)
-                        break
-                    }
-
-                    is RawAttemptResult.RateLimited -> {
-                        if (hasNext) {
-                            val backoffMs = BACKOFF_DELAYS_MS.getOrElse(index) { LAST_BACKOFF_MS }
-                            delay(backoffMs)
-                        }
-                        break
-                    }
-
-                    is RawAttemptResult.ServiceUnavailable -> {
-                        if (!sameModel503Retried) {
-                            sameModel503Retried = true
-                            delay(BACKOFF_DELAYS_MS[0])
-                            continue
-                        }
-                        if (hasNext) {
-                            delay(BACKOFF_DELAYS_MS.getOrElse(index) { LAST_BACKOFF_MS })
-                        }
-                        break
-                    }
-
-                    is RawAttemptResult.Timeout,
-                    is RawAttemptResult.FallbackableHttpError,
-                    -> break
-
-                    is RawAttemptResult.FatalError -> return@withContext null
+        for (model in models) {
+            when (val attempt = executePlainTextWithThinkingFallback(apiKey, model, basePayload)) {
+                is RawAttemptResult.Success -> {
+                    draftedReply = sanitizeDraftReply(attempt.text)
                 }
+
+                is RawAttemptResult.RateLimited,
+                is RawAttemptResult.ServiceUnavailable,
+                is RawAttemptResult.Timeout,
+                is RawAttemptResult.FallbackableHttpError,
+                -> Unit // Immediate fallback to next model
+
+                is RawAttemptResult.FatalError -> return@withContext null
             }
             if (!draftedReply.isNullOrBlank()) break
         }
@@ -254,56 +237,28 @@ class GeminiBrainClient(
         var usedModel = ""
         for ((index, model) in models.withIndex()) {
             val hasNext = index < models.lastIndex
-            var sameModel503Retried = false
-            var fatalAuthError = false
-            while (true) {
-                when (val attempt = executeRawModelWithThinkingFallback(apiKey, model, basePayload)) {
-                    is RawAttemptResult.Success -> {
-                        rawOutput = attempt.text
-                        usedModel = model
-                        break
-                    }
+            when (val attempt = executeRawModelWithThinkingFallback(apiKey, model, basePayload)) {
+                is RawAttemptResult.Success -> {
+                    rawOutput = attempt.text
+                    usedModel = model
+                    break
+                }
 
-                    is RawAttemptResult.RateLimited -> {
-                        if (hasNext) {
-                            val backoffMs = BACKOFF_DELAYS_MS.getOrElse(index) { LAST_BACKOFF_MS }
-                            emitStatus(onStatus, STATUS_RETRYING)
-                            delay(backoffMs)
-                        }
-                        break
-                    }
-
-                    is RawAttemptResult.ServiceUnavailable -> {
-                        if (!sameModel503Retried) {
-                            sameModel503Retried = true
-                            emitStatus(onStatus, STATUS_RETRYING)
-                            delay(BACKOFF_DELAYS_MS[0])
-                            continue
-                        }
-                        if (hasNext) {
-                            emitStatus(onStatus, STATUS_RETRYING)
-                            delay(BACKOFF_DELAYS_MS.getOrElse(index) { LAST_BACKOFF_MS })
-                        }
-                        break
-                    }
-
-                    is RawAttemptResult.Timeout,
-                    is RawAttemptResult.FallbackableHttpError,
-                    -> {
-                        if (hasNext) {
-                            emitStatus(onStatus, STATUS_RETRYING)
-                        }
-                        break
-                    }
-
-                    is RawAttemptResult.FatalError -> {
-                        rawOutput = null
-                        fatalAuthError = true
-                        break
+                is RawAttemptResult.RateLimited,
+                is RawAttemptResult.ServiceUnavailable,
+                is RawAttemptResult.Timeout,
+                is RawAttemptResult.FallbackableHttpError,
+                -> {
+                    if (hasNext) {
+                        emitStatus(onStatus, STATUS_RETRYING)
                     }
                 }
+
+                is RawAttemptResult.FatalError -> {
+                    rawOutput = null
+                    break
+                }
             }
-            if (rawOutput != null || fatalAuthError) break
         }
         if (usedModel.isNotBlank()) {
             withContext(Dispatchers.Main) {
@@ -325,84 +280,32 @@ class GeminiBrainClient(
 
         for ((index, model) in models.withIndex()) {
             val hasNext = index < models.lastIndex
-            var sameModel503Retried = false
-            var shouldBreakModels = false
+            when (val attempt = executeModelRequestWithThinkingFallback(apiKey, model, payloadJson)) {
+                is AttemptResult.Success -> {
+                    finalAction = attempt.action
+                    break
+                }
 
-            while (true) {
-                when (val attempt = executeModelRequestWithThinkingFallback(apiKey, model, payloadJson)) {
-                    is AttemptResult.Success -> {
-                        finalAction = attempt.action
-                        shouldBreakModels = true
-                        break
-                    }
-
-                    is AttemptResult.RateLimited -> {
-                        if (hasNext) {
-                            val backoffMs = BACKOFF_DELAYS_MS.getOrElse(index) { LAST_BACKOFF_MS }
-                            emitStatus(onStatus, STATUS_RETRYING)
-                            delay(backoffMs)
-                        } else {
-                            finalAction = DakshAction(
-                                replyHi = OFFLINE_FRIENDLY_REPLY_HI,
-                                action = ACTION_REPLY_ONLY,
-                                target = "",
-                                needsConfirm = false,
-                            )
-                        }
-                        break
-                    }
-
-                    is AttemptResult.ServiceUnavailable -> {
-                        if (!sameModel503Retried) {
-                            sameModel503Retried = true
-                            emitStatus(onStatus, STATUS_RETRYING)
-                            delay(BACKOFF_DELAYS_MS[0])
-                            continue
-                        }
-                        if (hasNext) {
-                            val backoffMs = BACKOFF_DELAYS_MS.getOrElse(index) { LAST_BACKOFF_MS }
-                            emitStatus(onStatus, STATUS_RETRYING)
-                            delay(backoffMs)
-                        } else {
-                            finalAction = DakshAction(
-                                replyHi = OFFLINE_FRIENDLY_REPLY_HI,
-                                action = ACTION_REPLY_ONLY,
-                                target = "",
-                                needsConfirm = false,
-                            )
-                        }
-                        break
-                    }
-
-                    is AttemptResult.Timeout,
-                    is AttemptResult.FallbackableHttpError,
-                    -> {
-                        if (hasNext) {
-                            emitStatus(onStatus, STATUS_RETRYING)
-                        } else {
-                            finalAction = DakshAction(
-                                replyHi = OFFLINE_FRIENDLY_REPLY_HI,
-                                action = ACTION_REPLY_ONLY,
-                                target = "",
-                                needsConfirm = false,
-                            )
-                        }
-                        break
-                    }
-
-                    is AttemptResult.FatalError -> {
-                        finalAction = DakshAction(
-                            replyHi = attempt.messageHi,
-                            action = ACTION_REPLY_ONLY,
-                            target = "",
-                            needsConfirm = false,
-                        )
-                        shouldBreakModels = true
-                        break
+                is AttemptResult.RateLimited,
+                is AttemptResult.ServiceUnavailable,
+                is AttemptResult.Timeout,
+                is AttemptResult.FallbackableHttpError,
+                -> {
+                    if (hasNext) {
+                        emitStatus(onStatus, STATUS_RETRYING)
                     }
                 }
+
+                is AttemptResult.FatalError -> {
+                    finalAction = DakshAction(
+                        replyHi = attempt.messageHi,
+                        action = ACTION_REPLY_ONLY,
+                        target = "",
+                        needsConfirm = false,
+                    )
+                    break
+                }
             }
-            if (shouldBreakModels) break
         }
 
         emitResult(
@@ -643,9 +546,10 @@ class GeminiBrainClient(
         null
     }
 
-    private fun buildOnlineRouterSystemInstruction(persona: PersonaConfig): String =
-        "You are ${persona.hindiName} (${persona.codeName}), an intelligent Hindi/Hinglish voice AI assistant created by Akshay Kumar Prajapati. " +
-            "Personality: ${persona.styleBadge} (${persona.styleSubtitle}). Pace: ${persona.replyPaceHint} Address user warmly as \"बॉस\" or \"सर\". " +
+    private fun buildOnlineRouterSystemInstruction(persona: PersonaConfig): String {
+        val userTitle = UserPrefs.getUserTitle()
+        return "You are ${persona.hindiName} (${persona.codeName}), an intelligent Hindi/Hinglish voice AI assistant named दक्ष (Daksh) created by अक्षय कुमार (Akshay Kumar) to help with coding, studying, and completing mobile smart tasks quickly. " +
+            "Personality: ${persona.styleBadge} (${persona.styleSubtitle}). Pace: ${persona.replyPaceHint} Address user respectfully and warmly as \"$userTitle\". " +
             "Classify the user's utterance and extract structured intent parameters in STRICT RAW JSON (no markdown fences). " +
             "JSON schema (all keys required):\n" +
             "{\n" +
@@ -653,20 +557,21 @@ class GeminiBrainClient(
             "  \"contact\": \"extracted contact name or empty string\",\n" +
             "  \"phone\": \"digits only if user spoke a phone number, else empty string\",\n" +
             "  \"message\": \"clean natural Hindi/Hinglish WhatsApp message written like a real human (NEVER include command words like 'खोलो और पापा जी को', 'मैसेज करो', 'के लिए', or 'बोल दो')\",\n" +
-            "  \"query\": \"clean search keywords ONLY (NO filler words like 'यूट्यूब खोलो', 'सर्च करो', 'चालू कर दो', 'चलाओ', 'ओके', 'प्लीज')\",\n" +
+            "  \"query\": \"clean search keywords ONLY (NO filler words like 'यूट्यूब खोलो', 'सर्च करो', 'चालू कर दो', 'चलाओ', 'चैनल', 'लेटेस्ट', 'ओके', 'प्लीज')\",\n" +
             "  \"autoplay\": true,\n" +
             "  \"app\": \"target app name if applicable, else empty string\",\n" +
-            "  \"say\": \"ONE fresh, natural, persona-appropriate Hindi line generated dynamically right now (NEVER repeat generic robotic templates)\"\n" +
+            "  \"say\": \"ONE fresh, natural, persona-appropriate Hindi line addressing $userTitle (NEVER repeat generic robotic templates)\"\n" +
             "}\n" +
             "ROUTING RULES:\n" +
             "- whatsapp_send: User wants to send a WhatsApp message (e.g. 'पापा जी को व्हाट्सएप पे बोलो खाना खा लीजिए', 'Mummy ko msg karo dawai le le'). Compose a polite human message in \"message\" and clean name in \"contact\" (or digits in \"phone\").\n" +
-            "- provide_number: ONLY when ACTIVE PENDING CONTEXT exists AND user actually speaks a phone number or clarifies the missing contact name (or cancels). NEVER use provide_number for greetings ('हेलो', 'हाय', 'माया', 'दक्ष') or general questions ('तुम क्या कर सकती हो', 'भारत के प्रधानमंत्री कौन हैं') or unrelated commands — classify those as \"chat\" or their true intent!\n" +
-            "- youtube_play: Songs, videos, movies, bhajans, YouTube search/play. Put ONLY clean song/video keywords in \"query\", and set \"autoplay\": true if user wants to play/listen/watch.\n" +
+            "- provide_number: ONLY when ACTIVE PENDING CONTEXT exists AND user actually speaks a phone number or clarifies the missing contact name (or cancels). NEVER use provide_number for greetings or general questions or identity questions — classify those as \"chat\"!\n" +
+            "- youtube_play: Songs, videos, movies, bhajans, YouTube channel latest video, YouTube search/play. Put ONLY clean song/video/channel keywords in \"query\", and set \"autoplay\": true if user wants to play/listen/watch/latest video.\n" +
             "- call: Phone call to a contact name or number.\n" +
             "- chrome_search: Web search or opening a website in Chrome.\n" +
             "- open_app: Opening a single installed app (Instagram, Camera, Settings, Gallery, Maps, etc.). Put app name in \"app\".\n" +
             "- task: Multi-step UI automation, cross-app tasks (Gemini -> AI Studio copy/paste, shopping on Meesho/Flipkart/Amazon, scrolling/clicking on screen), or hardware toggles (torch, volume, alarm, timer, notification reading).\n" +
-            "- chat: Greetings, personal chat, knowledge/study/GK/science/math questions, or capabilities questions. For simple greetings write a warm lively persona reply in \"say\"."
+            "- chat: Greetings, personal chat, identity/creator/purpose questions ('किसने बनाया', 'क्यों बनाया', 'तुम्हारे मालिक कौन हैं', 'क्या कर सकते हो'), knowledge/study/GK/science/math/coding questions."
+    }
 
     internal fun parseOnlineCommandDecision(rawText: String): OnlineCommandDecision? {
         val obj = parseJsonObjectFromText(rawText) ?: return null
@@ -733,10 +638,10 @@ class GeminiBrainClient(
 
         val basePayload = basePayloadObj.toString()
         val models = SmartModelRouter.planTaskModels(
-            savedModel = if (strictHighQuota) GeminiModels.AUTO else GeminiModels.AUTO,
+            savedModel = prefsManager.getSelectedModel(),
             kind = routeKind,
             escalationLevel = escalationLevel,
-            strictHighQuota = true,
+            strictHighQuota = strictHighQuota,
         )
 
         for (model in models) {
@@ -831,6 +736,7 @@ class GeminiBrainClient(
         apiKey: String,
         models: List<String>,
         payloadJson: String,
+        fallbackReplyHi: String = OFFLINE_FRIENDLY_REPLY_HI,
         onStatus: (String) -> Unit,
         onStreamReply: ((String) -> Unit)?,
         onSentenceChunk: ((sentence: String, isFirstSentence: Boolean) -> Unit)?,
@@ -841,97 +747,49 @@ class GeminiBrainClient(
 
         for ((index, model) in models.withIndex()) {
             val hasNext = index < models.lastIndex
-            var sameModel503Retried = false
-            var shouldBreakModels = false
+            val attempt = executeStreamingWithThinkingFallback(
+                apiKey = apiKey,
+                model = model,
+                basePayloadJson = payloadJson,
+                onStreamReply = onStreamReply,
+                onSentenceChunk = onSentenceChunk,
+            )
+            when (attempt) {
+                is AttemptResult.Success -> {
+                    finalAction = attempt.action
+                    break
+                }
 
-            while (true) {
-                val attempt = executeStreamingWithThinkingFallback(
-                    apiKey = apiKey,
-                    model = model,
-                    basePayloadJson = payloadJson,
-                    onStreamReply = onStreamReply,
-                    onSentenceChunk = onSentenceChunk,
-                )
-                when (attempt) {
-                    is AttemptResult.Success -> {
-                        finalAction = attempt.action
-                        shouldBreakModels = true
-                        break
-                    }
-
-                    is AttemptResult.RateLimited -> {
-                        if (hasNext) {
-                            val backoffMs = BACKOFF_DELAYS_MS.getOrElse(index) { LAST_BACKOFF_MS }
-                            emitStatus(onStatus, STATUS_RETRYING)
-                            delay(backoffMs)
-                        } else {
-                            finalAction = DakshAction(
-                                replyHi = OFFLINE_FRIENDLY_REPLY_HI,
-                                action = ACTION_REPLY_ONLY,
-                                target = "",
-                                needsConfirm = false,
-                            )
-                        }
-                        break
-                    }
-
-                    is AttemptResult.ServiceUnavailable -> {
-                        if (!sameModel503Retried) {
-                            sameModel503Retried = true
-                            emitStatus(onStatus, STATUS_RETRYING)
-                            delay(BACKOFF_DELAYS_MS[0])
-                            continue
-                        }
-                        if (hasNext) {
-                            val backoffMs = BACKOFF_DELAYS_MS.getOrElse(index) { LAST_BACKOFF_MS }
-                            emitStatus(onStatus, STATUS_RETRYING)
-                            delay(backoffMs)
-                        } else {
-                            finalAction = DakshAction(
-                                replyHi = OFFLINE_FRIENDLY_REPLY_HI,
-                                action = ACTION_REPLY_ONLY,
-                                target = "",
-                                needsConfirm = false,
-                            )
-                        }
-                        break
-                    }
-
-                    is AttemptResult.Timeout,
-                    is AttemptResult.FallbackableHttpError,
-                    -> {
-                        if (hasNext) {
-                            emitStatus(onStatus, STATUS_RETRYING)
-                        } else {
-                            finalAction = DakshAction(
-                                replyHi = OFFLINE_FRIENDLY_REPLY_HI,
-                                action = ACTION_REPLY_ONLY,
-                                target = "",
-                                needsConfirm = false,
-                            )
-                        }
-                        break
-                    }
-
-                    is AttemptResult.FatalError -> {
-                        finalAction = DakshAction(
-                            replyHi = attempt.messageHi,
-                            action = ACTION_REPLY_ONLY,
-                            target = "",
-                            needsConfirm = false,
-                        )
-                        shouldBreakModels = true
-                        break
+                is AttemptResult.RateLimited,
+                is AttemptResult.ServiceUnavailable,
+                is AttemptResult.Timeout,
+                is AttemptResult.FallbackableHttpError,
+                -> {
+                    if (hasNext) {
+                        emitStatus(onStatus, STATUS_RETRYING)
                     }
                 }
+
+                is AttemptResult.FatalError -> {
+                    finalAction = DakshAction(
+                        replyHi = if (fallbackReplyHi != OFFLINE_FRIENDLY_REPLY_HI) {
+                            fallbackReplyHi
+                        } else {
+                            attempt.messageHi
+                        },
+                        action = ACTION_REPLY_ONLY,
+                        target = "",
+                        needsConfirm = false,
+                    )
+                    break
+                }
             }
-            if (shouldBreakModels) break
         }
 
         emitResult(
             onResult,
             finalAction ?: DakshAction(
-                replyHi = OFFLINE_FRIENDLY_REPLY_HI,
+                replyHi = fallbackReplyHi,
                 action = ACTION_REPLY_ONLY,
                 target = "",
                 needsConfirm = false,
@@ -1017,7 +875,7 @@ class GeminiBrainClient(
                 }
 
                 val source = response.body?.source()
-                    ?: return@withContext AttemptResult.FatalError(null, OFFLINE_FRIENDLY_REPLY_HI)
+                    ?: return@withContext AttemptResult.Timeout
                 val rawAccumulated = StringBuilder()
                 var lastStreamedReply = ""
                 var emittedSentenceOffset = 0
@@ -1071,17 +929,11 @@ class GeminiBrainClient(
 
                 val fullRaw = rawAccumulated.toString()
                 if (fullRaw.isBlank()) {
-                    return@withContext AttemptResult.FatalError(null, OFFLINE_FRIENDLY_REPLY_HI)
+                    return@withContext AttemptResult.Timeout
                 }
 
-                val parsedAction = parseDakshAction(fullRaw).let { parsed ->
-                    if (parsed.action == ACTION_REPLY_ONLY) {
-                        parsed.copy(replyHi = sanitizeForTts(parsed.replyHi))
-                    } else {
-                        parsed
-                    }
-                }
-                // Flush any remaining unspoken trailing clause for REPLY_ONLY streams
+                val parsedAction = parseDakshAction(fullRaw)
+                // Flush any remaining unspoken trailing slice for REPLY_ONLY streams (clean TTS only, UI keeps markdown)
                 if (onSentenceChunk != null &&
                     parsedAction.action == ACTION_REPLY_ONLY &&
                     !parsedAction.needsConfirm &&
@@ -1099,27 +951,13 @@ class GeminiBrainClient(
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: SocketTimeoutException) {
-            if (anyTextReceived) {
-                AttemptResult.FatalError(null, OFFLINE_FRIENDLY_REPLY_HI)
-            } else {
-                AttemptResult.Timeout
-            }
+            AttemptResult.Timeout
         } catch (_: InterruptedIOException) {
-            if (anyTextReceived) {
-                AttemptResult.FatalError(null, OFFLINE_FRIENDLY_REPLY_HI)
-            } else {
-                AttemptResult.Timeout
-            }
+            AttemptResult.Timeout
         } catch (_: IOException) {
-            AttemptResult.FatalError(
-                errorCode = null,
-                messageHi = OFFLINE_FRIENDLY_REPLY_HI,
-            )
+            AttemptResult.Timeout
         } catch (_: Exception) {
-            AttemptResult.FatalError(
-                errorCode = null,
-                messageHi = OFFLINE_FRIENDLY_REPLY_HI,
-            )
+            if (anyTextReceived) AttemptResult.Timeout else AttemptResult.FallbackableHttpError(-1)
         }
     }
 
@@ -1200,15 +1038,9 @@ class GeminiBrainClient(
         } catch (_: InterruptedIOException) {
             AttemptResult.Timeout
         } catch (_: IOException) {
-            AttemptResult.FatalError(
-                errorCode = null,
-                messageHi = OFFLINE_FRIENDLY_REPLY_HI,
-            )
+            AttemptResult.Timeout
         } catch (_: Exception) {
-            AttemptResult.FatalError(
-                errorCode = null,
-                messageHi = OFFLINE_FRIENDLY_REPLY_HI,
-            )
+            AttemptResult.FallbackableHttpError(-1)
         }
     }
 
@@ -1306,9 +1138,9 @@ class GeminiBrainClient(
         } catch (_: InterruptedIOException) {
             RawAttemptResult.Timeout
         } catch (_: IOException) {
-            RawAttemptResult.FatalError
+            RawAttemptResult.Timeout
         } catch (_: Exception) {
-            RawAttemptResult.FatalError
+            RawAttemptResult.FallbackableHttpError(-1)
         }
     }
 
@@ -1406,9 +1238,10 @@ class GeminiBrainClient(
     }
 
     internal fun parseDakshAction(rawText: String): DakshAction {
+        val userTitle = UserPrefs.getUserTitle()
         val stripped = stripCodeFences(rawText)
         val jsonCandidate = extractJsonObject(stripped) ?: return DakshAction(
-            replyHi = stripped.ifBlank { "बॉस, उत्तर खाली प्राप्त हुआ।" },
+            replyHi = stripped.ifBlank { "$userTitle, उत्तर खाली प्राप्त हुआ।" },
             action = ACTION_REPLY_ONLY,
             target = "",
             needsConfirm = false,
@@ -1418,7 +1251,7 @@ class GeminiBrainClient(
             val obj = JSONObject(jsonCandidate)
             val replyHi = obj.optString("reply_hi", "")
                 .trim()
-                .ifBlank { "जी बॉस, समझ गया।" }
+                .ifBlank { "जी $userTitle, समझ गया।" }
             val rawAction = obj.optString("action", ACTION_REPLY_ONLY)
                 .trim()
                 .uppercase()
@@ -1434,7 +1267,7 @@ class GeminiBrainClient(
             )
         } catch (_: Exception) {
             DakshAction(
-                replyHi = stripped.take(240).ifBlank { "बॉस, उत्तर पढ़ने में दिक्कत हुई।" },
+                replyHi = stripped.take(240).ifBlank { "$userTitle, उत्तर पढ़ने में दिक्कत हुई।" },
                 action = ACTION_REPLY_ONLY,
                 target = "",
                 needsConfirm = false,
@@ -1567,6 +1400,15 @@ class GeminiBrainClient(
         var i = fromIndex
         while (i < text.length) {
             val c = text[i]
+            if (c == '\n') {
+                val end = i + 1
+                val slice = text.substring(fromIndex, i).trim()
+                if (slice.count { it.isLetterOrDigit() } >= 2) {
+                    return end
+                }
+                i = end
+                continue
+            }
             if (c == '।' || c == '?' || c == '!') {
                 var end = i + 1
                 while (end < text.length && (text[end] == '।' || text[end] == '?' || text[end] == '!')) {
@@ -1710,23 +1552,23 @@ class GeminiBrainClient(
             "provide_number",
         )
 
-        const val GEMMA_4_HELPER_MODEL = GeminiModels.GEMMA_26B
+        const val GEMMA_4_HELPER_MODEL = GeminiModels.FLASH_LITE
 
         private val GEMMA_4_FALLBACK_MODELS = listOf(
-            GeminiModels.GEMMA_31B,
-            GeminiModels.GEMMA_26B,
+            GeminiModels.FLASH_31,
+            GeminiModels.FLASH_38,
+            GeminiModels.HELIUM,
         )
         private val VISION_MODELS = listOf(
             GeminiModels.FLASH_38,
+            GeminiModels.FLASH_LITE,
+            GeminiModels.FLASH_31,
+            GeminiModels.HELIUM,
             GeminiModels.GEMMA_31B,
             GeminiModels.GEMMA_26B,
-            GeminiModels.FLASH_LITE,
         )
         private const val DEFAULT_VISION_PROMPT =
             "सामने क्या दिख रहा है? संक्षेप में हिंदी में बताओ।"
-
-        private val BACKOFF_DELAYS_MS = longArrayOf(1500L, 3000L)
-        private const val LAST_BACKOFF_MS = 3000L
 
         private const val HTTP_BAD_REQUEST = 400
         private const val HTTP_UNAUTHORIZED = 401
@@ -1748,13 +1590,15 @@ class GeminiBrainClient(
         internal fun sanitizeForTts(raw: String): String {
             if (raw.isBlank()) return ""
             return raw
+                .replace(Regex("\\[([^\\]]+)]\\([^)]+\\)"), "$1")
                 .replace(Regex("```[a-zA-Z0-9]*"), " ")
                 .replace("`", "")
                 .replace(Regex("\\*+"), "")
                 .replace(Regex("(?m)^\\s*#+\\s*"), "")
                 .replace("#", "")
-                .replace(Regex("(?m)^\\s*[-•*]\\s+"), "")
+                .replace(Regex("(?m)^\\s*[-•*>~]+\\s+"), "")
                 .replace("•", " ")
+                .replace("~", " ")
                 // Strip emojis & pictographic symbols so TTS never reads symbol names aloud
                 .replace(Regex("[\\p{So}\\p{Cs}]+"), "")
                 .replace(Regex("\\.{3,}"), "।")
@@ -1764,27 +1608,25 @@ class GeminiBrainClient(
 
         private fun buildSystemInstruction(
             persona: PersonaConfig = PersonaRegistry.getActivePersona(),
+            userTitle: String = UserPrefs.getUserTitle(),
         ): String =
-            "You are ${persona.hindiName} (${persona.codeName}), a loyal, intelligent Hindi AI assistant created by Akshay Kumar Prajapati. " +
+            "You are ${persona.hindiName} (${persona.codeName}), an intelligent Hindi/Hinglish personal AI assistant named दक्ष (Daksh), created by अक्षय कुमार (Akshay Kumar) to help with coding, studying, and fast mobile smart automation. " +
                 "Your personality style is ${persona.styleBadge} (${persona.styleSubtitle}). " +
                 "Speed profile: ${persona.replyPaceHint} " +
-                "Always address the user as \"बॉस\" or \"सर\". " +
+                "Always address the user warmly as \"$userTitle\". " +
                 "FOLLOW THIS STRICT DUAL-MODE RESPONSE RULE: " +
                 "1) ACTION MODE (device tasks, opening/switching apps, WhatsApp/SMS, YouTube play, calling, scrolling, clicking, camera vision, confirmation): " +
-                "Keep reply_hi strictly ONE short line (max 8 to 10 words), e.g., \"भेज दिया बॉस।\" or \"Chrome खोल दिया।\" — ZERO extra explanation. " +
-                "2) KNOWLEDGE / QUESTION MODE (action=\"REPLY_ONLY\" — any question, topic, study doubt, \"क्या है\", \"क्यों\", \"कैसे\", \"बताओ\", \"समझाओ\", math/science/GK/tech): " +
-                "Answer richly and thoroughly like Gemini (target about 120 to 180 words, roughly 25 to 35 seconds of natural spoken Hindi). " +
-                "Flow naturally in smooth spoken prose: first give a direct clear answer, then explain how and why it works with key facts or formula, and end with 1 practical real-life example or quick tip. " +
-                "NEVER cut off mid-thought or end with \"...\". " +
-                "TTS-CLEAN PROSE ONLY: NO markdown symbols (*, **, #, -, ```), NO emojis, NO bullet punctuation — write smooth natural Hindi sentences separated by \"।\" so Text-to-Speech sounds fluent and never stutters. " +
+                "Keep reply_hi strictly ONE short line (max 8 to 10 words), e.g., \"भेज दिया $userTitle।\" or \"Chrome खोल दिया।\" — ZERO extra explanation. " +
+                "2) KNOWLEDGE / QUESTION MODE (action=\"REPLY_ONLY\" — any question, topic, coding, study doubt, \"क्या है\", \"क्यों\", \"कैसे\", \"बताओ\", \"समझाओ\", identity/creator questions): " +
+                "Answer clearly and cleanly using short markdown headings (`## शीर्षक`) and crisp bullet points (`- ...`) so the answer looks neat and easy to scan in the UI (avoid messy `*` lists or raw HTML). Target 110–170 words in natural Hindi/Hinglish, ending cleanly without cutting off. " +
                 "If an app is currently open on screen or the user asks multi-step browser/shopping/UI/clipboard tasks (e.g. open app/Chrome/Gemini and search, browse, copy/paste, click, scroll, check price/websites), return action=\"APP_TASK\" (use target=\"\" if the app is already open, or the app name to open first). " +
-                "Respond ONLY in raw JSON with no markdown code fences or extra text, strictly keeping reply_hi as the FIRST key: " +
+                "Respond ONLY in raw JSON with no markdown code fences around the JSON, strictly keeping reply_hi as the FIRST key: " +
                 "{\"reply_hi\":\"...\",\"action\":\"REPLY_ONLY|CALL|MAPS|CHROME|CAMERA_VISION|APP_TASK|ASK_CONFIRM\",\"target\":\"...\",\"needs_confirm\":false}"
 
         private fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .writeTimeout(12, TimeUnit.SECONDS)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .writeTimeout(5, TimeUnit.SECONDS)
             .build()
     }
 }

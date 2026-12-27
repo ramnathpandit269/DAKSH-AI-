@@ -47,6 +47,7 @@ import com.daksh.assistant.brain.SmartModelRouter
 import com.daksh.assistant.data.PersonaConfig
 import com.daksh.assistant.data.PersonaRegistry
 import com.daksh.assistant.data.SecurePrefsManager
+import com.daksh.assistant.data.UserPrefs
 import com.daksh.assistant.memory.TaskMemoryStore
 import com.daksh.assistant.notifications.DakshNotificationListener
 import com.daksh.assistant.notifications.PersonalNotificationAnnouncer
@@ -336,7 +337,7 @@ class FloatingDakshService : Service() {
                 val goal = intent.getStringExtra(EXTRA_TASK_GOAL).orEmpty()
                 val app = intent.getStringExtra(EXTRA_TASK_APP).orEmpty()
                 val say = intent.getStringExtra(EXTRA_TASK_SAY).orEmpty()
-                val strictHighQuota = intent.getBooleanExtra(EXTRA_STRICT_HIGH_QUOTA, true)
+                val strictHighQuota = intent.getBooleanExtra(EXTRA_STRICT_HIGH_QUOTA, false)
                 val startStep = intent.getIntExtra(EXTRA_START_STEP, 1)
                 if (goal.isNotBlank()) {
                     mainHandler.post {
@@ -816,7 +817,7 @@ class FloatingDakshService : Service() {
         ) {
             isFollowUpSessionActive = false
             orbView?.setMode(OrbMode.ERROR)
-            voiceEngine.speakFinal(getString(R.string.mic_permission_denied)) {
+            voiceEngine.speakFinal(getString(R.string.mic_permission_denied, UserPrefs.getUserTitle(this))) {
                 collapseToBubble(keepGlow = false)
             }
             return
@@ -887,6 +888,7 @@ class FloatingDakshService : Service() {
                 }
 
                 val screenHint = captureExternalScreenHint()
+                voiceEngine.speakThinkingFillerNow()
                 activeAskJob = serviceScope.launch {
                     try {
                         val pendingHint = PendingTaskManager.getActive()
@@ -930,7 +932,7 @@ class FloatingDakshService : Service() {
                                 if (pending != null) {
                                     if (PendingTaskManager.looksLikeCancel(transcript)) {
                                         PendingTaskManager.clear()
-                                        val cancelMsg = decision.say.ifBlank { "ठीक है बॉस, कैंसल कर दिया।" }
+                                        val cancelMsg = decision.say.ifBlank { "ठीक है ${UserPrefs.getUserTitle(this@FloatingDakshService)}, कैंसल कर दिया।" }
                                         taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, cancelMsg)
                                         finishOverlayActionSpeech(cancelMsg, keepFollowUp = true)
                                     } else {
@@ -967,7 +969,7 @@ class FloatingDakshService : Service() {
                                     taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, reply)
                                     finishOverlayActionSpeech(reply, keepFollowUp = false)
                                 } else {
-                                    val reply = decision.say.ifBlank { "जी बॉस, बताइए किस काम के लिए नंबर चाहिए?" }
+                                    val reply = decision.say.ifBlank { "जी ${UserPrefs.getUserTitle(this@FloatingDakshService)}, बताइए किस काम के लिए नंबर चाहिए?" }
                                     taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, reply)
                                     finishOverlayActionSpeech(reply, keepFollowUp = true)
                                 }
@@ -1852,7 +1854,7 @@ class FloatingDakshService : Service() {
             goal: String,
             initialTargetApp: String,
             initialDynamicSay: String = "",
-            strictHighQuota: Boolean = true,
+            strictHighQuota: Boolean = false,
             startTimelineAtStep: Int = 1,
         ) {
             val svc = activeInstance
