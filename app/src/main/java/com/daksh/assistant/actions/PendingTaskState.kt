@@ -15,7 +15,7 @@ data class PendingTaskState(
 object PendingTaskManager {
 
     const val TYPE_WHATSAPP_SEND = "WHATSAPP_SEND"
-    const val TTL_MS = 120_000L // 2 minutes
+    const val TTL_MS = 45_000L // 45 seconds auto-expiry context hint
 
     @Volatile
     private var activeState: PendingTaskState? = null

@@ -59,6 +59,93 @@ object LocalCommandParser {
         return cleanedList[0] to null
     }
 
+    /**
+     * Parses ONLY deterministic device/hardware controls (torch, volume, dismissal,
+     * notification reader, global actions, settings panels, alarms, timers) without
+     * intercepting chat, WhatsApp, YouTube, calls, or app launches.
+     */
+    fun parseHardwareOrSystemOnly(rawInput: String): LocalCommand? {
+        val input = rawInput.trim()
+        if (input.isEmpty()) return null
+        val normalizedInput = normalizeHindiSttTypos(input)
+        val lower = normalizedInput.lowercase()
+        val latin = transliterateDevanagariToLatin(lower)
+
+        if (matchesTorchOff(lower, latin)) {
+            return LocalCommand(
+                action = DakshAction("जी बॉस, टॉर्च बंद कर दी।", ACTION_TORCH_OFF, "", false),
+                shouldMinimize = false,
+            )
+        }
+        if (matchesTorchOn(lower, latin)) {
+            return LocalCommand(
+                action = DakshAction("जी बॉस, टॉर्च चालू कर दी।", ACTION_TORCH_ON, "", false),
+                shouldMinimize = false,
+            )
+        }
+        if (matchesVolumeMax(lower, latin)) {
+            return LocalCommand(
+                action = DakshAction("जी बॉस, आवाज़ फुल कर दी।", ACTION_VOLUME_MAX, "", false),
+                shouldMinimize = false,
+            )
+        }
+        if (matchesVolumeMute(lower, latin)) {
+            return LocalCommand(
+                action = DakshAction("जी बॉस, आवाज़ म्यूट कर दी।", ACTION_VOLUME_MUTE, "", false),
+                shouldMinimize = false,
+            )
+        }
+        if (matchesVolumeUp(lower, latin)) {
+            return LocalCommand(
+                action = DakshAction("जी बॉस, आवाज़ बढ़ा दी।", ACTION_VOLUME_UP, "", false),
+                shouldMinimize = false,
+            )
+        }
+        if (matchesVolumeDown(lower, latin)) {
+            return LocalCommand(
+                action = DakshAction("जी बॉस, आवाज़ कम कर दी।", ACTION_VOLUME_DOWN, "", false),
+                shouldMinimize = false,
+            )
+        }
+        if (isDismissalTrigger(lower, latin)) {
+            return LocalCommand(
+                action = DakshAction("जी बॉस, ठीक है।", ACTION_DISMISS_FOLLOW_UP, "", false),
+                shouldMinimize = false,
+            )
+        }
+        if (isReadNotificationsCommand(lower, latin)) {
+            return LocalCommand(
+                action = DakshAction("जी बॉस, पर्सनल मैसेज चेक कर रहा हूँ।", ACTION_READ_NOTIFICATIONS, "", false),
+                shouldMinimize = false,
+            )
+        }
+        detectGlobalAction(lower, latin)?.let { globalKey ->
+            return LocalCommand(
+                action = DakshAction("जी बॉस, कर दिया।", ACTION_GLOBAL_ACTION, globalKey, false),
+                shouldMinimize = globalKey == "HOME" || globalKey == "RECENTS",
+            )
+        }
+        detectSettingsPanel(lower, latin)?.let { settingsKey ->
+            return LocalCommand(
+                action = DakshAction("जी बॉस, सेटिंग्स खोल रहा हूँ।", ACTION_OPEN_SETTINGS, settingsKey, false),
+                shouldMinimize = true,
+            )
+        }
+        parseAlarm(lower, latin)?.let { (hour, minute) ->
+            return LocalCommand(
+                action = DakshAction("जी बॉस, अलार्म सेट कर रहा हूँ।", ACTION_SET_ALARM, "$hour:$minute", false),
+                shouldMinimize = true,
+            )
+        }
+        parseTimerSeconds(lower, latin)?.let { seconds ->
+            return LocalCommand(
+                action = DakshAction("जी बॉस, टाइमर लगा रहा हूँ।", ACTION_SET_TIMER, seconds.toString(), false),
+                shouldMinimize = true,
+            )
+        }
+        return null
+    }
+
     fun parse(rawInput: String): LocalCommand? {
         val input = rawInput.trim()
         if (input.isEmpty()) return null

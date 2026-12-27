@@ -76,7 +76,8 @@
     <string name="recent_task_empty">No autonomous tasks logged yet.</string>
     <string name="task_step_badge">STEP %1$d</string>
     <string name="nav_home">दक्ष</string>
-    <string name="nav_tasks">टास्क</string>
+    <string name="nav_agent">एजेंट</string>
+    <string name="nav_tasks">हिस्ट्री</string>
     <string name="nav_settings">सेटिंग्स</string>
     <string name="home_ready_status">बोलने के लिए तैयार, बॉस</string>
     <string name="home_listening_status">सुन रहा हूँ, बोलिए बॉस...</string>
@@ -122,4 +123,19 @@
     <string name="cinematic_orb_dance_label">सिनेमैटिक HUD एनिमेशन (डांस मोड)</string>
     <string name="cinematic_orb_dance_desc">Toggle cinematic HUD orb dance animations</string>
     <string name="cinematic_orb_dance_caption">सवाल का जवाब लाते वक्त और बोलते वक्त 3D रिंग एनिमेशन चलेगा। बंद करने पर नॉर्मल पल्स मोड रहेगा।</string>
+    <string name="agent_header_title">ऑटो टास्क एजेंट</string>
+    <string name="agent_header_subtitle">AUTONOMOUS TASK RUNNER</string>
+    <string name="agent_prompt_placeholder">टास्क लिखें या माइक से बोलें… (जैसे: Meesho खोलो और ब्लैक हुडी सर्च करो)</string>
+    <string name="agent_start_button">चलाएँ (START)</string>
+    <string name="agent_stop_button">रोकें (STOP)</string>
+    <string name="agent_mic_desc">Speak task prompt</string>
+    <string name="agent_reply_mic_desc">Speak reply for agent</string>
+    <string name="agent_reply_placeholder">यहाँ जवाब लिखें या माइक दबाएँ…</string>
+    <string name="agent_reply_send_button">जवाब भेजें</string>
+    <string name="agent_confirm_done_button">हो गया, आगे बढ़ो</string>
+    <string name="agent_timeline_title">लाइव स्टेप टाइमलाइन</string>
+    <string name="agent_timeline_empty_title">एजेंट तैयार है, बॉस</string>
+    <string name="agent_timeline_empty_subtitle">ऊपर टास्क लिखें या बोलें — दक्ष फ्लोटिंग ऑर्ब के साथ हर कदम लाइव चलाएगा और यहाँ लॉग करेगा।</string>
+    <string name="agent_waiting_label">आपकी राय ज़रूरी है</string>
+    <string name="agent_blocked_label">सुरक्षा जांच · कन्फ़र्म करें</string>
 </resources>

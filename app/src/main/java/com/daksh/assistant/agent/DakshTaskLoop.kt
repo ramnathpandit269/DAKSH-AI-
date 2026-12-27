@@ -61,11 +61,14 @@ class DakshTaskLoop(
     private var currentStepNumber: Int = 0
     private var lastApiCallAtMs: Long = 0L
     private var lastSpokenNarration: String = ""
+    private var currentReportToAgentTimeline: Boolean = true
 
     fun isRunning(): Boolean = activeJob?.isActive == true
 
     fun isWaitingForUserInput(): Boolean =
-        _taskStatus.value == TaskStatus.NEED_USER_INPUT && pendingUserInputDeferred?.isActive == true
+        (_taskStatus.value == TaskStatus.NEED_USER_INPUT ||
+            _taskStatus.value == TaskStatus.BLOCKED_SENSITIVE) &&
+            pendingUserInputDeferred?.isActive == true
 
     fun setPausedForSteer(paused: Boolean) {
         isPausedForSteer.set(paused)
@@ -97,6 +100,10 @@ class DakshTaskLoop(
     fun start(
         goal: String,
         initialTargetApp: String = "",
+        initialDynamicSay: String = "",
+        strictHighQuota: Boolean = false,
+        reportToAgentTimeline: Boolean = true,
+        startTimelineAtStep: Int = 1,
         onHudUpdate: (String) -> Unit,
         onNeedUserInput: ((question: String) -> Unit)? = null,
         onTaskFinished: ((completedCleanly: Boolean) -> Unit)? = null,
@@ -111,6 +118,17 @@ class DakshTaskLoop(
         currentStepNumber = 0
         lastApiCallAtMs = 0L
         lastSpokenNarration = ""
+        currentReportToAgentTimeline = reportToAgentTimeline
+
+        if (reportToAgentTimeline) {
+            if (startTimelineAtStep <= 1) {
+                AgentTimelineStore.startSession(cleanedGoal, "Gemma-26B")
+            }
+            AgentTimelineStore.registerActiveController(
+                onStop = { stopTask() },
+                onReply = { answer -> submitUserInput(answer) },
+            )
+        }
 
         val taskId = memoryStore.startTask(cleanedGoal)
         activeTaskId = taskId
@@ -122,6 +140,10 @@ class DakshTaskLoop(
                 taskId = taskId,
                 goal = cleanedGoal,
                 initialTargetApp = initialTargetApp.trim(),
+                initialDynamicSay = initialDynamicSay.trim(),
+                strictHighQuota = strictHighQuota,
+                reportToAgentTimeline = reportToAgentTimeline,
+                startTimelineAtStep = startTimelineAtStep.coerceAtLeast(1),
                 onHudUpdate = onHudUpdate,
                 onNeedUserInput = onNeedUserInput,
                 onTaskFinished = onTaskFinished,
@@ -141,6 +163,7 @@ class DakshTaskLoop(
         jobToCancel?.cancel()
 
         val idToStop = activeTaskId
+        val wasActive = jobToCancel != null || idToStop > 0L
         if (idToStop > 0L) {
             memoryStore.updateStep(
                 id = idToStop,
@@ -152,12 +175,19 @@ class DakshTaskLoop(
         }
         activeTaskId = -1L
         setStatus(TaskStatus.IDLE)
+        if (wasActive && currentReportToAgentTimeline) {
+            AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = null)
+        }
     }
 
     private suspend fun runLoop(
         taskId: Long,
         goal: String,
         initialTargetApp: String,
+        initialDynamicSay: String,
+        strictHighQuota: Boolean,
+        reportToAgentTimeline: Boolean,
+        startTimelineAtStep: Int,
         onHudUpdate: (String) -> Unit,
         onNeedUserInput: ((question: String) -> Unit)?,
         onTaskFinished: ((completedCleanly: Boolean) -> Unit)?,
@@ -172,6 +202,8 @@ class DakshTaskLoop(
         var lastErrorNote = ""
         var lastCopiedText = ""
 
+        var nextTimelineStep = startTimelineAtStep
+
         try {
             // Smart Mic Rule: Keep mic OFF while opening apps, clicking, loading, or scrolling
             voice.stopListening()
@@ -184,28 +216,39 @@ class DakshTaskLoop(
             val initialPersona = PersonaRegistry.getActivePersona(appContext)
             if (initialTargetApp.isNotEmpty()) {
                 setStatus(TaskStatus.ACTING)
+                val openStepNo = nextTimelineStep++
                 if (isChromeLaunch && !inlineQuery.isNullOrBlank()) {
+                    val narration = initialDynamicSay.ifBlank { "बॉस, Chrome खोल दिया, अब $inlineQuery सर्च कर रहा हूँ।" }
+                    if (reportToAgentTimeline) {
+                        AgentTimelineStore.upsertStep(openStepNo, AgentStepStatus.RUNNING, "Gemma-26B", narration)
+                    }
                     val launchMsg = IntentActionRouter.execute(
                         context = appContext,
                         action = DakshAction(
-                            replyHi = "बॉस, Chrome खोल दिया, अब $inlineQuery सर्च कर रहा हूँ।",
+                            replyHi = narration,
                             action = GeminiBrainClient.ACTION_CHROME,
                             target = inlineQuery,
                             needsConfirm = false,
                         ),
                         userPrompt = goal,
                     )
-                    val narration = "बॉस, Chrome खोल दिया, अब $inlineQuery सर्च कर रहा हूँ।"
                     history.add("OPEN_CHROME('$inlineQuery') -> $launchMsg")
                     updateMemory(taskId, 0, "Chrome: $inlineQuery", TaskMemoryStore.STATUS_ACTING)
+                    if (reportToAgentTimeline) {
+                        AgentTimelineStore.upsertStep(openStepNo, AgentStepStatus.COMPLETED, "Gemma-26B", narration)
+                    }
                     postHud(onHudUpdate, narration)
                     speakStepNarration(narration)
                     delay(initialPersona.appLaunchSettleMs)
                 } else {
+                    val preNarration = initialDynamicSay.ifBlank { "जी बॉस, $displayApp खोल रहा हूँ।" }
+                    if (reportToAgentTimeline) {
+                        AgentTimelineStore.upsertStep(openStepNo, AgentStepStatus.RUNNING, "Gemma-26B", preNarration)
+                    }
                     val launchMsg = IntentActionRouter.execute(
                         context = appContext,
                         action = DakshAction(
-                            replyHi = "जी बॉस, $displayApp खोल रहा हूँ।",
+                            replyHi = preNarration,
                             action = GeminiBrainClient.ACTION_APP_TASK,
                             target = initialTargetApp,
                             needsConfirm = false,
@@ -219,22 +262,38 @@ class DakshTaskLoop(
                         updateMemory(taskId, 0, launchMsg, TaskMemoryStore.STATUS_STOPPED)
                         activeTaskId = -1L
                         setStatus(TaskStatus.IDLE)
+                        if (reportToAgentTimeline) {
+                            AgentTimelineStore.upsertStep(openStepNo, AgentStepStatus.BLOCKED, "Gemma-26B", launchMsg)
+                            AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = null)
+                        }
                         postHud(onHudUpdate, launchMsg)
                         voice.speakAndAwait(launchMsg)
                         notifyFinished(onTaskFinished, false)
                         return
                     }
-                    val openNarration = if (!inlineQuery.isNullOrBlank()) {
-                        "बॉस, $displayApp खोल दिया, अब $inlineQuery सर्च कर रहा हूँ।"
-                    } else {
-                        "बॉस, $displayApp खोल दिया, अब स्क्रीन देख रहा हूँ।"
+                    val openNarration = initialDynamicSay.ifBlank {
+                        if (!inlineQuery.isNullOrBlank()) {
+                            "बॉस, $displayApp खोल दिया, अब $inlineQuery सर्च कर रहा हूँ।"
+                        } else {
+                            "बॉस, $displayApp खोल दिया, अब स्क्रीन देख रहा हूँ।"
+                        }
                     }
                     history.add("OPEN_APP('$displayApp') -> $launchMsg")
                     updateMemory(taskId, 0, "OPEN_APP $displayApp", TaskMemoryStore.STATUS_ACTING)
+                    if (reportToAgentTimeline) {
+                        AgentTimelineStore.upsertStep(openStepNo, AgentStepStatus.COMPLETED, "Gemma-26B", openNarration)
+                    }
                     postHud(onHudUpdate, openNarration)
                     speakStepNarration(openNarration)
                     delay(initialPersona.appLaunchSettleMs)
                 }
+            } else if (initialDynamicSay.isNotBlank()) {
+                if (reportToAgentTimeline && startTimelineAtStep <= 1) {
+                    val introStep = nextTimelineStep++
+                    AgentTimelineStore.upsertStep(introStep, AgentStepStatus.COMPLETED, "Gemma-26B", initialDynamicSay)
+                }
+                postHud(onHudUpdate, initialDynamicSay)
+                speakStepNarration(initialDynamicSay)
             }
 
             val initialService = DakshAccessibilityService.instance
@@ -243,6 +302,9 @@ class DakshTaskLoop(
                 updateMemory(taskId, 0, "Waiting for AccessibilityService", TaskMemoryStore.STATUS_PAUSED_CONFIRM)
                 activeTaskId = -1L
                 setStatus(TaskStatus.IDLE)
+                if (reportToAgentTimeline) {
+                    AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = msg, modelBadge = "Gemma-26B")
+                }
                 postHud(onHudUpdate, msg)
                 voice.speakAndAwait(msg)
                 notifyFinished(onTaskFinished, false)
@@ -254,8 +316,12 @@ class DakshTaskLoop(
                 val searchOk = performInAppSearchAwait(initialService, inlineQuery)
                 if (searchOk) {
                     val searchedMsg = "$displayApp खोल दिया, $inlineQuery सर्च कर दिया बॉस।"
+                    val searchStep = nextTimelineStep++
                     history.add("IN_APP_SEARCH('$inlineQuery') -> OK")
                     updateMemory(taskId, 0, "Search '$inlineQuery'", TaskMemoryStore.STATUS_ACTING)
+                    if (reportToAgentTimeline) {
+                        AgentTimelineStore.upsertStep(searchStep, AgentStepStatus.COMPLETED, "Gemma-26B", searchedMsg)
+                    }
                     postHud(onHudUpdate, searchedMsg)
                     speakStepNarration(searchedMsg)
                     delay(initialPersona.appLaunchSettleMs)
@@ -263,6 +329,9 @@ class DakshTaskLoop(
                         updateMemory(taskId, 1, "Search completed offline", TaskMemoryStore.STATUS_COMPLETED)
                         activeTaskId = -1L
                         setStatus(TaskStatus.COMPLETED)
+                        if (reportToAgentTimeline) {
+                            AgentTimelineStore.finishSession(completedCleanly = true, finalMessage = null)
+                        }
                         voice.speakAndAwait(searchedMsg)
                         notifyFinished(onTaskFinished, true)
                         return
@@ -276,6 +345,9 @@ class DakshTaskLoop(
                     updateMemory(taskId, 1, "Chrome search opened", TaskMemoryStore.STATUS_COMPLETED)
                     activeTaskId = -1L
                     setStatus(TaskStatus.COMPLETED)
+                    if (reportToAgentTimeline) {
+                        AgentTimelineStore.finishSession(completedCleanly = true, finalMessage = doneMsg, modelBadge = "Gemma-26B")
+                    }
                     postHud(onHudUpdate, doneMsg)
                     voice.speakAndAwait(doneMsg)
                     notifyFinished(onTaskFinished, true)
@@ -285,6 +357,9 @@ class DakshTaskLoop(
                 updateMemory(taskId, 0, "API key required for screen loop", TaskMemoryStore.STATUS_STOPPED)
                 activeTaskId = -1L
                 setStatus(TaskStatus.IDLE)
+                if (reportToAgentTimeline) {
+                    AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = noKeyMsg, modelBadge = "Gemma-26B")
+                }
                 postHud(onHudUpdate, noKeyMsg)
                 voice.speakAndAwait(noKeyMsg)
                 notifyFinished(onTaskFinished, false)
@@ -298,6 +373,7 @@ class DakshTaskLoop(
                     return
                 }
                 currentStepNumber = step
+                val timelineStepNo = nextTimelineStep
                 // Keep microphone OFF during screen reading, AI thinking, clicking, loading, and scrolling
                 voice.stopListening()
 
@@ -307,6 +383,9 @@ class DakshTaskLoop(
                     updateMemory(taskId, step, "AccessibilityService lost", TaskMemoryStore.STATUS_PAUSED_CONFIRM)
                     activeTaskId = -1L
                     setStatus(TaskStatus.IDLE)
+                    if (reportToAgentTimeline) {
+                        AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = msg, modelBadge = lastModelTag.ifBlank { "Gemma-26B" })
+                    }
                     postHud(onHudUpdate, msg)
                     voice.speakAndAwait(msg)
                     notifyFinished(onTaskFinished, false)
@@ -323,6 +402,15 @@ class DakshTaskLoop(
 
                 setStatus(TaskStatus.THINKING)
                 updateMemory(taskId, step, "THINKING", TaskMemoryStore.STATUS_THINKING)
+                val expectedBadge = badgeForEscalation(taskEscalationLevel)
+                if (reportToAgentTimeline) {
+                    AgentTimelineStore.upsertStep(
+                        stepNumber = timelineStepNo,
+                        status = AgentStepStatus.RUNNING,
+                        modelBadge = expectedBadge,
+                        narration = "स्क्रीन पढ़कर अगला कदम तय कर रहा हूँ...",
+                    )
+                }
 
                 val screenDump = service.dumpScreenElements()
 
@@ -353,6 +441,7 @@ class DakshTaskLoop(
                     systemInstructionText = buildTaskSystemInstruction(persona),
                     userText = stepPrompt,
                     escalationLevel = taskEscalationLevel,
+                    strictHighQuota = strictHighQuota,
                     onModelUsed = { tag -> lastModelTag = tag },
                     onStatus = { status ->
                         if (status == GeminiBrainClient.STATUS_RETRYING) {
@@ -370,17 +459,30 @@ class DakshTaskLoop(
                     return
                 }
 
+                val stepBadge = lastModelTag.ifBlank { expectedBadge }
                 val decision = parseStepDecision(rawJsonResponse)
                 if (decision == null) {
                     consecutiveFailures += 1
                     taskEscalationLevel = (taskEscalationLevel + 1).coerceAtMost(2)
                     lastErrorNote = "Previous model response was empty or invalid JSON."
                     updateMemory(taskId, step, formatWithModelTag("Invalid step JSON (retry)", lastModelTag), TaskMemoryStore.STATUS_THINKING)
+                    if (reportToAgentTimeline) {
+                        AgentTimelineStore.upsertStep(
+                            stepNumber = timelineStepNo,
+                            status = AgentStepStatus.RUNNING,
+                            modelBadge = badgeForEscalation(taskEscalationLevel),
+                            narration = "जवाब साफ़ नहीं मिला, बेहतर मॉडल से दोबारा कोशिश कर रहा हूँ...",
+                        )
+                    }
                     if (consecutiveFailures >= MAX_SAME_ACTION_FAILURES) {
                         val failMsg = "बॉस, आगे का कदम तय नहीं हो सका। कृपया दोबारा कोशिश करें।"
                         updateMemory(taskId, step, formatWithModelTag("Failed after retries", lastModelTag), TaskMemoryStore.STATUS_STOPPED)
                         activeTaskId = -1L
                         setStatus(TaskStatus.IDLE)
+                        if (reportToAgentTimeline) {
+                            AgentTimelineStore.upsertStep(timelineStepNo, AgentStepStatus.BLOCKED, stepBadge, failMsg)
+                            AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = null)
+                        }
                         postHud(onHudUpdate, failMsg)
                         voice.speakAndAwait(failMsg)
                         notifyFinished(onTaskFinished, false)
@@ -390,15 +492,43 @@ class DakshTaskLoop(
                     continue
                 }
 
-                val hudSay = decision.say.ifBlank { "कदम $step चल रहा है..." }
+                val hudSay = decision.say.ifBlank { "कदम $timelineStepNo चल रहा है..." }
                 postHud(onHudUpdate, hudSay)
+                if (reportToAgentTimeline) {
+                    AgentTimelineStore.upsertStep(
+                        stepNumber = timelineStepNo,
+                        status = AgentStepStatus.RUNNING,
+                        modelBadge = stepBadge,
+                        narration = hudSay,
+                    )
+                }
 
                 // Hard in-screen safety lock before executing any step
                 if (decision.action == ACTION_BLOCKED || isDecisionSensitive(decision)) {
-                    triggerBlockedSensitive(taskId, step, onHudUpdate, onTaskFinished)
+                    val resumed = triggerBlockedSensitive(
+                        taskId = taskId,
+                        step = step,
+                        timelineStepNo = timelineStepNo,
+                        modelBadge = stepBadge,
+                        history = history,
+                        reportToAgentTimeline = reportToAgentTimeline,
+                        onHudUpdate = onHudUpdate,
+                        onNeedUserInput = onNeedUserInput,
+                        onTaskFinished = onTaskFinished,
+                    )
+                    if (resumed != null) {
+                        activeGoal = "$goal | User confirmed after manual step: $resumed"
+                        consecutiveFailures = 0
+                        lastFailedActionSig = ""
+                        sameActionFailCount = 0
+                        nextTimelineStep += 1
+                        delay(450L)
+                        continue
+                    }
                     return
                 }
 
+                var shouldAdvanceTimelineStep = true
                 when (decision.action) {
                     ACTION_DONE -> {
                         val doneSummary = decision.say.ifBlank { "जी बॉस, आपका काम पूरा हो गया है।" }
@@ -406,6 +536,10 @@ class DakshTaskLoop(
                         memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, doneSummary)
                         activeTaskId = -1L
                         setStatus(TaskStatus.COMPLETED)
+                        if (reportToAgentTimeline) {
+                            AgentTimelineStore.upsertStep(timelineStepNo, AgentStepStatus.COMPLETED, stepBadge, doneSummary)
+                            AgentTimelineStore.finishSession(completedCleanly = true, finalMessage = null)
+                        }
                         postHud(onHudUpdate, doneSummary)
                         voice.speakAndAwait(doneSummary)
                         notifyFinished(onTaskFinished, true)
@@ -417,6 +551,14 @@ class DakshTaskLoop(
                         setStatus(TaskStatus.NEED_USER_INPUT)
                         updateMemory(taskId, step, "ASK_USER: ${question.take(40)}", TaskMemoryStore.STATUS_NEED_USER_INPUT)
                         memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, question)
+                        if (reportToAgentTimeline) {
+                            AgentTimelineStore.setWaitingForUser(
+                                stepNumber = timelineStepNo,
+                                question = question,
+                                modelBadge = stepBadge,
+                                blockedSensitive = false,
+                            )
+                        }
                         postHud(onHudUpdate, question)
 
                         // Smart Mic Rule: Wait until TTS COMPLETES speaking before turning ON mic!
@@ -427,7 +569,7 @@ class DakshTaskLoop(
                             return
                         }
 
-                        if (onNeedUserInput == null) {
+                        if (onNeedUserInput == null && !reportToAgentTimeline) {
                             activeTaskId = -1L
                             notifyFinished(onTaskFinished, false)
                             return
@@ -435,16 +577,18 @@ class DakshTaskLoop(
 
                         val deferred = CompletableDeferred<String?>()
                         pendingUserInputDeferred = deferred
-                        withContext(Dispatchers.Main) {
-                            if (!isCancelled.get()) {
-                                onNeedUserInput(question)
-                            } else if (deferred.isActive) {
-                                deferred.complete(null)
+                        if (onNeedUserInput != null) {
+                            withContext(Dispatchers.Main) {
+                                if (!isCancelled.get()) {
+                                    onNeedUserInput(question)
+                                } else if (deferred.isActive) {
+                                    deferred.complete(null)
+                                }
                             }
                         }
 
                         val userReply = try {
-                            deferred.await()
+                            withTimeoutOrNull(USER_INPUT_TIMEOUT_MS) { deferred.await() }
                         } finally {
                             pendingUserInputDeferred = null
                         }
@@ -457,6 +601,13 @@ class DakshTaskLoop(
 
                         // Turn mic OFF cleanly, record user's choice, and resume loop!
                         voice.stopListening()
+                        if (reportToAgentTimeline) {
+                            AgentTimelineStore.resumeAfterUserInput(
+                                stepNumber = timelineStepNo,
+                                userAnswer = userReply,
+                                modelBadge = stepBadge,
+                            )
+                        }
                         consecutiveFailures = 0
                         lastFailedActionSig = ""
                         sameActionFailCount = 0
@@ -464,6 +615,7 @@ class DakshTaskLoop(
                         history.add("ASK_USER('$question') -> USER CHOICE: '$userReply'")
                         setStatus(TaskStatus.THINKING)
                         updateMemory(taskId, step, "CHOICE: ${userReply.take(32)}", TaskMemoryStore.STATUS_THINKING)
+                        nextTimelineStep += 1
                         delay(450L)
                         continue
                     }
@@ -475,12 +627,15 @@ class DakshTaskLoop(
                         if (resolvedIdx == null) {
                             // Layer 2: Gemma 4 Smart Button Picker fallback on compact clickable node list
                             val (compactDump, compactNodes) = service.dumpClickableNodesCompact()
+                            var pickerBadge = stepBadge
                             val pickedIndex = if (compactDump.isNotBlank() && compactNodes.isNotEmpty()) {
                                 withTimeoutOrNull(4500L) {
                                     brain.pickClickableNodeIndex(
                                         goal = "$activeGoal | click target: ${decision.target}",
                                         compactNodes = compactDump,
                                         escalationLevel = taskEscalationLevel,
+                                        strictHighQuota = strictHighQuota,
+                                        onModelUsed = { tag -> pickerBadge = tag },
                                     )
                                 }
                             } else {
@@ -491,7 +646,19 @@ class DakshTaskLoop(
                                 speakStepNarration(decision.say)
                                 val smartResult = service.clickDirectNodeSafe(pickedNode)
                                 if (smartResult == DakshAccessibilityService.RESULT_BLOCKED_SENSITIVE) {
-                                    triggerBlockedSensitive(taskId, step, onHudUpdate, onTaskFinished)
+                                    val resumed = triggerBlockedSensitive(
+                                        taskId, step, timelineStepNo, pickerBadge, history,
+                                        reportToAgentTimeline, onHudUpdate, onNeedUserInput, onTaskFinished,
+                                    )
+                                    if (resumed != null) {
+                                        activeGoal = "$goal | User confirmed after manual step: $resumed"
+                                        consecutiveFailures = 0
+                                        lastFailedActionSig = ""
+                                        sameActionFailCount = 0
+                                        nextTimelineStep += 1
+                                        delay(450L)
+                                        continue
+                                    }
                                     return
                                 }
                                 if (smartResult == DakshAccessibilityService.RESULT_CLICKED) {
@@ -500,7 +667,10 @@ class DakshTaskLoop(
                                     sameActionFailCount = 0
                                     taskEscalationLevel = 0
                                     history.add("CLICK_SMART[$pickedIndex '${decision.target}'] -> OK")
-                                    updateMemory(taskId, step, formatWithModelTag(decision.say.ifBlank { "SMART CLICK [$pickedIndex]" }, lastModelTag), TaskMemoryStore.STATUS_ACTING)
+                                    updateMemory(taskId, step, formatWithModelTag(decision.say.ifBlank { "SMART CLICK [$pickedIndex]" }, pickerBadge), TaskMemoryStore.STATUS_ACTING)
+                                    if (reportToAgentTimeline) {
+                                        AgentTimelineStore.upsertStep(timelineStepNo, AgentStepStatus.COMPLETED, pickerBadge, hudSay)
+                                    }
                                 } else {
                                     consecutiveFailures += 1
                                     taskEscalationLevel = (taskEscalationLevel + 1).coerceAtMost(2)
@@ -513,6 +683,7 @@ class DakshTaskLoop(
                                     lastErrorNote = "Smart click[$pickedIndex] failed ($smartResult)."
                                     history.add("CLICK_SMART[$pickedIndex] -> $smartResult")
                                     updateMemory(taskId, step, "SMART CLICK FAILED", TaskMemoryStore.STATUS_ACTING)
+                                    shouldAdvanceTimelineStep = false
                                     attemptAlternateRecovery(service, sameActionFailCount)
                                 }
                             } else {
@@ -526,18 +697,43 @@ class DakshTaskLoop(
                                 }
                                 lastErrorNote = "Target '${decision.target}' was not found on screen."
                                 history.add("CLICK('${decision.target}') -> NOT_FOUND")
-                                updateMemory(taskId, step, formatWithModelTag("Target not found", lastModelTag), TaskMemoryStore.STATUS_ACTING)
+                                updateMemory(taskId, step, formatWithModelTag("Target not found", stepBadge), TaskMemoryStore.STATUS_ACTING)
+                                shouldAdvanceTimelineStep = false
                                 attemptAlternateRecovery(service, sameActionFailCount)
                             }
                         } else {
                             if (service.isSensitiveNodeAt(resolvedIdx)) {
-                                triggerBlockedSensitive(taskId, step, onHudUpdate, onTaskFinished)
+                                val resumed = triggerBlockedSensitive(
+                                    taskId, step, timelineStepNo, stepBadge, history,
+                                    reportToAgentTimeline, onHudUpdate, onNeedUserInput, onTaskFinished,
+                                )
+                                if (resumed != null) {
+                                    activeGoal = "$goal | User confirmed after manual step: $resumed"
+                                    consecutiveFailures = 0
+                                    lastFailedActionSig = ""
+                                    sameActionFailCount = 0
+                                    nextTimelineStep += 1
+                                    delay(450L)
+                                    continue
+                                }
                                 return
                             }
                             speakStepNarration(decision.say)
                             val clickResult = service.clickNodeSafe(resolvedIdx)
                             if (clickResult == DakshAccessibilityService.RESULT_BLOCKED_SENSITIVE) {
-                                triggerBlockedSensitive(taskId, step, onHudUpdate, onTaskFinished)
+                                val resumed = triggerBlockedSensitive(
+                                    taskId, step, timelineStepNo, stepBadge, history,
+                                    reportToAgentTimeline, onHudUpdate, onNeedUserInput, onTaskFinished,
+                                )
+                                if (resumed != null) {
+                                    activeGoal = "$goal | User confirmed after manual step: $resumed"
+                                    consecutiveFailures = 0
+                                    lastFailedActionSig = ""
+                                    sameActionFailCount = 0
+                                    nextTimelineStep += 1
+                                    delay(450L)
+                                    continue
+                                }
                                 return
                             }
                             if (clickResult == DakshAccessibilityService.RESULT_CLICKED) {
@@ -546,7 +742,10 @@ class DakshTaskLoop(
                                 sameActionFailCount = 0
                                 taskEscalationLevel = 0
                                 history.add("CLICK[$resolvedIdx '${decision.target}'] -> OK")
-                                updateMemory(taskId, step, formatWithModelTag(decision.say.ifBlank { "CLICK [$resolvedIdx]" }, lastModelTag), TaskMemoryStore.STATUS_ACTING)
+                                updateMemory(taskId, step, formatWithModelTag(decision.say.ifBlank { "CLICK [$resolvedIdx]" }, stepBadge), TaskMemoryStore.STATUS_ACTING)
+                                if (reportToAgentTimeline) {
+                                    AgentTimelineStore.upsertStep(timelineStepNo, AgentStepStatus.COMPLETED, stepBadge, hudSay)
+                                }
                             } else {
                                 consecutiveFailures += 1
                                 taskEscalationLevel = (taskEscalationLevel + 1).coerceAtMost(2)
@@ -559,6 +758,7 @@ class DakshTaskLoop(
                                 lastErrorNote = "CLICK[$resolvedIdx] failed ($clickResult); tried alternate move."
                                 history.add("CLICK[$resolvedIdx] -> $clickResult")
                                 updateMemory(taskId, step, "CLICK [$resolvedIdx] FAILED", TaskMemoryStore.STATUS_ACTING)
+                                shouldAdvanceTimelineStep = false
                                 attemptAlternateRecovery(service, sameActionFailCount)
                             }
                         }
@@ -579,11 +779,24 @@ class DakshTaskLoop(
                             }
                             lastErrorNote = "Editable field '${decision.target}' not found on screen."
                             history.add("TYPE('${decision.target}') -> NOT_FOUND")
-                            updateMemory(taskId, step, formatWithModelTag("Input field not found", lastModelTag), TaskMemoryStore.STATUS_ACTING)
+                            updateMemory(taskId, step, formatWithModelTag("Input field not found", stepBadge), TaskMemoryStore.STATUS_ACTING)
+                            shouldAdvanceTimelineStep = false
                             attemptAlternateRecovery(service, sameActionFailCount)
                         } else {
                             if (service.isSensitiveNodeAt(resolvedIdx)) {
-                                triggerBlockedSensitive(taskId, step, onHudUpdate, onTaskFinished)
+                                val resumed = triggerBlockedSensitive(
+                                    taskId, step, timelineStepNo, stepBadge, history,
+                                    reportToAgentTimeline, onHudUpdate, onNeedUserInput, onTaskFinished,
+                                )
+                                if (resumed != null) {
+                                    activeGoal = "$goal | User confirmed after manual step: $resumed"
+                                    consecutiveFailures = 0
+                                    lastFailedActionSig = ""
+                                    sameActionFailCount = 0
+                                    nextTimelineStep += 1
+                                    delay(450L)
+                                    continue
+                                }
                                 return
                             }
                             speakStepNarration(decision.say)
@@ -602,7 +815,10 @@ class DakshTaskLoop(
                                 sameActionFailCount = 0
                                 taskEscalationLevel = 0
                                 history.add("TYPE[$resolvedIdx, '${decision.text.take(24)}'] -> OK")
-                                updateMemory(taskId, step, formatWithModelTag(decision.say.ifBlank { "TYPE '${decision.text.take(24)}'" }, lastModelTag), TaskMemoryStore.STATUS_ACTING)
+                                updateMemory(taskId, step, formatWithModelTag(decision.say.ifBlank { "TYPE '${decision.text.take(24)}'" }, stepBadge), TaskMemoryStore.STATUS_ACTING)
+                                if (reportToAgentTimeline) {
+                                    AgentTimelineStore.upsertStep(timelineStepNo, AgentStepStatus.COMPLETED, stepBadge, hudSay)
+                                }
                             } else {
                                 consecutiveFailures += 1
                                 taskEscalationLevel = (taskEscalationLevel + 1).coerceAtMost(2)
@@ -615,6 +831,7 @@ class DakshTaskLoop(
                                 lastErrorNote = "TYPE[$resolvedIdx] failed; waiting and retrying."
                                 history.add("TYPE[$resolvedIdx] -> FAILED")
                                 updateMemory(taskId, step, "TYPE FAILED", TaskMemoryStore.STATUS_ACTING)
+                                shouldAdvanceTimelineStep = false
                                 attemptAlternateRecovery(service, sameActionFailCount)
                             }
                         }
@@ -637,6 +854,9 @@ class DakshTaskLoop(
                             lastFailedActionSig = ""
                             sameActionFailCount = 0
                             taskEscalationLevel = 0
+                            if (reportToAgentTimeline) {
+                                AgentTimelineStore.upsertStep(timelineStepNo, AgentStepStatus.COMPLETED, stepBadge, hudSay)
+                            }
                         } else {
                             consecutiveFailures += 1
                             taskEscalationLevel = (taskEscalationLevel + 1).coerceAtMost(2)
@@ -646,9 +866,10 @@ class DakshTaskLoop(
                                 lastFailedActionSig = actionSig
                                 sameActionFailCount = 1
                             }
+                            shouldAdvanceTimelineStep = false
                         }
                         history.add("SCROLL_$dir -> ${if (ok) "OK" else "FAILED"}")
-                        updateMemory(taskId, step, formatWithModelTag(decision.say.ifBlank { "SCROLL_$dir" }, lastModelTag), TaskMemoryStore.STATUS_ACTING)
+                        updateMemory(taskId, step, formatWithModelTag(decision.say.ifBlank { "SCROLL_$dir" }, stepBadge), TaskMemoryStore.STATUS_ACTING)
                         if (!ok) {
                             lastErrorNote = "SCROLL_$dir failed."
                             delay(RETRY_WAIT_MS)
@@ -665,6 +886,9 @@ class DakshTaskLoop(
                             lastFailedActionSig = ""
                             sameActionFailCount = 0
                             taskEscalationLevel = 0
+                            if (reportToAgentTimeline) {
+                                AgentTimelineStore.upsertStep(timelineStepNo, AgentStepStatus.COMPLETED, stepBadge, hudSay)
+                            }
                         } else {
                             consecutiveFailures += 1
                             taskEscalationLevel = (taskEscalationLevel + 1).coerceAtMost(2)
@@ -674,9 +898,10 @@ class DakshTaskLoop(
                                 lastFailedActionSig = actionSig
                                 sameActionFailCount = 1
                             }
+                            shouldAdvanceTimelineStep = false
                         }
                         history.add("BACK -> ${if (ok) "OK" else "FAILED"}")
-                        updateMemory(taskId, step, formatWithModelTag(decision.say.ifBlank { "BACK" }, lastModelTag), TaskMemoryStore.STATUS_ACTING)
+                        updateMemory(taskId, step, formatWithModelTag(decision.say.ifBlank { "BACK" }, stepBadge), TaskMemoryStore.STATUS_ACTING)
                     }
 
                     ACTION_OPEN_APP, ACTION_SWITCH_APP -> {
@@ -699,7 +924,10 @@ class DakshTaskLoop(
                         lastFailedActionSig = ""
                         sameActionFailCount = 0
                         history.add("SWITCH_APP('$appToOpen') -> $msg")
-                        updateMemory(taskId, step, formatWithModelTag(switchNarration, lastModelTag), TaskMemoryStore.STATUS_ACTING)
+                        updateMemory(taskId, step, formatWithModelTag(switchNarration, stepBadge), TaskMemoryStore.STATUS_ACTING)
+                        if (reportToAgentTimeline) {
+                            AgentTimelineStore.upsertStep(timelineStepNo, AgentStepStatus.COMPLETED, stepBadge, switchNarration)
+                        }
                         delay(persona.appLaunchSettleMs)
                     }
 
@@ -728,12 +956,16 @@ class DakshTaskLoop(
                             postHud(onHudUpdate, sayCopy)
                             speakStepNarration(sayCopy)
                             history.add("COPY_TEXT -> OK (${textToCopy.length} chars)")
-                            updateMemory(taskId, step, formatWithModelTag(sayCopy, lastModelTag), TaskMemoryStore.STATUS_ACTING)
+                            updateMemory(taskId, step, formatWithModelTag(sayCopy, stepBadge), TaskMemoryStore.STATUS_ACTING)
+                            if (reportToAgentTimeline) {
+                                AgentTimelineStore.upsertStep(timelineStepNo, AgentStepStatus.COMPLETED, stepBadge, sayCopy)
+                            }
                         } else {
                             consecutiveFailures += 1
                             lastErrorNote = "No visible text could be copied from screen."
                             history.add("COPY_TEXT -> FAILED")
-                            updateMemory(taskId, step, formatWithModelTag("Copy failed", lastModelTag), TaskMemoryStore.STATUS_ACTING)
+                            updateMemory(taskId, step, formatWithModelTag("Copy failed", stepBadge), TaskMemoryStore.STATUS_ACTING)
+                            shouldAdvanceTimelineStep = false
                             delay(RETRY_WAIT_MS)
                         }
                     }
@@ -754,11 +986,24 @@ class DakshTaskLoop(
                             }
                             lastErrorNote = "No editable field found to paste clipboard text."
                             history.add("PASTE_CLIPBOARD -> NOT_FOUND")
-                            updateMemory(taskId, step, formatWithModelTag("Paste field not found", lastModelTag), TaskMemoryStore.STATUS_ACTING)
+                            updateMemory(taskId, step, formatWithModelTag("Paste field not found", stepBadge), TaskMemoryStore.STATUS_ACTING)
+                            shouldAdvanceTimelineStep = false
                             attemptAlternateRecovery(service, sameActionFailCount)
                         } else {
                             if (service.isSensitiveNodeAt(resolvedIdx)) {
-                                triggerBlockedSensitive(taskId, step, onHudUpdate, onTaskFinished)
+                                val resumed = triggerBlockedSensitive(
+                                    taskId, step, timelineStepNo, stepBadge, history,
+                                    reportToAgentTimeline, onHudUpdate, onNeedUserInput, onTaskFinished,
+                                )
+                                if (resumed != null) {
+                                    activeGoal = "$goal | User confirmed after manual step: $resumed"
+                                    consecutiveFailures = 0
+                                    lastFailedActionSig = ""
+                                    sameActionFailCount = 0
+                                    nextTimelineStep += 1
+                                    delay(450L)
+                                    continue
+                                }
                                 return
                             }
                             val fallbackClip = decision.text.ifBlank { lastCopiedText }
@@ -774,7 +1019,10 @@ class DakshTaskLoop(
                                 postHud(onHudUpdate, sayPaste)
                                 speakStepNarration(sayPaste)
                                 history.add("PASTE_CLIPBOARD[$resolvedIdx] -> OK")
-                                updateMemory(taskId, step, formatWithModelTag(sayPaste, lastModelTag), TaskMemoryStore.STATUS_ACTING)
+                                updateMemory(taskId, step, formatWithModelTag(sayPaste, stepBadge), TaskMemoryStore.STATUS_ACTING)
+                                if (reportToAgentTimeline) {
+                                    AgentTimelineStore.upsertStep(timelineStepNo, AgentStepStatus.COMPLETED, stepBadge, sayPaste)
+                                }
                             } else {
                                 consecutiveFailures += 1
                                 taskEscalationLevel = (taskEscalationLevel + 1).coerceAtMost(2)
@@ -786,7 +1034,8 @@ class DakshTaskLoop(
                                 }
                                 lastErrorNote = "PASTE_CLIPBOARD[$resolvedIdx] failed."
                                 history.add("PASTE_CLIPBOARD[$resolvedIdx] -> FAILED")
-                                updateMemory(taskId, step, formatWithModelTag("Paste failed", lastModelTag), TaskMemoryStore.STATUS_ACTING)
+                                updateMemory(taskId, step, formatWithModelTag("Paste failed", stepBadge), TaskMemoryStore.STATUS_ACTING)
+                                shouldAdvanceTimelineStep = false
                                 attemptAlternateRecovery(service, sameActionFailCount)
                             }
                         }
@@ -798,12 +1047,19 @@ class DakshTaskLoop(
                     updateMemory(taskId, step, "Stopped: same action failed 3x", TaskMemoryStore.STATUS_STOPPED)
                     activeTaskId = -1L
                     setStatus(TaskStatus.IDLE)
+                    if (reportToAgentTimeline) {
+                        AgentTimelineStore.upsertStep(timelineStepNo, AgentStepStatus.BLOCKED, stepBadge, failMsg)
+                        AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = null)
+                    }
                     postHud(onHudUpdate, failMsg)
                     voice.speakAndAwait(failMsg)
                     notifyFinished(onTaskFinished, false)
                     return
                 }
 
+                if (shouldAdvanceTimelineStep) {
+                    nextTimelineStep += 1
+                }
                 delay(persona.taskPollDelayMs)
             }
 
@@ -811,6 +1067,9 @@ class DakshTaskLoop(
             updateMemory(taskId, MAX_STEPS, "Finished 60 steps", TaskMemoryStore.STATUS_STOPPED)
             activeTaskId = -1L
             setStatus(TaskStatus.IDLE)
+            if (reportToAgentTimeline) {
+                AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = limitMsg, modelBadge = lastModelTag.ifBlank { "Gemma-26B" })
+            }
             postHud(onHudUpdate, limitMsg)
             voice.speakAndAwait(limitMsg)
             notifyFinished(onTaskFinished, false)
@@ -821,6 +1080,9 @@ class DakshTaskLoop(
             updateMemory(taskId, currentStepNumber, "Error: ${e.localizedMessage.orEmpty()}", TaskMemoryStore.STATUS_STOPPED)
             activeTaskId = -1L
             setStatus(TaskStatus.IDLE)
+            if (reportToAgentTimeline) {
+                AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = errMsg, modelBadge = lastModelTag.ifBlank { "Gemma-26B" })
+            }
             postHud(onHudUpdate, errMsg)
             voice.speakAndAwait(errMsg)
             notifyFinished(onTaskFinished, false)
@@ -830,9 +1092,14 @@ class DakshTaskLoop(
     private suspend fun triggerBlockedSensitive(
         taskId: Long,
         step: Int,
+        timelineStepNo: Int,
+        modelBadge: String,
+        history: MutableList<String>,
+        reportToAgentTimeline: Boolean,
         onHudUpdate: (String) -> Unit,
+        onNeedUserInput: ((question: String) -> Unit)?,
         onTaskFinished: ((completedCleanly: Boolean) -> Unit)?,
-    ) {
+    ): String? {
         setStatus(TaskStatus.BLOCKED_SENSITIVE)
         updateMemory(
             taskId,
@@ -841,10 +1108,58 @@ class DakshTaskLoop(
             TaskMemoryStore.STATUS_BLOCKED_SENSITIVE,
         )
         memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, SENSITIVE_STOP_MESSAGE_HI)
-        activeTaskId = -1L
+        if (reportToAgentTimeline) {
+            AgentTimelineStore.setWaitingForUser(
+                stepNumber = timelineStepNo,
+                question = SENSITIVE_STOP_MESSAGE_HI,
+                modelBadge = modelBadge,
+                blockedSensitive = true,
+            )
+        }
         postHud(onHudUpdate, SENSITIVE_STOP_MESSAGE_HI)
         voice.speakAndAwait(SENSITIVE_STOP_MESSAGE_HI)
+
+        if (isCancelled.get() || !scope.isActive) {
+            markStopped(taskId, step, "Cancelled during sensitive check")
+            return null
+        }
+
+        if (onNeedUserInput != null || reportToAgentTimeline) {
+            val deferred = CompletableDeferred<String?>()
+            pendingUserInputDeferred = deferred
+            if (onNeedUserInput != null) {
+                withContext(Dispatchers.Main) {
+                    if (!isCancelled.get()) {
+                        onNeedUserInput(SENSITIVE_STOP_MESSAGE_HI)
+                    } else if (deferred.isActive) {
+                        deferred.complete(null)
+                    }
+                }
+            }
+            val reply = try {
+                withTimeoutOrNull(USER_INPUT_TIMEOUT_MS) { deferred.await() }
+            } finally {
+                pendingUserInputDeferred = null
+            }
+            if (!isCancelled.get() && !reply.isNullOrBlank()) {
+                voice.stopListening()
+                if (reportToAgentTimeline) {
+                    AgentTimelineStore.resumeAfterUserInput(timelineStepNo, reply, modelBadge)
+                }
+                history.add("BLOCKED_SENSITIVE -> USER CONFIRMED: '$reply'")
+                setStatus(TaskStatus.THINKING)
+                updateMemory(taskId, step, "USER CONFIRMED", TaskMemoryStore.STATUS_THINKING)
+                return reply
+            }
+        }
+
+        activeTaskId = -1L
+        setStatus(TaskStatus.BLOCKED_SENSITIVE)
+        if (reportToAgentTimeline) {
+            AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = null)
+        }
         notifyFinished(onTaskFinished, false)
+        return null
     }
 
     private suspend fun performInAppSearchAwait(
@@ -937,10 +1252,10 @@ class DakshTaskLoop(
             "CROSS-APP CLIPBOARD WORKFLOWS: You can act like a human across multiple apps using copy_text, paste_clipboard, and switch_app. " +
             "Example: Open Gemini app -> find chat or open New Chat -> type user prompt -> wait for reply -> use copy_text (text=\"SCREEN\" to auto-copy the latest generated reply, or exact text) -> ask_user \"बॉस, प्रॉम्प्ट कॉपी कर लिया है, अब Google AI Studio (या कहाँ) में पेस्ट करूँ?\" -> switch_app (target=\"Google AI Studio\" or target app) -> select project/input -> paste_clipboard! " +
             "CRITICAL SAFETY LOCK (STRICTLY ONLY THESE THREE): NEVER type/paste into or click Password/Login fields (isPassword / password / पासवर्ड), Money/Payment/UPI actions (\"UPI PIN\", \"MPIN\", \"Bank PIN\", \"Pay Now\", \"Send Money\", \"Transfer\", \"पैसे भेजें\", \"पेमेंट करें\"), or Delete/Reset/Uninstall actions on personal media/critical data (\"Delete photo\", \"Delete video\", \"Move to Trash\", \"Delete permanently\", \"हटाएं\", \"डिलीट करें\", \"Factory Reset\", \"Uninstall\"). If encountered, immediately return action=\"blocked\" with say=\"बॉस, सुरक्षा के लिए यह काम (पैसा / पासवर्ड / डिलीट) आप खुद कन्फ़र्म कर दें।\". All normal actions (opening/switching apps, copying/pasting text, sending messages, searching, scrolling, clicking products/websites) are ALLOWED. " +
-            "For every action, write a short natural 1-line Hindi narration in \"say\" (e.g. \"बॉस, Gemini खोल दिया हूँ...\", \"प्रॉम्प्ट लिख दिया, जवाब का इंतज़ार है...\", \"कॉपी हो गया, अब AI Studio खोल रहा हूँ...\"). " +
+            "DYNAMIC LIVE NARRATION: For every single step, generate a fresh, natural, conversational 1-line Hindi status in \"say\" describing what you are specifically doing right now on this screen in ${persona.hindiName}'s personality (NEVER repeat canned/robotic templates). " +
             "For \"target\", pass the numeric element index (e.g. \"5\") or exact visible label, \"DOWN\"/\"UP\" for scroll, or app name for switch_app/open_app. " +
             "Respond ONLY in raw JSON with no markdown fences matching this exact schema: " +
-            "{\"action\":\"click|type|scroll|back|open_app|switch_app|copy_text|paste_clipboard|ask_user|done|blocked\",\"target\":\"...\",\"text\":\"...\",\"say\":\"short 1-line Hindi narration\"}"
+            "{\"action\":\"click|type|scroll|back|open_app|switch_app|copy_text|paste_clipboard|ask_user|done|blocked\",\"target\":\"...\",\"text\":\"...\",\"say\":\"fresh 1-line Hindi narration\"}"
 
     internal fun parseStepDecision(rawText: String?): StepDecision? {
         if (rawText.isNullOrBlank()) return null
@@ -1025,6 +1340,15 @@ class DakshTaskLoop(
         publishLatestTask(taskId)
         activeTaskId = -1L
         setStatus(TaskStatus.IDLE)
+        if (currentReportToAgentTimeline) {
+            AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = null)
+        }
+    }
+
+    private fun badgeForEscalation(level: Int): String = when {
+        level <= 0 -> "Gemma-26B"
+        level == 1 -> "Gemma-31B"
+        else -> "Flash-3.8"
     }
 
     private fun publishLatestTask(taskId: Long) {
@@ -1064,6 +1388,7 @@ class DakshTaskLoop(
         private const val RETRY_WAIT_MS = 1800L
         private const val INITIAL_APP_SETTLE_MS = 450L
         private const val STEP_UI_SETTLE_MS = 250L
+        private const val USER_INPUT_TIMEOUT_MS = 300_000L
 
         private const val ACTION_CLICK = "click"
         private const val ACTION_TYPE = "type"

@@ -34,9 +34,10 @@ object IntentActionRouter {
     private val helperScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private const val WHATSAPP_PACKAGE = "com.whatsapp"
     private const val YOUTUBE_PACKAGE = "com.google.android.youtube"
-    private const val WHATSAPP_SEND_INITIAL_DELAY_MS = 250L
-    private const val WHATSAPP_SEND_RETRY_DELAY_MS = 250L
-    private const val WHATSAPP_SEND_MAX_ATTEMPTS = 14
+    private const val WHATSAPP_SEND_INITIAL_DELAY_MS = 200L
+    private const val WHATSAPP_SEND_RETRY_DELAY_MS = 200L
+    private const val WHATSAPP_SEND_MAX_ATTEMPTS = 13 // ~2.6s max polling at 200ms
+    private const val WHATSAPP_GESTURE_FALLBACK_AFTER_MS = 350L
     private const val YOUTUBE_PLAY_INITIAL_DELAY_MS = 650L
     private const val YOUTUBE_PLAY_RETRY_DELAY_MS = 300L
     private const val YOUTUBE_PLAY_MAX_ATTEMPTS = 6
@@ -168,6 +169,133 @@ object IntentActionRouter {
         return ExecutionResult(reply)
     }
 
+    /**
+     * AI-First WhatsApp executor: resolves phone/contact, keeps PendingTaskManager updated on
+     * miss (45s TTL), launches WhatsApp immediately IN PARALLEL with speaking dynamicSay,
+     * and triggers 200ms gesture-backed auto-send.
+     */
+    fun executeWhatsAppFromAi(
+        context: Context,
+        contact: String,
+        phone: String,
+        message: String,
+        dynamicSay: String,
+        onAsyncReply: ((String) -> Unit)? = null,
+    ): ExecutionResult {
+        val cleanContact = contact.trim()
+        val cleanPhone = phone.filter { it.isDigit() }
+        val cleanMessage = message.trim()
+
+        if (cleanMessage.isEmpty()) {
+            return ExecutionResult(
+                dynamicSay.ifBlank { "बॉस, क्या मैसेज भेजना है? कृपया बता दीजिए।" },
+            )
+        }
+
+        val (resolvedDigits, displayName) = when {
+            cleanPhone.length >= 10 -> normalizeIndianWhatsAppDigits(cleanPhone) to (cleanContact.ifBlank { cleanPhone.takeLast(10) })
+            cleanContact.isNotBlank() -> {
+                val digitsInContact = PendingTaskManager.extractPhoneDigits(cleanContact)
+                if (digitsInContact != null) {
+                    digitsInContact to cleanContact
+                } else {
+                    if (!ContactMatcher.hasReadContactsPermission(context)) {
+                        PendingTaskManager.setPendingWhatsApp(
+                            messageText = cleanMessage,
+                            contactHint = cleanContact,
+                        )
+                        return ExecutionResult("बॉस, कॉन्टैक्ट खोजने के लिए READ_CONTACTS अनुमति चालू करें, या 10 अंकों का नंबर बता दीजिए।")
+                    }
+                    val match = lookupContactMatch(context, cleanContact)
+                    if (match == null) {
+                        PendingTaskManager.setPendingWhatsApp(
+                            messageText = cleanMessage,
+                            contactHint = cleanContact,
+                        )
+                        return ExecutionResult("बॉस, \"$cleanContact\" नाम से कोई कॉन्टैक्ट नहीं मिला। कृपया सही नाम या 10 अंकों का नंबर बता दीजिए।")
+                    }
+                    val waDigits = normalizeIndianWhatsAppDigits(match.number)
+                    if (waDigits.length < 7) {
+                        PendingTaskManager.setPendingWhatsApp(
+                            messageText = cleanMessage,
+                            contactHint = cleanContact,
+                        )
+                        return ExecutionResult("बॉस, \"$cleanContact\" का सही नंबर नहीं मिला। कृपया 10 अंकों का नंबर बता दीजिए।")
+                    }
+                    waDigits to match.displayName
+                }
+            }
+            else -> {
+                val activeSvc = DakshAccessibilityService.instance
+                if (activeSvc != null && activeSvc.isWhatsAppOpen()) {
+                    return handleWhatsAppInAppTypeSend(
+                        message = cleanMessage,
+                        dynamicSay = dynamicSay,
+                        onAsyncReply = onAsyncReply,
+                    )
+                }
+                PendingTaskManager.setPendingWhatsApp(
+                    messageText = cleanMessage,
+                    contactHint = "",
+                )
+                return ExecutionResult(
+                    dynamicSay.ifBlank { "बॉस, यह मैसेज किसको भेजना है? नाम या नंबर बता दीजिए।" },
+                )
+            }
+        }
+
+        PendingTaskManager.clear()
+        return launchWhatsAppAndAutoSend(
+            context = context,
+            normalizedDigits = resolvedDigits,
+            displayName = displayName,
+            message = cleanMessage,
+            dynamicSay = dynamicSay,
+            onAsyncReply = onAsyncReply,
+        )
+    }
+
+    fun executeYouTubeFromAi(
+        context: Context,
+        query: String,
+        autoplay: Boolean,
+        dynamicSay: String,
+        userPrompt: String = "",
+        onAsyncReply: ((String) -> Unit)? = null,
+    ): ExecutionResult {
+        val cleanQuery = LocalCommandParser.cleanYouTubeQuery(query.trim()).ifBlank { query.trim() }
+        return launchYouTubeUriAndOptionallyPlay(
+            context = context,
+            cleanQuery = cleanQuery,
+            wantsAutoPlay = autoplay,
+            defaultReply = dynamicSay.ifBlank {
+                if (cleanQuery.isNotEmpty()) "YouTube पर $cleanQuery खोल रहा हूँ।" else "YouTube खोल रहा हूँ।"
+            },
+            onAsyncReply = onAsyncReply,
+            invokeAsyncCallback = false,
+            initialAsyncSay = dynamicSay,
+        )
+    }
+
+    fun executeOpenAppFromAi(context: Context, appName: String, dynamicSay: String): String {
+        val base = handleDynamicAppLaunch(context, appName)
+        return if (dynamicSay.isNotBlank() &&
+            !base.contains("इंस्टॉल नहीं") &&
+            !base.contains("खुल नहीं सका") &&
+            !base.contains("साफ़ नहीं मिला")
+        ) {
+            dynamicSay
+        } else {
+            base
+        }
+    }
+
+    fun executeCallFromAi(context: Context, target: String, dynamicSay: String): String =
+        handleCall(context, target, dynamicSay)
+
+    fun executeChromeFromAi(context: Context, query: String, dynamicSay: String): String =
+        handleChrome(context, query, dynamicSay)
+
     private fun handleDynamicAppLaunch(context: Context, rawTarget: String): String {
         val normalizedTarget = LocalCommandParser.normalizeHindiSttTypos(rawTarget)
         val cleaned = LocalCommandParser.stripStopWords(normalizedTarget).ifBlank { normalizedTarget.trim() }
@@ -211,7 +339,7 @@ object IntentActionRouter {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return if (launchIntent != null && tryStartActivity(context, launchIntent)) {
-            "${resolved.label} खोल दिया बॉस! अब बताइए आगे क्या करूँ?"
+            "${resolved.label} खोल दिया बॉस!"
         } else {
             "बॉस, $cleaned खुल नहीं सका।"
         }
@@ -443,9 +571,8 @@ object IntentActionRouter {
     }
 
     /**
-     * Checks if there is an active PendingTaskState (e.g., awaiting a phone number or clarified
-     * contact name after "सही नाम या नंबर बता दीजिए"). Runs BEFORE LocalCommandParser and app
-     * launching so spoken phone numbers NEVER get routed to the App Launcher or Play Store.
+     * Offline-safe follow-up handler: ONLY intercepts explicit phone digits (>= 10) or
+     * explicit cancel words. Never hijacks greetings or general questions!
      */
     fun tryHandlePendingFollowUp(
         context: Context,
@@ -462,7 +589,6 @@ object IntentActionRouter {
             return ExecutionResult("ठीक है बॉस, मैसेज भेजना कैंसल कर दिया।")
         }
 
-        // 1. FIRST check for phone digits (strip spaces, hyphens, "नंबर लिखो", "नंबर है", "मेरा नंबर")
         val extractedDigits = PendingTaskManager.extractPhoneDigits(trimmed)
         if (extractedDigits != null) {
             PendingTaskManager.clear()
@@ -475,33 +601,8 @@ object IntentActionRouter {
             )
         }
 
-        // Allow clearly unrelated device commands (e.g., "टॉर्च बंद करो", "अलार्म लगाओ") to break out
-        if (PendingTaskManager.looksLikeUnrelatedCommand(trimmed)) {
-            PendingTaskManager.clear()
-            return null
-        }
-
-        // 2. Otherwise treat reply as a clarified contact name (NEVER route to Play Store / App Launcher!)
-        val cleanedName = ContactMatcher.stripFillerWords(trimmed).ifBlank { trimmed }
-        val match = ContactMatcher.findBestMatch(context, cleanedName, forceRefreshIfMiss = true)
-        if (match != null) {
-            val normalizedDigits = normalizeIndianWhatsAppDigits(match.number)
-            if (normalizedDigits.length >= 10) {
-                PendingTaskManager.clear()
-                return launchWhatsAppAndAutoSend(
-                    context = context,
-                    normalizedDigits = normalizedDigits,
-                    displayName = match.displayName,
-                    message = pending.messageText,
-                    onAsyncReply = onAsyncReply,
-                )
-            }
-        }
-
-        // Keep PendingTaskState active until user gives a valid name/number or cancels (2-min TTL)
-        return ExecutionResult(
-            "बॉस, '$cleanedName' नाम से भी कोई कॉन्टैक्ट नहीं मिला। कृपया सही नाम या 10 अंकों का नंबर बता दीजिए।",
-        )
+        // Do not trap non-digit speech offline; let normal routing handle it and drop stale state.
+        return null
     }
 
     private fun handleWhatsAppMessage(
@@ -612,6 +713,7 @@ object IntentActionRouter {
         normalizedDigits: String,
         displayName: String,
         message: String,
+        dynamicSay: String = "",
         onAsyncReply: ((String) -> Unit)?,
     ): ExecutionResult {
         val waUri = Uri.parse(
@@ -621,6 +723,9 @@ object IntentActionRouter {
             setPackage(WHATSAPP_PACKAGE)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
+
+        // Hide floating orb/bubble briefly so it never steals touch focus from WhatsApp's Send button
+        com.daksh.assistant.ui.FloatingDakshService.temporarilyHideOverlay(2000L)
 
         var launched = tryStartActivity(context, waIntent)
         if (!launched) {
@@ -644,9 +749,10 @@ object IntentActionRouter {
                 attempt = 1,
                 delayMs = WHATSAPP_SEND_INITIAL_DELAY_MS,
                 onAsyncReply = onAsyncReply,
+                previousInputText = message,
             )
             return ExecutionResult(
-                reply = "जी बॉस, $displayName को व्हाट्सएप मैसेज भेज रहा हूँ...",
+                reply = dynamicSay.ifBlank { "जी बॉस, $displayName को व्हाट्सएप मैसेज भेज रहा हूँ।" },
                 awaitingAsyncReply = true,
             )
         }
@@ -656,12 +762,14 @@ object IntentActionRouter {
             attempt = 1,
             delayMs = WHATSAPP_SEND_INITIAL_DELAY_MS,
             onAsyncReply = {},
+            previousInputText = message,
         )
-        return ExecutionResult("जी बॉस, $displayName के लिए मैसेज भेजने की कोशिश कर रहा हूँ।")
+        return ExecutionResult(dynamicSay.ifBlank { "जी बॉस, $displayName को व्हाट्सएप मैसेज भेज रहा हूँ।" })
     }
 
     private fun handleWhatsAppInAppTypeSend(
         message: String,
+        dynamicSay: String = "",
         onAsyncReply: ((String) -> Unit)?,
     ): ExecutionResult {
         val cleanedMessage = message.trim()
@@ -673,6 +781,7 @@ object IntentActionRouter {
         if (!service.isWhatsAppOpen()) {
             return ExecutionResult("बॉस, किसको मैसेज करना है? नाम या नंबर बता दीजिए।")
         }
+        com.daksh.assistant.ui.FloatingDakshService.temporarilyHideOverlay(2000L)
         val typed = service.typeInWhatsAppChatBox(cleanedMessage)
         if (!typed) {
             return ExecutionResult("बॉस, पहले चैट बॉक्स खोलिए या कॉन्टैक्ट का नाम बताइए।")
@@ -683,9 +792,10 @@ object IntentActionRouter {
                 attempt = 1,
                 delayMs = WHATSAPP_SEND_INITIAL_DELAY_MS,
                 onAsyncReply = onAsyncReply,
+                previousInputText = cleanedMessage,
             )
             return ExecutionResult(
-                reply = "बॉस, मैसेज टाइप करके भेज रहा हूँ...",
+                reply = dynamicSay.ifBlank { "बॉस, मैसेज टाइप करके भेज रहा हूँ।" },
                 awaitingAsyncReply = true,
             )
         }
@@ -694,8 +804,9 @@ object IntentActionRouter {
             attempt = 1,
             delayMs = WHATSAPP_SEND_INITIAL_DELAY_MS,
             onAsyncReply = {},
+            previousInputText = cleanedMessage,
         )
-        return ExecutionResult("भेज दिया बॉस।")
+        return ExecutionResult(dynamicSay.ifBlank { "भेज दिया बॉस।" })
     }
 
     private fun handleInAppScroll(direction: String): String {
@@ -793,6 +904,9 @@ object IntentActionRouter {
         onAsyncReply: (String) -> Unit,
         sendFired: Boolean = false,
         previousInputText: String = "",
+        firstClickAttemptAtMs: Long = 0L,
+        observedNonEmptyInput: Boolean = false,
+        gestureTriggered: Boolean = false,
     ) {
         mainHandler.postDelayed(
             {
@@ -801,19 +915,60 @@ object IntentActionRouter {
                     onAsyncReply("बॉस, व्हाट्सएप खोल दिया है। ऑटो-सेंड के लिए Accessibility Service चालू करें।")
                     return@postDelayed
                 }
-                val currentInput = service.getWhatsAppChatInputText().orEmpty()
-                val trackedText = previousInputText.ifBlank { currentInput }
 
-                if (sendFired && service.isWhatsAppInputCleared(trackedText)) {
+                val currentInput = service.getWhatsAppChatInputText()
+                val sawNonEmptyNow = !currentInput.isNullOrBlank() &&
+                    !currentInput.trim().equals("message", ignoreCase = true) &&
+                    !currentInput.trim().equals("type a message", ignoreCase = true) &&
+                    !currentInput.trim().equals("मैसेज", ignoreCase = true)
+                val nowObservedDraft = observedNonEmptyInput || sawNonEmptyNow
+                val trackedText = if (sawNonEmptyNow) {
+                    currentInput!!.trim()
+                } else {
+                    previousInputText
+                }
+
+                // Only claim "भेज दिया बॉस।" when send was fired AND EditText actually cleared!
+                if (sendFired && nowObservedDraft && service.isWhatsAppInputCleared(trackedText)) {
                     onAsyncReply("भेज दिया बॉस।")
                     return@postDelayed
                 }
 
-                val clickedNow = service.clickWhatsAppSendButton()
-                val nowSendFired = sendFired || clickedNow
-                if (nowSendFired && service.isWhatsAppInputCleared(trackedText)) {
-                    onAsyncReply("भेज दिया बॉस।")
-                    return@postDelayed
+                val nowMs = System.currentTimeMillis()
+                var nextFirstClickMs = firstClickAttemptAtMs
+                var nextSendFired = sendFired
+                var nextGestureTriggered = gestureTriggered
+
+                // Only trigger Send once the chat EditText has appeared with the message
+                if (currentInput != null) {
+                    com.daksh.assistant.ui.FloatingDakshService.temporarilyHideOverlay(2000L)
+
+                    val actionClickOk = if (firstClickAttemptAtMs == 0L) {
+                        nextFirstClickMs = nowMs
+                        service.clickWhatsAppSendButton()
+                    } else {
+                        false
+                    }
+                    if (actionClickOk) {
+                        nextSendFired = true
+                    }
+
+                    val elapsedSinceFirstClick = if (nextFirstClickMs > 0L) nowMs - nextFirstClickMs else 0L
+                    val needsGestureTap = (!actionClickOk && firstClickAttemptAtMs == 0L) ||
+                        (elapsedSinceFirstClick >= WHATSAPP_GESTURE_FALLBACK_AFTER_MS && sawNonEmptyNow)
+
+                    if (needsGestureTap && (!gestureTriggered || attempt % 2 == 1)) {
+                        val gestureOk = service.tapWhatsAppSendViaGesture()
+                        if (gestureOk) {
+                            nextGestureTriggered = true
+                            nextSendFired = true
+                        }
+                    }
+
+                    if (nextSendFired && nowObservedDraft && service.isWhatsAppInputCleared(trackedText)) {
+                        onAsyncReply("भेज दिया बॉस।")
+                        return@postDelayed
+                    }
                 }
 
                 if (attempt < WHATSAPP_SEND_MAX_ATTEMPTS) {
@@ -822,11 +977,14 @@ object IntentActionRouter {
                         attempt = attempt + 1,
                         delayMs = WHATSAPP_SEND_RETRY_DELAY_MS,
                         onAsyncReply = onAsyncReply,
-                        sendFired = nowSendFired,
+                        sendFired = nextSendFired,
                         previousInputText = trackedText,
+                        firstClickAttemptAtMs = nextFirstClickMs,
+                        observedNonEmptyInput = nowObservedDraft,
+                        gestureTriggered = nextGestureTriggered,
                     )
                 } else {
-                    onAsyncReply("बॉस, व्हाट्सएप खुल गया लेकिन Send की पुष्टि नहीं हुई। कृपया एक बार देख लीजिए।")
+                    onAsyncReply("बॉस, व्हाट्सएप पर मैसेज तैयार है, कृपया Send बटन देख लीजिए।")
                 }
             },
             delayMs,
@@ -1030,6 +1188,7 @@ object IntentActionRouter {
         defaultReply: String,
         onAsyncReply: ((String) -> Unit)?,
         invokeAsyncCallback: Boolean,
+        initialAsyncSay: String = "",
     ): ExecutionResult {
         val ytUri = if (cleanQuery.isNotEmpty()) {
             Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(cleanQuery)}")
@@ -1070,7 +1229,7 @@ object IntentActionRouter {
                     onAsyncReply = onAsyncReply,
                 )
                 return ExecutionResult(
-                    reply = "YouTube पर $cleanQuery खोल रहा हूँ...",
+                    reply = initialAsyncSay.ifBlank { defaultReply.ifBlank { "YouTube पर $cleanQuery खोल रहा हूँ।" } },
                     awaitingAsyncReply = true,
                 )
             }
@@ -1079,7 +1238,7 @@ object IntentActionRouter {
                 delayMs = YOUTUBE_PLAY_INITIAL_DELAY_MS,
                 onAsyncReply = {},
             )
-            return ExecutionResult("बॉस, पहला वीडियो प्ले कर दिया।")
+            return ExecutionResult(defaultReply.ifBlank { "बॉस, पहला वीडियो प्ले कर दिया।" })
         }
 
         val msg = defaultReply.ifBlank {

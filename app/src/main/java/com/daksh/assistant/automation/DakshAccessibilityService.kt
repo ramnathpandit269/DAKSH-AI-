@@ -1,10 +1,12 @@
 package com.daksh.assistant.automation
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
+import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
@@ -766,6 +768,126 @@ class DakshAccessibilityService : AccessibilityService() {
         }
 
         return false
+    }
+
+    /**
+     * Resolves center screen coordinates (x, y) of the WhatsApp Send button from a fresh
+     * rootInActiveWindow, falling back to bottom-right edge aligned with the chat EditText row.
+     */
+    fun findWhatsAppSendButtonCoordinates(): Pair<Float, Float>? {
+        val root = rootInActiveWindow ?: return null
+        val pkg = root.packageName?.toString()?.lowercase().orEmpty()
+        if (pkg.isNotBlank() && !pkg.contains("whatsapp")) return null
+
+        val rect = Rect()
+        val idTarget = findNodeByPredicate(root) { node ->
+            val resId = node.viewIdResourceName?.trim()?.lowercase().orEmpty()
+            resId.endsWith(":id/send") || resId.endsWith(":id/send_btn")
+        }
+        if (idTarget != null) {
+            idTarget.getBoundsInScreen(rect)
+            if (!rect.isEmpty) {
+                return rect.exactCenterX() to rect.exactCenterY()
+            }
+        }
+
+        val labelTarget = findNodeByPredicate(root) { node ->
+            val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+            val txt = node.text?.toString()?.trim()?.lowercase().orEmpty()
+            val matches = desc == "send" || desc == "send message" || desc == "भेजें" ||
+                desc.contains("send message") || txt == "send" || txt == "भेजें"
+            matches && hasClickableAncestor(node)
+        }
+        if (labelTarget != null) {
+            labelTarget.getBoundsInScreen(rect)
+            if (!rect.isEmpty) {
+                return rect.exactCenterX() to rect.exactCenterY()
+            }
+        }
+
+        val editNode = findWhatsAppMessageEditText(root)
+        if (editNode != null) {
+            val editRect = Rect()
+            editNode.getBoundsInScreen(editRect)
+            if (!editRect.isEmpty) {
+                val editCenterY = editRect.exactCenterY()
+                val maxRowDelta = maxOf(editRect.height() * 0.9f, 72f)
+                val candidates = mutableListOf<Pair<AccessibilityNodeInfo, Int>>()
+                collectNodesMatching(root, candidates) { node ->
+                    val cls = node.className?.toString().orEmpty()
+                    val isImageBtn = cls.contains("ImageButton", ignoreCase = true) ||
+                        cls.contains("ImageView", ignoreCase = true)
+                    if (!isImageBtn || !hasClickableAncestor(node)) return@collectNodesMatching false
+                    val nodeRect = Rect()
+                    node.getBoundsInScreen(nodeRect)
+                    if (nodeRect.isEmpty) return@collectNodesMatching false
+                    val sameRow = kotlin.math.abs(nodeRect.exactCenterY() - editCenterY) <= maxRowDelta
+                    val toTheRight = nodeRect.centerX() >= editRect.right - 20
+                    sameRow && toTheRight
+                }
+                val rightmost = candidates.maxByOrNull { it.second }?.first
+                if (rightmost != null) {
+                    rightmost.getBoundsInScreen(rect)
+                    if (!rect.isEmpty) {
+                        return rect.exactCenterX() to rect.exactCenterY()
+                    }
+                }
+
+                // Fallback: rightmost bottom circular Send FAB aligned with the chat EditText row
+                val metrics = resources.displayMetrics
+                val screenW = metrics.widthPixels.toFloat().coerceAtLeast(1f)
+                val density = metrics.density.coerceAtLeast(1f)
+                val fallbackX = if (screenW - editRect.right > 28f * density) {
+                    (editRect.right + (screenW - editRect.right) * 0.52f).coerceIn(
+                        editRect.right + 12f,
+                        screenW - 14f * density,
+                    )
+                } else {
+                    (screenW - 36f * density).coerceAtLeast(16f)
+                }
+                return fallbackX to editRect.exactCenterY()
+            }
+        }
+        return null
+    }
+
+    fun dispatchTapGesture(
+        x: Float,
+        y: Float,
+        durationMs: Long = 60L,
+        onCompleted: ((Boolean) -> Unit)? = null,
+    ): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        if (x < 0f || y < 0f) return false
+        val path = Path().apply { moveTo(x, y) }
+        val stroke = GestureDescription.StrokeDescription(
+            path,
+            0L,
+            durationMs.coerceIn(30L, 120L),
+        )
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        return try {
+            dispatchGesture(
+                gesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        onCompleted?.invoke(true)
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        onCompleted?.invoke(false)
+                    }
+                },
+                mainHandler,
+            )
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun tapWhatsAppSendViaGesture(onCompleted: ((Boolean) -> Unit)? = null): Boolean {
+        val (x, y) = findWhatsAppSendButtonCoordinates() ?: return false
+        return dispatchTapGesture(x = x, y = y, durationMs = 60L, onCompleted = onCompleted)
     }
 
     private fun extractEditableText(node: AccessibilityNodeInfo): String {

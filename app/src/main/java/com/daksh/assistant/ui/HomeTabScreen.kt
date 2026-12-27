@@ -247,7 +247,7 @@ fun HomeTabScreen(
                 }
             }
 
-            // Bottom Action Dock: TASK pill (weight 1f, 52dp) + 64dp circular Mic + LIVE pill (weight 1f, 52dp)
+            // Bottom Action Dock: TASK pill (weight 1f, 48dp) + 56dp circular Mic + LIVE pill (weight 1f, 48dp)
             val personaPrimary = Color(activePersona.primaryColorHex)
             val personaSecondary = Color(activePersona.secondaryColorHex)
             val personaAccent = Color(activePersona.accentColorHex)
@@ -255,9 +255,9 @@ fun HomeTabScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
+                    .padding(horizontal = 4.dp)
                     .padding(bottom = 26.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 TaskPillButton(
@@ -315,13 +315,13 @@ private fun GlowingMicDockButton(
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .size(72.dp)
+            .size(64.dp)
             .scale(pulseScale),
     ) {
         // Soft outer halo ring matching active persona color
         Box(
             modifier = Modifier
-                .size(72.dp)
+                .size(64.dp)
                 .clip(CircleShape)
                 .background(
                     brush = Brush.radialGradient(
@@ -333,11 +333,11 @@ private fun GlowingMicDockButton(
                 ),
         )
 
-        // Clickable main round mic button (64dp >= 48dp touch target)
+        // Clickable main round mic button (56dp >= 48dp touch target)
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(64.dp)
+                .size(56.dp)
                 .clip(CircleShape)
                 .background(
                     brush = if (isListening) {
@@ -359,7 +359,7 @@ private fun GlowingMicDockButton(
                 imageVector = if (isListening) Icons.Rounded.Stop else Icons.Rounded.Mic,
                 contentDescription = null,
                 tint = VoidBlack,
-                modifier = Modifier.size(30.dp),
+                modifier = Modifier.size(26.dp),
             )
         }
     }
@@ -400,13 +400,13 @@ private fun LivePillButton(
     val shape = RoundedCornerShape(999.dp)
     Box(
         contentAlignment = Alignment.Center,
-        modifier = modifier.height(52.dp),
+        modifier = modifier.height(48.dp),
     ) {
         if (isLiveMode) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(52.dp)
+                    .height(48.dp)
                     .clip(shape)
                     .background(
                         Brush.horizontalGradient(
@@ -423,7 +423,7 @@ private fun LivePillButton(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(52.dp)
+                .height(48.dp)
                 .clip(shape)
                 .background(
                     if (isLiveMode) {
@@ -447,17 +447,17 @@ private fun LivePillButton(
                     shape = shape,
                 )
                 .clickable(onClick = onClick)
-                .padding(horizontal = 12.dp)
+                .padding(horizontal = 8.dp)
                 .semantics { contentDescription = desc }
                 .testTag("home_live_button"),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
         ) {
             Icon(
                 imageVector = Icons.Rounded.GraphicEq,
                 contentDescription = null,
                 tint = if (isLiveMode) VoidBlack.copy(alpha = 0.72f + dotAlpha * 0.28f) else secondaryColor,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(16.dp),
             )
 
             Text(
@@ -465,12 +465,13 @@ private fun LivePillButton(
                 style = MaterialTheme.typography.titleSmall.copy(
                     fontFamily = SpaceGroteskFontFamily,
                     fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.2.sp,
+                    fontSize = 12.sp,
+                    letterSpacing = 0.6.sp,
                 ),
                 color = if (isLiveMode) VoidBlack else secondaryColor,
                 maxLines = 1,
                 softWrap = false,
-                overflow = TextOverflow.Ellipsis,
+                overflow = TextOverflow.Clip,
             )
         }
     }
@@ -491,7 +492,7 @@ private fun TaskPillButton(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(52.dp)
+            .height(48.dp)
             .clip(shape)
             .background(
                 if (isActive) {
@@ -511,29 +512,30 @@ private fun TaskPillButton(
                 shape = shape,
             )
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp)
+            .padding(horizontal = 8.dp)
             .semantics { contentDescription = desc }
             .testTag("home_task_button"),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
     ) {
         Icon(
             imageVector = Icons.Rounded.AutoMode,
             contentDescription = null,
             tint = if (isActive) VoidBlack else primaryColor,
-            modifier = Modifier.size(18.dp),
+            modifier = Modifier.size(16.dp),
         )
         Text(
             text = stringResource(R.string.task_button_label),
             style = MaterialTheme.typography.titleSmall.copy(
                 fontFamily = SpaceGroteskFontFamily,
                 fontWeight = FontWeight.Bold,
-                letterSpacing = 1.2.sp,
+                fontSize = 12.sp,
+                letterSpacing = 0.6.sp,
             ),
             color = if (isActive) VoidBlack else primaryColor,
             maxLines = 1,
             softWrap = false,
-            overflow = TextOverflow.Ellipsis,
+            overflow = TextOverflow.Clip,
         )
     }
 }

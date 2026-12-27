@@ -17,9 +17,11 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.RocketLaunch
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.RocketLaunch
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -42,10 +44,13 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.daksh.assistant.agent.AgentTimelineUiState
 import com.daksh.assistant.data.PersonaConfig
 import com.daksh.assistant.data.PersonaRegistry
 import com.daksh.assistant.data.PersonaVoiceGender
@@ -70,6 +75,12 @@ enum class DakshTab(
         selectedIcon = Icons.Rounded.AutoAwesome,
         unselectedIcon = Icons.Outlined.AutoAwesome,
         testTag = "nav_tab_home",
+    ),
+    AGENT(
+        labelRes = R.string.nav_agent,
+        selectedIcon = Icons.Rounded.RocketLaunch,
+        unselectedIcon = Icons.Outlined.RocketLaunch,
+        testTag = "nav_tab_agent",
     ),
     TASKS(
         labelRes = R.string.nav_tasks,
@@ -129,6 +140,18 @@ fun DakshScreen(
     isTaskModeActive: Boolean = false,
     onClearTtsError: () -> Unit = {},
     onToggleCinematicOrbDance: (Boolean) -> Unit = {},
+    agentTimelineState: AgentTimelineUiState = AgentTimelineUiState(),
+    agentInlineReplyInput: String = "",
+    isAgentPromptListening: Boolean = false,
+    isAgentReplyListening: Boolean = false,
+    onAgentPromptChanged: (String) -> Unit = {},
+    onAgentPromptMicClicked: () -> Unit = {},
+    onAgentStartClicked: () -> Unit = {},
+    onAgentStopClicked: () -> Unit = {},
+    onAgentInlineReplyChanged: (String) -> Unit = {},
+    onAgentInlineReplyMicClicked: () -> Unit = {},
+    onAgentInlineReplySubmitted: () -> Unit = {},
+    onAgentQuickConfirmBlocked: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var selectedTab by rememberSaveable { mutableStateOf(DakshTab.HOME) }
@@ -221,6 +244,23 @@ fun DakshScreen(
                             onMicClicked = onSpeakButtonClicked,
                             onToggleLiveMode = onToggleLiveMode,
                             onTaskModeClicked = onStartTaskMode,
+                        )
+
+                        DakshTab.AGENT -> AgentScreen(
+                            timelineState = agentTimelineState,
+                            inlineReplyInput = agentInlineReplyInput,
+                            isPromptListening = isAgentPromptListening,
+                            isReplyListening = isAgentReplyListening,
+                            voiceError = uiState.voiceError,
+                            activePersona = activePersona,
+                            onPromptChanged = onAgentPromptChanged,
+                            onPromptMicClicked = onAgentPromptMicClicked,
+                            onStartClicked = onAgentStartClicked,
+                            onStopClicked = onAgentStopClicked,
+                            onInlineReplyChanged = onAgentInlineReplyChanged,
+                            onInlineReplyMicClicked = onAgentInlineReplyMicClicked,
+                            onInlineReplySubmit = onAgentInlineReplySubmitted,
+                            onQuickConfirmBlocked = onAgentQuickConfirmBlocked,
                         )
 
                         DakshTab.TASKS -> TasksTabScreen(
@@ -320,8 +360,12 @@ private fun DakshBottomNavBar(
                             style = MaterialTheme.typography.labelMedium.copy(
                                 fontFamily = NotoSansDevanagariFontFamily,
                                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                fontSize = 11.sp,
+                                letterSpacing = 0.sp,
                             ),
                             maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     },
                     colors = NavigationBarItemDefaults.colors(

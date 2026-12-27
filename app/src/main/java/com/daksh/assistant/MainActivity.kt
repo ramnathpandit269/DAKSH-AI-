@@ -59,6 +59,10 @@ class MainActivity : ComponentActivity() {
                 val isTaskModeActive by FloatingDakshService.isTaskModeActive.collectAsStateWithLifecycle()
                 val liveTaskUpdate by DakshTaskLoop.latestTaskUpdate.collectAsStateWithLifecycle()
                 val chatUpdatedSeq by TaskMemoryStore.chatUpdatedSeq.collectAsStateWithLifecycle()
+                val agentTimelineState by viewModel.agentTimelineState.collectAsStateWithLifecycle()
+                val agentInlineReplyInput by viewModel.agentInlineReplyInput.collectAsStateWithLifecycle()
+                val isAgentPromptListening by viewModel.isAgentPromptListening.collectAsStateWithLifecycle()
+                val isAgentReplyListening by viewModel.isAgentReplyListening.collectAsStateWithLifecycle()
                 val taskMemoryStore = remember { TaskMemoryStore(applicationContext) }
 
                 var hasOverlayPermission by remember {
@@ -97,6 +101,8 @@ class MainActivity : ComponentActivity() {
                 var startServiceAfterMicGrant by remember { mutableStateOf(false) }
                 var startLiveAfterMicGrant by remember { mutableStateOf(false) }
                 var startTaskModeAfterMicGrant by remember { mutableStateOf(false) }
+                var startAgentPromptMicAfterGrant by remember { mutableStateOf(false) }
+                var startAgentReplyMicAfterGrant by remember { mutableStateOf(false) }
                 var launchVisionAfterCameraGrant by remember { mutableStateOf(false) }
 
                 LaunchedEffect(Unit) {
@@ -180,6 +186,14 @@ class MainActivity : ComponentActivity() {
                                 startLiveAfterMicGrant = false
                                 viewModel.startLiveMode()
                             }
+                            startAgentPromptMicAfterGrant -> {
+                                startAgentPromptMicAfterGrant = false
+                                viewModel.onAgentPromptMicClicked()
+                            }
+                            startAgentReplyMicAfterGrant -> {
+                                startAgentReplyMicAfterGrant = false
+                                viewModel.onAgentInlineReplyMicClicked()
+                            }
                             else -> {
                                 viewModel.onSpeakButtonClicked()
                             }
@@ -188,6 +202,8 @@ class MainActivity : ComponentActivity() {
                         startTaskModeAfterMicGrant = false
                         startServiceAfterMicGrant = false
                         startLiveAfterMicGrant = false
+                        startAgentPromptMicAfterGrant = false
+                        startAgentReplyMicAfterGrant = false
                         viewModel.onMicPermissionDenied()
                     }
                 }
@@ -263,6 +279,9 @@ class MainActivity : ComponentActivity() {
                         } else {
                             startServiceAfterMicGrant = false
                             startLiveAfterMicGrant = false
+                            startTaskModeAfterMicGrant = false
+                            startAgentPromptMicAfterGrant = false
+                            startAgentReplyMicAfterGrant = false
                             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                         }
                     },
@@ -353,6 +372,40 @@ class MainActivity : ComponentActivity() {
                     isTaskModeActive = isTaskModeActive,
                     onClearTtsError = viewModel::onClearTtsError,
                     onToggleCinematicOrbDance = viewModel::onToggleCinematicOrbDance,
+                    agentTimelineState = agentTimelineState,
+                    agentInlineReplyInput = agentInlineReplyInput,
+                    isAgentPromptListening = isAgentPromptListening,
+                    isAgentReplyListening = isAgentReplyListening,
+                    onAgentPromptChanged = viewModel::onAgentPromptChanged,
+                    onAgentPromptMicClicked = {
+                        if (hasMicPermission() || isAgentPromptListening) {
+                            viewModel.onAgentPromptMicClicked()
+                        } else {
+                            startServiceAfterMicGrant = false
+                            startLiveAfterMicGrant = false
+                            startTaskModeAfterMicGrant = false
+                            startAgentReplyMicAfterGrant = false
+                            startAgentPromptMicAfterGrant = true
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    },
+                    onAgentStartClicked = viewModel::onAgentStartClicked,
+                    onAgentStopClicked = viewModel::onAgentStopClicked,
+                    onAgentInlineReplyChanged = viewModel::onAgentInlineReplyChanged,
+                    onAgentInlineReplyMicClicked = {
+                        if (hasMicPermission() || isAgentReplyListening) {
+                            viewModel.onAgentInlineReplyMicClicked()
+                        } else {
+                            startServiceAfterMicGrant = false
+                            startLiveAfterMicGrant = false
+                            startTaskModeAfterMicGrant = false
+                            startAgentPromptMicAfterGrant = false
+                            startAgentReplyMicAfterGrant = true
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    },
+                    onAgentInlineReplySubmitted = viewModel::onAgentInlineReplySubmitted,
+                    onAgentQuickConfirmBlocked = viewModel::onAgentQuickConfirmBlocked,
                 )
             }
         }

@@ -30,10 +30,11 @@ object SmartModelRouter {
         savedModel: String,
         kind: RouteKind = RouteKind.TASK_STEP,
         escalationLevel: Int = 0,
+        strictHighQuota: Boolean = false,
     ): List<String> {
         val ordered = LinkedHashSet<String>()
         val trimmed = savedModel.trim()
-        val isAuto = trimmed.isEmpty() || trimmed == GeminiModels.AUTO
+        val isAuto = strictHighQuota || trimmed.isEmpty() || trimmed == GeminiModels.AUTO
 
         if (!isAuto && trimmed in GeminiModels.supported) {
             ordered.add(trimmed)
@@ -72,6 +73,7 @@ object SmartModelRouter {
         savedModel: String,
         userText: String,
         hasImage: Boolean = false,
+        forceDetailedChat: Boolean = false,
     ): List<String> {
         val ordered = LinkedHashSet<String>()
         val trimmed = savedModel.trim()
@@ -80,7 +82,7 @@ object SmartModelRouter {
         if (!isAuto && trimmed in GeminiModels.supported) {
             ordered.add(trimmed)
         } else {
-            val primary = classifyChatPrimaryModel(userText, hasImage)
+            val primary = classifyChatPrimaryModel(userText, hasImage, forceDetailedChat)
             ordered.add(primary)
         }
 
@@ -102,7 +104,24 @@ object SmartModelRouter {
         return ordered.toList()
     }
 
-    internal fun classifyChatPrimaryModel(userText: String, hasImage: Boolean): String {
+    fun isCasualGreeting(userText: String): Boolean {
+        val cleaned = userText.trim()
+        if (cleaned.isEmpty()) return false
+        val lower = cleaned.lowercase()
+        if (lower.contains("?") || lower.contains("।?")) return false
+        if (DETAIL_QUESTION_KEYWORDS.any { lower.contains(it) }) return false
+        val words = cleaned.split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (words.size > 3) return false
+        return LIGHT_CHAT_EXACT_OR_TOKEN.any { token ->
+            lower == token || lower.startsWith("$token ") || lower.endsWith(" $token")
+        }
+    }
+
+    internal fun classifyChatPrimaryModel(
+        userText: String,
+        hasImage: Boolean,
+        forceDetailedChat: Boolean = false,
+    ): String {
         if (hasImage) return GeminiModels.FLASH_38
 
         val cleaned = userText.trim()
@@ -112,13 +131,16 @@ object SmartModelRouter {
             return GeminiModels.FLASH_38
         }
 
-        val words = cleaned.split(Regex("\\s+")).filter { it.isNotBlank() }
-        val isLightGreeting = LIGHT_CHAT_EXACT_OR_TOKEN.any { token ->
-            lower == token || (words.size <= 4 && lower.contains(token))
+        if (forceDetailedChat && !isCasualGreeting(cleaned)) {
+            return GeminiModels.FLASH_LITE
         }
-        val asksDetailedExplanation = DETAIL_QUESTION_KEYWORDS.any { lower.contains(it) }
 
-        if ((words.size <= 4 && !asksDetailedExplanation) || isLightGreeting) {
+        val words = cleaned.split(Regex("\\s+")).filter { it.isNotBlank() }
+        val isLightGreeting = isCasualGreeting(cleaned)
+        val asksDetailedExplanation = lower.contains("?") ||
+            DETAIL_QUESTION_KEYWORDS.any { lower.contains(it) }
+
+        if ((words.size <= 3 && !asksDetailedExplanation) || isLightGreeting) {
             return GeminiModels.GEMMA_26B
         }
 
@@ -129,7 +151,7 @@ object SmartModelRouter {
         GeminiModels.GEMMA_26B -> "Gemma-26B"
         GeminiModels.GEMMA_31B -> "Gemma-31B"
         GeminiModels.FLASH_LITE -> "Flash-Lite"
-        GeminiModels.FLASH_38 -> "3.8-Flash"
+        GeminiModels.FLASH_38 -> "Flash-3.8"
         GeminiModels.AUTO -> "AUTO"
         "gemini-4-hydrogen" -> "Hydrogen-4"
         "gemma-4" -> "Gemma-4"
@@ -168,6 +190,10 @@ object SmartModelRouter {
         "samjhao",
         "समझाओ",
         "समझाइए",
+        "बताओ",
+        "बताइए",
+        "batao",
+        "bataiye",
         "विस्तार",
         "परिभाषा",
         "इतिहास",
@@ -176,10 +202,23 @@ object SmartModelRouter {
         "essay",
         "निबंध",
         "why ",
+        "what ",
+        "who ",
+        "how ",
+        "when ",
+        "where ",
+        "कौन",
+        "कब",
+        "कहाँ",
+        "कहां",
+        "किसने",
+        "कितना",
         "क्यों",
         "क्या होता",
         "क्या है",
-        "कैसे काम",
+        "कैसे",
+        "कर सकती हो",
+        "कर सकते हो",
     )
 
     private val LIGHT_CHAT_EXACT_OR_TOKEN = listOf(
@@ -192,6 +231,18 @@ object SmartModelRouter {
         "प्रणाम",
         "हेलो",
         "हाय",
+        "दक्ष",
+        "माया",
+        "जार्विस",
+        "नोवा",
+        "अल्ट्रॉन",
+        "रुद्र",
+        "daksh",
+        "maya",
+        "jarvis",
+        "nova",
+        "ultron",
+        "rudra",
         "कैसे हो",
         "कैसी हो",
         "क्या हाल",

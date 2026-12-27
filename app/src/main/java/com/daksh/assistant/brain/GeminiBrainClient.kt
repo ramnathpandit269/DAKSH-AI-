@@ -1,6 +1,7 @@
 package com.daksh.assistant.brain
 
 import android.util.Base64
+import com.daksh.assistant.actions.PendingTaskState
 import com.daksh.assistant.data.GeminiModels
 import com.daksh.assistant.data.PersonaConfig
 import com.daksh.assistant.data.PersonaRegistry
@@ -30,6 +31,17 @@ data class DakshAction(
     val needsConfirm: Boolean,
 )
 
+data class OnlineCommandDecision(
+    val intent: String,
+    val contact: String,
+    val phone: String,
+    val message: String,
+    val query: String,
+    val autoplay: Boolean,
+    val app: String,
+    val say: String,
+)
+
 class GeminiBrainClient(
     private val prefsManager: SecurePrefsManager,
     private val client: OkHttpClient = defaultHttpClient(),
@@ -40,6 +52,7 @@ class GeminiBrainClient(
     suspend fun askDaksh(
         userText: String,
         screenContextHint: String = "",
+        forceDetailedChat: Boolean = false,
         onStatus: (String) -> Unit,
         onStreamReply: ((String) -> Unit)? = null,
         onSentenceChunk: ((sentence: String, isFirstSentence: Boolean) -> Unit)? = null,
@@ -82,6 +95,7 @@ class GeminiBrainClient(
             savedModel = prefsManager.getSelectedModel(),
             userText = cleanedInput,
             hasImage = false,
+            forceDetailedChat = forceDetailedChat,
         )
         val payload = buildPayloadJson(promptWithContext, maxOutputTokens = STREAM_MAX_OUTPUT_TOKENS).toString()
         runStreamingWithFallback(
@@ -216,6 +230,7 @@ class GeminiBrainClient(
         systemInstructionText: String,
         userText: String,
         escalationLevel: Int = 0,
+        strictHighQuota: Boolean = false,
         onModelUsed: ((String) -> Unit)? = null,
         onStatus: (String) -> Unit,
         onResult: (String?) -> Unit,
@@ -230,6 +245,7 @@ class GeminiBrainClient(
             savedModel = prefsManager.getSelectedModel(),
             kind = SmartModelRouter.RouteKind.TASK_STEP,
             escalationLevel = escalationLevel,
+            strictHighQuota = strictHighQuota,
         )
         val basePayload = buildCustomPayloadJson(systemInstructionText, userText).toString()
         emitStatus(onStatus, STATUS_THINKING)
@@ -506,6 +522,8 @@ class GeminiBrainClient(
         goal: String,
         compactNodes: String,
         escalationLevel: Int = 0,
+        strictHighQuota: Boolean = false,
+        onModelUsed: ((String) -> Unit)? = null,
     ): Int? {
         if (goal.isBlank() || compactNodes.isBlank()) return null
         val systemPrompt =
@@ -520,6 +538,8 @@ class GeminiBrainClient(
             maxOutputTokens = 48,
             routeKind = SmartModelRouter.RouteKind.BUTTON_PICK,
             escalationLevel = escalationLevel,
+            strictHighQuota = strictHighQuota,
+            onModelUsed = onModelUsed,
         ) ?: return null
         return parseJsonObjectFromText(raw)?.let { obj ->
             if (!obj.has("clickIndex")) return@let null
@@ -528,12 +548,158 @@ class GeminiBrainClient(
         }
     }
 
+    /**
+     * AI-First Online Intent & Action Router (uses gemma-4-26b-a4b-it with thinkingLevel="minimal",
+     * escalating silently to gemma-4-31b-it -> gemini-3.8-flash on invalid JSON or failure).
+     */
+    suspend fun classifyOnlineCommand(
+        userText: String,
+        pendingContext: PendingTaskState?,
+        screenContextHint: String = "",
+        strictHighQuota: Boolean = false,
+        onModelUsed: ((String) -> Unit)? = null,
+    ): OnlineCommandDecision? = withContext(Dispatchers.IO) {
+        val cleanedInput = userText.trim()
+        if (cleanedInput.isEmpty()) return@withContext null
+        val apiKey = prefsManager.getApiKey().trim()
+        if (apiKey.isEmpty()) return@withContext null
+
+        val persona = PersonaRegistry.getActivePersona()
+        val systemPrompt = buildOnlineRouterSystemInstruction(persona)
+        val userPrompt = buildString {
+            if (pendingContext != null) {
+                appendLine(
+                    "ACTIVE PENDING CONTEXT: Waiting for a missing phone number or contact name to send WhatsApp message \"${pendingContext.messageText}\" (previous contact hint: \"${pendingContext.contactHint}\").",
+                )
+            } else {
+                appendLine("ACTIVE PENDING CONTEXT: none")
+            }
+            if (screenContextHint.isNotBlank()) {
+                appendLine("Open screen hint: ${screenContextHint.take(450)}")
+            }
+            append("User utterance: $cleanedInput")
+        }
+
+        val basePayload = JSONObject().apply {
+            put(
+                "systemInstruction",
+                JSONObject().put(
+                    "parts",
+                    JSONArray().put(JSONObject().put("text", systemPrompt)),
+                ),
+            )
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put(
+                            "parts",
+                            JSONArray().put(JSONObject().put("text", userPrompt)),
+                        ),
+                ),
+            )
+            put(
+                "generationConfig",
+                JSONObject()
+                    .put("temperature", 0.25)
+                    .put("maxOutputTokens", 220),
+            )
+        }.toString()
+
+        val models = SmartModelRouter.planTaskModels(
+            savedModel = prefsManager.getSelectedModel(),
+            kind = SmartModelRouter.RouteKind.QUERY_CLEAN,
+            escalationLevel = 0,
+            strictHighQuota = strictHighQuota,
+        )
+
+        for (model in models) {
+            val useThinking = shouldIncludeThinkingConfig(model)
+            val payloadWithThinking = preparePayloadForModel(
+                basePayloadJson = basePayload,
+                model = model,
+                includeThinkingConfig = useThinking,
+            )
+            var attempt = executeHelperPost(apiKey, model, payloadWithThinking)
+            if (useThinking && attempt.code == HTTP_BAD_REQUEST) {
+                markThinkingConfigUnsupported(model)
+                attempt = executeHelperPost(apiKey, model, basePayload)
+            }
+            if (attempt.code in 200..299) {
+                val rawText = extractCandidateText(attempt.body).trim()
+                val parsed = parseOnlineCommandDecision(rawText)
+                if (parsed != null) {
+                    withContext(Dispatchers.Main) {
+                        onModelUsed?.invoke(SmartModelRouter.shortModelTag(model))
+                    }
+                    return@withContext parsed
+                }
+            }
+            if (attempt.code == HTTP_UNAUTHORIZED || attempt.code == HTTP_FORBIDDEN) {
+                return@withContext null
+            }
+        }
+        null
+    }
+
+    private fun buildOnlineRouterSystemInstruction(persona: PersonaConfig): String =
+        "You are ${persona.hindiName} (${persona.codeName}), an intelligent Hindi/Hinglish voice AI assistant created by Akshay Kumar Prajapati. " +
+            "Personality: ${persona.styleBadge} (${persona.styleSubtitle}). Pace: ${persona.replyPaceHint} Address user warmly as \"बॉस\" or \"सर\". " +
+            "Classify the user's utterance and extract structured intent parameters in STRICT RAW JSON (no markdown fences). " +
+            "JSON schema (all keys required):\n" +
+            "{\n" +
+            "  \"intent\": \"chat|whatsapp_send|youtube_play|open_app|call|chrome_search|task|provide_number\",\n" +
+            "  \"contact\": \"extracted contact name or empty string\",\n" +
+            "  \"phone\": \"digits only if user spoke a phone number, else empty string\",\n" +
+            "  \"message\": \"clean natural Hindi/Hinglish WhatsApp message written like a real human (NEVER include command words like 'खोलो और पापा जी को', 'मैसेज करो', 'के लिए', or 'बोल दो')\",\n" +
+            "  \"query\": \"clean search keywords ONLY (NO filler words like 'यूट्यूब खोलो', 'सर्च करो', 'चालू कर दो', 'चलाओ', 'ओके', 'प्लीज')\",\n" +
+            "  \"autoplay\": true,\n" +
+            "  \"app\": \"target app name if applicable, else empty string\",\n" +
+            "  \"say\": \"ONE fresh, natural, persona-appropriate Hindi line generated dynamically right now (NEVER repeat generic robotic templates)\"\n" +
+            "}\n" +
+            "ROUTING RULES:\n" +
+            "- whatsapp_send: User wants to send a WhatsApp message (e.g. 'पापा जी को व्हाट्सएप पे बोलो खाना खा लीजिए', 'Mummy ko msg karo dawai le le'). Compose a polite human message in \"message\" and clean name in \"contact\" (or digits in \"phone\").\n" +
+            "- provide_number: ONLY when ACTIVE PENDING CONTEXT exists AND user actually speaks a phone number or clarifies the missing contact name (or cancels). NEVER use provide_number for greetings ('हेलो', 'हाय', 'माया', 'दक्ष') or general questions ('तुम क्या कर सकती हो', 'भारत के प्रधानमंत्री कौन हैं') or unrelated commands — classify those as \"chat\" or their true intent!\n" +
+            "- youtube_play: Songs, videos, movies, bhajans, YouTube search/play. Put ONLY clean song/video keywords in \"query\", and set \"autoplay\": true if user wants to play/listen/watch.\n" +
+            "- call: Phone call to a contact name or number.\n" +
+            "- chrome_search: Web search or opening a website in Chrome.\n" +
+            "- open_app: Opening a single installed app (Instagram, Camera, Settings, Gallery, Maps, etc.). Put app name in \"app\".\n" +
+            "- task: Multi-step UI automation, cross-app tasks (Gemini -> AI Studio copy/paste, shopping on Meesho/Flipkart/Amazon, scrolling/clicking on screen), or hardware toggles (torch, volume, alarm, timer, notification reading).\n" +
+            "- chat: Greetings, personal chat, knowledge/study/GK/science/math questions, or capabilities questions. For simple greetings write a warm lively persona reply in \"say\"."
+
+    internal fun parseOnlineCommandDecision(rawText: String): OnlineCommandDecision? {
+        val obj = parseJsonObjectFromText(rawText) ?: return null
+        val intent = obj.optString("intent", "").trim().lowercase()
+        if (intent !in ALLOWED_ONLINE_INTENTS) return null
+        val contact = obj.optString("contact", "").trim()
+        val rawPhone = obj.optString("phone", "").trim()
+        val digitsOnly = rawPhone.filter { it.isDigit() }
+        val message = obj.optString("message", "").trim()
+        val query = obj.optString("query", "").trim()
+        val autoplay = if (obj.has("autoplay")) obj.optBoolean("autoplay", false) else false
+        val app = obj.optString("app", "").trim()
+        val say = sanitizeForTts(obj.optString("say", "").trim())
+        return OnlineCommandDecision(
+            intent = intent,
+            contact = contact,
+            phone = digitsOnly,
+            message = message,
+            query = query,
+            autoplay = autoplay,
+            app = app,
+            say = say,
+        )
+    }
+
     private suspend fun callGemma4JsonHelper(
         systemPrompt: String,
         userPrompt: String,
         maxOutputTokens: Int,
         routeKind: SmartModelRouter.RouteKind = SmartModelRouter.RouteKind.QUERY_CLEAN,
         escalationLevel: Int = 0,
+        strictHighQuota: Boolean = false,
+        onModelUsed: ((String) -> Unit)? = null,
     ): String? = withContext(Dispatchers.IO) {
         val apiKey = prefsManager.getApiKey().trim()
         if (apiKey.isEmpty()) return@withContext null
@@ -567,9 +733,10 @@ class GeminiBrainClient(
 
         val basePayload = basePayloadObj.toString()
         val models = SmartModelRouter.planTaskModels(
-            savedModel = GeminiModels.AUTO,
+            savedModel = if (strictHighQuota) GeminiModels.AUTO else GeminiModels.AUTO,
             kind = routeKind,
             escalationLevel = escalationLevel,
+            strictHighQuota = true,
         )
 
         for (model in models) {
@@ -582,14 +749,28 @@ class GeminiBrainClient(
             val attempt = executeHelperPost(apiKey, model, payloadWithThinking)
             if (attempt.code in 200..299) {
                 val text = extractCandidateText(attempt.body).trim()
-                if (text.isNotBlank()) return@withContext text
+                if (text.isNotBlank()) {
+                    if (onModelUsed != null) {
+                        withContext(Dispatchers.Main) {
+                            onModelUsed.invoke(SmartModelRouter.shortModelTag(model))
+                        }
+                    }
+                    return@withContext text
+                }
             }
             if (useThinking && attempt.code == HTTP_BAD_REQUEST) {
                 markThinkingConfigUnsupported(model)
                 val retryAttempt = executeHelperPost(apiKey, model, basePayload)
                 if (retryAttempt.code in 200..299) {
                     val text = extractCandidateText(retryAttempt.body).trim()
-                    if (text.isNotBlank()) return@withContext text
+                    if (text.isNotBlank()) {
+                        if (onModelUsed != null) {
+                            withContext(Dispatchers.Main) {
+                                onModelUsed.invoke(SmartModelRouter.shortModelTag(model))
+                            }
+                        }
+                        return@withContext text
+                    }
                 }
             }
             // Silent step-down on 429 / 503 / timeout / fallbackable HTTP errors
@@ -1516,6 +1697,17 @@ class GeminiBrainClient(
             ACTION_CAMERA_VISION,
             ACTION_APP_TASK,
             ACTION_ASK_CONFIRM,
+        )
+
+        private val ALLOWED_ONLINE_INTENTS = setOf(
+            "chat",
+            "whatsapp_send",
+            "youtube_play",
+            "open_app",
+            "call",
+            "chrome_search",
+            "task",
+            "provide_number",
         )
 
         const val GEMMA_4_HELPER_MODEL = GeminiModels.GEMMA_26B

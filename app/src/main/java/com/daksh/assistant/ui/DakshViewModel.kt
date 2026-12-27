@@ -1,14 +1,24 @@
 package com.daksh.assistant.ui
 
+import android.Manifest
 import android.app.Application
+import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.daksh.assistant.actions.IntentActionRouter
 import com.daksh.assistant.actions.LocalCommandParser
+import com.daksh.assistant.actions.PendingTaskManager
+import com.daksh.assistant.agent.AgentRunStatus
+import com.daksh.assistant.agent.AgentStepStatus
+import com.daksh.assistant.agent.AgentTimelineStore
+import com.daksh.assistant.agent.AgentTimelineUiState
 import com.daksh.assistant.agent.DakshTaskLoop
 import com.daksh.assistant.automation.DakshAccessibilityService
 import com.daksh.assistant.brain.DakshAction
 import com.daksh.assistant.brain.GeminiBrainClient
+import com.daksh.assistant.brain.NetworkUtils
+import com.daksh.assistant.brain.SmartModelRouter
 import com.daksh.assistant.data.ConnectionResult
 import com.daksh.assistant.data.GeminiApiClient
 import com.daksh.assistant.data.GeminiModels
@@ -82,11 +92,20 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
     val activePersona: StateFlow<PersonaConfig> = PersonaRegistry.activePersonaFlow
     val personaVoices: StateFlow<Map<String, PersonaVoiceGender>> = PersonaRegistry.voiceMapFlow
 
+    val agentTimelineState: StateFlow<AgentTimelineUiState> = AgentTimelineStore.state
+    private val _agentInlineReplyInput = MutableStateFlow("")
+    val agentInlineReplyInput: StateFlow<String> = _agentInlineReplyInput.asStateFlow()
+    private val _isAgentPromptListening = MutableStateFlow(false)
+    val isAgentPromptListening: StateFlow<Boolean> = _isAgentPromptListening.asStateFlow()
+    private val _isAgentReplyListening = MutableStateFlow(false)
+    val isAgentReplyListening: StateFlow<Boolean> = _isAgentReplyListening.asStateFlow()
+
     private val _externalAppLaunchEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val externalAppLaunchEvents: SharedFlow<Unit> = _externalAppLaunchEvents.asSharedFlow()
 
     private var liveLoopRestartJob: Job? = null
     private var wakeBurstJob: Job? = null
+    private var agentRunnerJob: Job? = null
     private var consecutiveLiveErrors = 0
     private var keepTtsOnStopUntilMs = 0L
 
@@ -517,7 +536,15 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onStopVoice() {
-        if (_uiState.value.isLiveMode || notificationAnnouncer.isActive || taskLoop.isRunning()) return
+        val agentStatus = AgentTimelineStore.state.value.runStatus
+        if (_uiState.value.isLiveMode ||
+            notificationAnnouncer.isActive ||
+            taskLoop.isRunning() ||
+            agentStatus == AgentRunStatus.RUNNING ||
+            agentStatus == AgentRunStatus.WAITING_FOR_YOU
+        ) {
+            return
+        }
         val preserveTts = voiceEngine.isSpeaking.value || System.currentTimeMillis() < keepTtsOnStopUntilMs
         if (preserveTts) {
             voiceEngine.stopListening()
@@ -527,7 +554,591 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
             }
         }
+        _isAgentPromptListening.value = false
+        _isAgentReplyListening.value = false
     }
+
+    fun onAgentPromptChanged(newValue: String) {
+        AgentTimelineStore.setTaskPrompt(newValue)
+        _uiState.update { it.copy(voiceError = null) }
+    }
+
+    fun onAgentInlineReplyChanged(newValue: String) {
+        _agentInlineReplyInput.value = newValue
+    }
+
+    fun onAgentPromptMicClicked() {
+        if (_isAgentPromptListening.value) {
+            _isAgentPromptListening.value = false
+            voiceEngine.stopListening()
+            FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+            return
+        }
+        if (_uiState.value.isLiveMode) {
+            stopLiveMode()
+        }
+        _isAgentReplyListening.value = false
+        voiceEngine.stopAll()
+        _uiState.update { it.copy(voiceError = null) }
+        _isAgentPromptListening.value = true
+        FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.16f)
+        voiceEngine.startListening(
+            onTranscript = { transcript ->
+                _isAgentPromptListening.value = false
+                voiceEngine.stopListening()
+                FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                if (transcript.isNotBlank()) {
+                    AgentTimelineStore.setTaskPrompt(transcript)
+                    _uiState.update { it.copy(voiceError = null) }
+                }
+            },
+            onError = { errorMsg ->
+                _isAgentPromptListening.value = false
+                FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                _uiState.update { it.copy(voiceError = errorMsg) }
+            },
+            onAmplitude = { amp ->
+                FloatingDakshService.updateExternalGlowAmplitude(amp)
+                _uiState.update { it.copy(orbAmplitude = amp) }
+            },
+            onPartialResult = { partial ->
+                if (partial.isNotBlank()) {
+                    AgentTimelineStore.setTaskPrompt(partial)
+                }
+            },
+        )
+    }
+
+    fun onAgentInlineReplyMicClicked() {
+        if (_isAgentReplyListening.value) {
+            _isAgentReplyListening.value = false
+            voiceEngine.stopListening()
+            return
+        }
+        _isAgentPromptListening.value = false
+        voiceEngine.stopAll()
+        _uiState.update { it.copy(voiceError = null) }
+        _isAgentReplyListening.value = true
+        voiceEngine.startListening(
+            onTranscript = { transcript ->
+                _isAgentReplyListening.value = false
+                voiceEngine.stopListening()
+                if (transcript.isNotBlank()) {
+                    _agentInlineReplyInput.value = transcript
+                    submitAgentInlineReply(transcript)
+                }
+            },
+            onError = { errorMsg ->
+                _isAgentReplyListening.value = false
+                _uiState.update { it.copy(voiceError = errorMsg) }
+            },
+            onAmplitude = { amp ->
+                FloatingDakshService.updateExternalGlowAmplitude(amp)
+                _uiState.update { it.copy(orbAmplitude = amp) }
+            },
+            onPartialResult = { partial ->
+                _agentInlineReplyInput.value = partial
+            },
+        )
+    }
+
+    fun onAgentInlineReplySubmitted() {
+        submitAgentInlineReply(_agentInlineReplyInput.value)
+    }
+
+    fun onAgentQuickConfirmBlocked() {
+        submitAgentInlineReply("हो गया, आगे बढ़ो")
+    }
+
+    private fun submitAgentInlineReply(rawAnswer: String) {
+        val cleaned = rawAnswer.trim()
+        if (cleaned.isEmpty()) return
+        _isAgentReplyListening.value = false
+        voiceEngine.stopListening()
+        _agentInlineReplyInput.value = ""
+        taskMemoryStore.logChat(TaskMemoryStore.ROLE_USER, cleaned)
+
+        val localCmd = LocalCommandParser.parseHardwareOrSystemOnly(cleaned)
+        if (localCmd?.action?.action == LocalCommandParser.ACTION_DISMISS_FOLLOW_UP) {
+            onAgentStopClicked()
+            return
+        }
+
+        val handled = AgentTimelineStore.submitReply(cleaned)
+        if (!handled && taskLoop.isRunning()) {
+            taskLoop.submitUserInput(cleaned)
+        }
+    }
+
+    fun onAgentStopClicked() {
+        _isAgentPromptListening.value = false
+        _isAgentReplyListening.value = false
+        agentRunnerJob?.cancel()
+        agentRunnerJob = null
+        PendingTaskManager.clear()
+        val hadController = AgentTimelineStore.state.value.runStatus == AgentRunStatus.RUNNING ||
+            AgentTimelineStore.state.value.runStatus == AgentRunStatus.WAITING_FOR_YOU
+        if (taskLoop.isRunning()) {
+            taskLoop.stopTask()
+        }
+        if (hadController) {
+            AgentTimelineStore.requestStop()
+        }
+        voiceEngine.stopAll()
+        FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+    }
+
+    fun onAgentStartClicked() {
+        val prompt = AgentTimelineStore.state.value.taskPrompt.trim()
+        if (prompt.isEmpty()) return
+
+        _isAgentPromptListening.value = false
+        _isAgentReplyListening.value = false
+        if (_uiState.value.isLiveMode) {
+            stopLiveMode()
+        }
+        agentRunnerJob?.cancel()
+        agentRunnerJob = null
+        PendingTaskManager.clear()
+        voiceEngine.stopAll()
+        _agentInlineReplyInput.value = ""
+        _uiState.update { it.copy(voiceError = null) }
+
+        taskMemoryStore.logChat(TaskMemoryStore.ROLE_USER, prompt)
+        AgentTimelineStore.startSession(goal = prompt, defaultModelBadge = "Gemma-26B")
+        AgentTimelineStore.registerActiveController(
+            onStop = { onAgentStopClicked() },
+        )
+
+        val hwCmd = LocalCommandParser.parseHardwareOrSystemOnly(prompt)
+        if (hwCmd != null) {
+            val execReply = IntentActionRouter.execute(getApplication(), hwCmd.action, prompt)
+            taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, execReply)
+            AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, "Gemma-26B", execReply)
+            AgentTimelineStore.finishSession(completedCleanly = true)
+            keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+            voiceEngine.speakFinal(execReply) {
+                FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+            }
+            return
+        }
+
+        val isOnlineWithKey = NetworkUtils.isOnline(getApplication()) && brainClient.hasApiKey()
+        if (!isOnlineWithKey) {
+            runAgentOfflineFallback(prompt)
+            return
+        }
+
+        val screenHint = captureExternalScreenHint()
+        agentRunnerJob = viewModelScope.launch {
+            AgentTimelineStore.upsertStep(
+                stepNumber = 1,
+                status = AgentStepStatus.RUNNING,
+                modelBadge = "Gemma-26B",
+                narration = "टास्क समझकर प्लान तैयार कर रहा हूँ...",
+            )
+            var routerBadge = "Gemma-26B"
+            val decision = brainClient.classifyOnlineCommand(
+                userText = prompt,
+                pendingContext = null,
+                screenContextHint = screenHint,
+                strictHighQuota = true,
+                onModelUsed = { tag -> routerBadge = tag },
+            )
+            if (decision == null) {
+                runAgentOfflineFallback(prompt)
+                return@launch
+            }
+
+            when (decision.intent) {
+                "whatsapp_send" -> {
+                    val step1Say = decision.say.ifBlank { "WhatsApp पर मैसेज भेजने की तैयारी कर रहा हूँ।" }
+                    AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, routerBadge, step1Say)
+                    executeAgentWhatsAppStep(
+                        contact = decision.contact,
+                        phone = decision.phone,
+                        message = decision.message,
+                        dynamicSay = step1Say,
+                        stepNo = 2,
+                        modelBadge = routerBadge,
+                    )
+                }
+
+                "youtube_play" -> {
+                    val query = decision.query.ifBlank { prompt }
+                    val step1Say = decision.say.ifBlank { "YouTube खोलकर प्ले कर रहा हूँ।" }
+                    AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, routerBadge, step1Say)
+                    AgentTimelineStore.upsertStep(2, AgentStepStatus.RUNNING, routerBadge, "YouTube पर वीडियो खोज रहा हूँ...")
+                    ensureCompactFloatingOrbIfPossible()
+                    _externalAppLaunchEvents.tryEmit(Unit)
+
+                    val execResult = IntentActionRouter.executeYouTubeFromAi(
+                        context = getApplication(),
+                        query = query,
+                        autoplay = decision.autoplay,
+                        dynamicSay = step1Say,
+                        userPrompt = prompt,
+                        onAsyncReply = { asyncReply ->
+                            taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, asyncReply)
+                            AgentTimelineStore.upsertStep(2, AgentStepStatus.COMPLETED, routerBadge, asyncReply)
+                            AgentTimelineStore.finishSession(completedCleanly = true)
+                            keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                            voiceEngine.speakFinal(asyncReply) {
+                                FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                            }
+                        },
+                    )
+                    if (execResult.awaitingAsyncReply) {
+                        if (execResult.reply.isNotBlank()) {
+                            keepTtsOnStopUntilMs = System.currentTimeMillis() + 6000L
+                            voiceEngine.speakNarration(execResult.reply)
+                        }
+                    } else {
+                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, execResult.reply)
+                        AgentTimelineStore.upsertStep(2, AgentStepStatus.COMPLETED, routerBadge, execResult.reply)
+                        AgentTimelineStore.finishSession(completedCleanly = true)
+                        keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                        voiceEngine.speakFinal(execResult.reply) {
+                            FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                        }
+                    }
+                }
+
+                "open_app" -> {
+                    val targetApp = decision.app.ifBlank { decision.query.ifBlank { prompt } }
+                    val reply = IntentActionRouter.executeOpenAppFromAi(getApplication(), targetApp, decision.say)
+                    val launchedOk = !reply.contains("इंस्टॉल नहीं") &&
+                        !reply.contains("खुल नहीं सका") &&
+                        !reply.contains("साफ़ नहीं मिला")
+                    if (launchedOk) {
+                        ensureCompactFloatingOrbIfPossible()
+                        _externalAppLaunchEvents.tryEmit(Unit)
+                    }
+                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, reply)
+                    AgentTimelineStore.upsertStep(
+                        stepNumber = 1,
+                        status = if (launchedOk) AgentStepStatus.COMPLETED else AgentStepStatus.BLOCKED,
+                        modelBadge = routerBadge,
+                        narration = reply,
+                    )
+                    AgentTimelineStore.finishSession(completedCleanly = launchedOk)
+                    keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                    voiceEngine.speakFinal(reply) {
+                        FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                    }
+                }
+
+                "chrome_search" -> {
+                    val query = decision.query.ifBlank { decision.app.ifBlank { prompt } }
+                    ensureCompactFloatingOrbIfPossible()
+                    _externalAppLaunchEvents.tryEmit(Unit)
+                    val reply = IntentActionRouter.executeChromeFromAi(getApplication(), query, decision.say)
+                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, reply)
+                    AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, routerBadge, reply)
+                    AgentTimelineStore.finishSession(completedCleanly = true)
+                    keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                    voiceEngine.speakFinal(reply) {
+                        FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                    }
+                }
+
+                "call" -> {
+                    val target = decision.phone.ifBlank { decision.contact }
+                    val reply = IntentActionRouter.executeCallFromAi(getApplication(), target, decision.say)
+                    ensureCompactFloatingOrbIfPossible()
+                    _externalAppLaunchEvents.tryEmit(Unit)
+                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, reply)
+                    AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, routerBadge, reply)
+                    AgentTimelineStore.finishSession(completedCleanly = true)
+                    keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                    voiceEngine.speakFinal(reply) {
+                        FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                    }
+                }
+
+                "task" -> {
+                    val planSay = decision.say.ifBlank { "बॉस, टास्क प्लान तैयार है — शुरू कर रहा हूँ।" }
+                    AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, routerBadge, planSay)
+                    launchAgentTaskLoop(
+                        goal = prompt,
+                        initialTargetApp = decision.app,
+                        initialDynamicSay = decision.say,
+                        startStep = 2,
+                    )
+                }
+
+                else -> {
+                    val saySummary = decision.say.ifBlank { "बॉस, आपका सवाल समझ गया।" }
+                    AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, routerBadge, saySummary)
+                    if (SmartModelRouter.isCasualGreeting(prompt) && decision.say.isNotBlank()) {
+                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, decision.say)
+                        AgentTimelineStore.finishSession(completedCleanly = true)
+                        keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                        voiceEngine.speakFinal(decision.say) {
+                            FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                        }
+                    } else {
+                        AgentTimelineStore.upsertStep(2, AgentStepStatus.RUNNING, "Flash-Lite", "विस्तार से जवाब तैयार कर रहा हूँ...")
+                        brainClient.askDaksh(
+                            userText = prompt,
+                            screenContextHint = screenHint,
+                            forceDetailedChat = true,
+                            onStatus = {},
+                            onStreamReply = { partial ->
+                                if (partial.isNotBlank()) {
+                                    AgentTimelineStore.upsertStep(2, AgentStepStatus.RUNNING, "Flash-Lite", partial)
+                                }
+                            },
+                            onResult = { action ->
+                                val finalReply = action.replyHi.ifBlank { saySummary }
+                                taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, finalReply)
+                                AgentTimelineStore.upsertStep(2, AgentStepStatus.COMPLETED, "Flash-Lite", finalReply)
+                                AgentTimelineStore.finishSession(completedCleanly = true)
+                                keepTtsOnStopUntilMs = System.currentTimeMillis() + 12_000L
+                                voiceEngine.speakFinal(finalReply) {
+                                    FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun executeAgentWhatsAppStep(
+        contact: String,
+        phone: String,
+        message: String,
+        dynamicSay: String,
+        stepNo: Int,
+        modelBadge: String,
+    ) {
+        AgentTimelineStore.upsertStep(
+            stepNumber = stepNo,
+            status = AgentStepStatus.RUNNING,
+            modelBadge = modelBadge,
+            narration = dynamicSay,
+        )
+        val execResult = IntentActionRouter.executeWhatsAppFromAi(
+            context = getApplication(),
+            contact = contact,
+            phone = phone,
+            message = message,
+            dynamicSay = dynamicSay,
+            onAsyncReply = { asyncReply ->
+                taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, asyncReply)
+                AgentTimelineStore.upsertStep(stepNo, AgentStepStatus.COMPLETED, modelBadge, asyncReply)
+                AgentTimelineStore.finishSession(completedCleanly = true)
+                keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                voiceEngine.speakFinal(asyncReply) {
+                    FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                }
+            },
+        )
+        if (execResult.awaitingAsyncReply) {
+            ensureCompactFloatingOrbIfPossible()
+            _externalAppLaunchEvents.tryEmit(Unit)
+            if (execResult.reply.isNotBlank()) {
+                keepTtsOnStopUntilMs = System.currentTimeMillis() + 6000L
+                voiceEngine.speakNarration(execResult.reply)
+            }
+            return
+        }
+
+        val pending = PendingTaskManager.getActive()
+        if (pending != null) {
+            AgentTimelineStore.setWaitingForUser(
+                stepNumber = stepNo,
+                question = execResult.reply,
+                modelBadge = modelBadge,
+                blockedSensitive = false,
+            )
+            AgentTimelineStore.updateReplyHandler { userAnswer ->
+                if (PendingTaskManager.looksLikeCancel(userAnswer)) {
+                    PendingTaskManager.clear()
+                    val cancelMsg = "ठीक है बॉस, कैंसल कर दिया।"
+                    AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = cancelMsg, modelBadge = modelBadge)
+                    voiceEngine.speakFinal(cancelMsg)
+                } else {
+                    AgentTimelineStore.resumeAfterUserInput(stepNo, userAnswer, modelBadge)
+                    val digits = PendingTaskManager.extractPhoneDigits(userAnswer).orEmpty()
+                    val nextContact = if (digits.length >= 7) pending.contactHint else userAnswer
+                    executeAgentWhatsAppStep(
+                        contact = nextContact,
+                        phone = digits,
+                        message = pending.messageText,
+                        dynamicSay = "ठीक है बॉस, अब $userAnswer पर मैसेज भेज रहा हूँ।",
+                        stepNo = stepNo + 1,
+                        modelBadge = modelBadge,
+                    )
+                }
+            }
+            keepTtsOnStopUntilMs = System.currentTimeMillis() + 6000L
+            voiceEngine.speakFinal(execResult.reply)
+            return
+        }
+
+        val failed = execResult.reply.contains("इंस्टॉल नहीं") ||
+            execResult.reply.contains("खुल नहीं") ||
+            execResult.reply.contains("त्रुटि")
+        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, execResult.reply)
+        AgentTimelineStore.upsertStep(
+            stepNumber = stepNo,
+            status = if (failed) AgentStepStatus.BLOCKED else AgentStepStatus.COMPLETED,
+            modelBadge = modelBadge,
+            narration = execResult.reply,
+        )
+        AgentTimelineStore.finishSession(completedCleanly = !failed)
+        keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+        voiceEngine.speakFinal(execResult.reply) {
+            FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+        }
+    }
+
+    private fun runAgentOfflineFallback(prompt: String) {
+        val localCmd = LocalCommandParser.parse(prompt)
+        if (localCmd == null) {
+            val reply = GeminiBrainClient.OFFLINE_FRIENDLY_REPLY_HI
+            taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, reply)
+            AgentTimelineStore.upsertStep(1, AgentStepStatus.BLOCKED, "Offline", reply)
+            AgentTimelineStore.finishSession(completedCleanly = false)
+            voiceEngine.speakFinal(reply) {
+                FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+            }
+            return
+        }
+        if (localCmd.action.action == GeminiBrainClient.ACTION_APP_TASK && !localCmd.action.needsConfirm) {
+            launchAgentTaskLoop(
+                goal = prompt,
+                initialTargetApp = localCmd.action.target,
+                initialDynamicSay = localCmd.action.replyHi,
+                startStep = 1,
+            )
+            return
+        }
+        val isExternalLaunch = localCmd.shouldMinimize &&
+            IntentActionRouter.isExternalLaunchAction(localCmd.action.action)
+        val execResult = IntentActionRouter.executeWithCallback(
+            context = getApplication(),
+            action = localCmd.action,
+            userPrompt = prompt,
+            onAsyncReply = { asyncReply ->
+                taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, asyncReply)
+                AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, "Offline", asyncReply)
+                AgentTimelineStore.finishSession(completedCleanly = true)
+                voiceEngine.speakFinal(asyncReply) {
+                    FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                }
+            },
+            onFallbackToTaskLoop = { fallbackGoal ->
+                launchAgentTaskLoop(
+                    goal = fallbackGoal,
+                    initialTargetApp = "",
+                    initialDynamicSay = "",
+                    startStep = 1,
+                )
+            },
+        )
+        if (isExternalLaunch) {
+            ensureCompactFloatingOrbIfPossible()
+            _externalAppLaunchEvents.tryEmit(Unit)
+        }
+        if (execResult.awaitingAsyncReply) {
+            AgentTimelineStore.upsertStep(1, AgentStepStatus.RUNNING, "Offline", execResult.reply)
+            if (execResult.reply.isNotBlank()) {
+                keepTtsOnStopUntilMs = System.currentTimeMillis() + 6000L
+                voiceEngine.speakNarration(execResult.reply)
+            }
+            return
+        }
+        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, execResult.reply)
+        AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, "Offline", execResult.reply)
+        AgentTimelineStore.finishSession(completedCleanly = true)
+        voiceEngine.speakFinal(execResult.reply) {
+            FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+        }
+    }
+
+    private fun launchAgentTaskLoop(
+        goal: String,
+        initialTargetApp: String,
+        initialDynamicSay: String,
+        startStep: Int,
+    ) {
+        val app = getApplication<Application>()
+        val canStartServiceOverlay = FloatingDakshService.isRunning.value ||
+            (FloatingDakshService.canDrawOverlay(app) && hasMicPermission(app))
+
+        if (canStartServiceOverlay) {
+            FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.25f)
+            _externalAppLaunchEvents.tryEmit(Unit)
+            FloatingDakshService.startAutonomousTask(
+                context = app,
+                goal = goal,
+                initialTargetApp = initialTargetApp,
+                initialDynamicSay = initialDynamicSay,
+                strictHighQuota = true,
+                startTimelineAtStep = startStep,
+            )
+            return
+        }
+
+        FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.25f)
+        if (initialTargetApp.isNotBlank()) {
+            _externalAppLaunchEvents.tryEmit(Unit)
+        }
+        val preview = DakshAction(
+            replyHi = initialDynamicSay.ifBlank { "बॉस, टास्क शुरू कर रहा हूँ।" },
+            action = GeminiBrainClient.ACTION_APP_TASK,
+            target = initialTargetApp,
+            needsConfirm = false,
+        )
+        taskLoop.start(
+            goal = goal,
+            initialTargetApp = initialTargetApp,
+            initialDynamicSay = initialDynamicSay,
+            strictHighQuota = true,
+            reportToAgentTimeline = true,
+            startTimelineAtStep = startStep,
+            onHudUpdate = { hudMsg ->
+                val stillRunning = taskLoop.isRunning()
+                _uiState.update { state ->
+                    state.copy(
+                        brainStatus = if (stillRunning) GeminiBrainClient.STATUS_THINKING else null,
+                        brainAction = preview.copy(replyHi = hudMsg),
+                    )
+                }
+            },
+            onNeedUserInput = { question ->
+                handleViewModelTaskNeedUserInput(
+                    question = question,
+                    actionPreview = preview,
+                )
+            },
+            onTaskFinished = {
+                _uiState.update { it.copy(brainStatus = null) }
+                FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+            },
+        )
+    }
+
+    private fun ensureCompactFloatingOrbIfPossible() {
+        val app = getApplication<Application>()
+        FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.24f)
+        if (!FloatingDakshService.isRunning.value &&
+            FloatingDakshService.canDrawOverlay(app) &&
+            hasMicPermission(app)
+        ) {
+            FloatingDakshService.start(app)
+        }
+    }
+
+    private fun hasMicPermission(app: Application): Boolean =
+        ContextCompat.checkSelfPermission(
+            app,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
 
     fun onClearTtsError() {
         FillerVoiceEngine.clearTtsError()
@@ -580,8 +1191,441 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             taskMemoryStore.logChat(TaskMemoryStore.ROLE_USER, prompt)
         }
 
-        // PENDING FOLLOW-UP FIRST: handle spoken phone numbers or clarified contact names
-        // after "सही नाम या नंबर बता दीजिए" — NEVER route to App Launcher / Play Store!
+        // Instant stop if a task loop is currently running and user says stop/dismiss
+        if (taskLoop.isRunning()) {
+            val hwStop = LocalCommandParser.parseHardwareOrSystemOnly(prompt)
+            if (hwStop?.action?.action == LocalCommandParser.ACTION_DISMISS_FOLLOW_UP) {
+                executeLocalCommandResult(hwStop, prompt, speakResponses, fromLiveLoop)
+                return
+            }
+        }
+
+        val isOnlineWithKey = NetworkUtils.isOnline(getApplication()) && brainClient.hasApiKey()
+        if (!isOnlineWithKey) {
+            runOfflineOrFallbackCommand(prompt, speakResponses, fromLiveLoop)
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                isAskingBrain = true,
+                brainStatus = if (prompt.isNotEmpty()) GeminiBrainClient.STATUS_THINKING else null,
+                brainAction = null,
+                voiceError = null,
+            )
+        }
+        if (prompt.isNotEmpty()) {
+            triggerWakeBurst()
+        }
+
+        val screenHint = captureExternalScreenHint()
+        viewModelScope.launch {
+            val pendingHint = PendingTaskManager.getActive()
+            val decision = brainClient.classifyOnlineCommand(
+                userText = prompt,
+                pendingContext = pendingHint,
+                screenContextHint = screenHint,
+            )
+            if (decision == null) {
+                runOfflineOrFallbackCommand(prompt, speakResponses, fromLiveLoop)
+                return@launch
+            }
+
+            when (decision.intent) {
+                "whatsapp_send" -> {
+                    val handOff = FloatingDakshService.isRunning.value
+                    val previewAction = DakshAction(
+                        replyHi = decision.say,
+                        action = LocalCommandParser.ACTION_WHATSAPP_MESSAGE,
+                        target = decision.contact.ifBlank { decision.phone },
+                        needsConfirm = false,
+                    )
+                    val execResult = IntentActionRouter.executeWhatsAppFromAi(
+                        context = getApplication(),
+                        contact = decision.contact,
+                        phone = decision.phone,
+                        message = decision.message,
+                        dynamicSay = decision.say,
+                        onAsyncReply = { asyncReply ->
+                            taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, asyncReply)
+                            _uiState.update {
+                                it.copy(
+                                    isAskingBrain = false,
+                                    brainStatus = null,
+                                    brainAction = previewAction.copy(replyHi = asyncReply),
+                                    voiceError = null,
+                                )
+                            }
+                            if (speakResponses) {
+                                keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                                voiceEngine.speakFinal(asyncReply) {
+                                    finishViewModelFollowUp(
+                                        fromLiveLoop = fromLiveLoop,
+                                        handOffToFloatingBubble = handOff,
+                                    )
+                                }
+                            } else {
+                                finishViewModelFollowUp(
+                                    fromLiveLoop = fromLiveLoop,
+                                    handOffToFloatingBubble = handOff,
+                                )
+                            }
+                        },
+                    )
+                    if (execResult.awaitingAsyncReply) {
+                        if (handOff) {
+                            liveLoopRestartJob?.cancel()
+                            liveLoopRestartJob = null
+                            FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.24f)
+                            _uiState.update { it.copy(isLiveMode = false) }
+                        }
+                        _externalAppLaunchEvents.tryEmit(Unit)
+                        _uiState.update {
+                            it.copy(
+                                isAskingBrain = false,
+                                brainStatus = GeminiBrainClient.STATUS_THINKING,
+                                brainAction = previewAction.copy(replyHi = execResult.reply),
+                                voiceError = null,
+                            )
+                        }
+                        // Launch WhatsApp & auto-send IN PARALLEL with speaking AI's dynamic "say"
+                        if (speakResponses && execResult.reply.isNotBlank()) {
+                            keepTtsOnStopUntilMs = System.currentTimeMillis() + 6000L
+                            voiceEngine.speakNarration(execResult.reply)
+                        }
+                        return@launch
+                    }
+                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, execResult.reply)
+                    _uiState.update {
+                        it.copy(
+                            isAskingBrain = false,
+                            brainStatus = null,
+                            brainAction = previewAction.copy(replyHi = execResult.reply),
+                            voiceError = null,
+                        )
+                    }
+                    if (speakResponses) {
+                        keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                        voiceEngine.speakFinal(execResult.reply) {
+                            finishViewModelFollowUp(fromLiveLoop = fromLiveLoop, handOffToFloatingBubble = false)
+                        }
+                    } else {
+                        finishViewModelFollowUp(fromLiveLoop = fromLiveLoop, handOffToFloatingBubble = false)
+                    }
+                }
+
+                "provide_number" -> {
+                    val pending = PendingTaskManager.getActive()
+                    val handOff = FloatingDakshService.isRunning.value
+                    val previewAction = DakshAction(
+                        replyHi = decision.say,
+                        action = LocalCommandParser.ACTION_WHATSAPP_MESSAGE,
+                        target = decision.phone.ifBlank { decision.contact },
+                        needsConfirm = false,
+                    )
+                    if (pending != null) {
+                        if (PendingTaskManager.looksLikeCancel(prompt)) {
+                            PendingTaskManager.clear()
+                            val cancelMsg = decision.say.ifBlank { "ठीक है बॉस, कैंसल कर दिया।" }
+                            finishSimpleViewModelReply(previewAction.copy(replyHi = cancelMsg), speakResponses, fromLiveLoop, false)
+                        } else {
+                            val execResult = IntentActionRouter.executeWhatsAppFromAi(
+                                context = getApplication(),
+                                contact = decision.contact.ifBlank { pending.contactHint },
+                                phone = decision.phone.ifBlank {
+                                    PendingTaskManager.extractPhoneDigits(prompt).orEmpty()
+                                },
+                                message = pending.messageText,
+                                dynamicSay = decision.say,
+                                onAsyncReply = { asyncReply ->
+                                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, asyncReply)
+                                    _uiState.update {
+                                        it.copy(
+                                            isAskingBrain = false,
+                                            brainStatus = null,
+                                            brainAction = previewAction.copy(replyHi = asyncReply),
+                                        )
+                                    }
+                                    if (speakResponses) {
+                                        keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                                        voiceEngine.speakFinal(asyncReply) {
+                                            finishViewModelFollowUp(fromLiveLoop = fromLiveLoop, handOffToFloatingBubble = handOff)
+                                        }
+                                    } else {
+                                        finishViewModelFollowUp(fromLiveLoop = fromLiveLoop, handOffToFloatingBubble = handOff)
+                                    }
+                                },
+                            )
+                            if (execResult.awaitingAsyncReply) {
+                                if (handOff) {
+                                    liveLoopRestartJob?.cancel()
+                                    liveLoopRestartJob = null
+                                    FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.24f)
+                                    _uiState.update { it.copy(isLiveMode = false) }
+                                }
+                                _externalAppLaunchEvents.tryEmit(Unit)
+                                _uiState.update {
+                                    it.copy(
+                                        isAskingBrain = false,
+                                        brainStatus = GeminiBrainClient.STATUS_THINKING,
+                                        brainAction = previewAction.copy(replyHi = execResult.reply),
+                                    )
+                                }
+                                if (speakResponses && execResult.reply.isNotBlank()) {
+                                    keepTtsOnStopUntilMs = System.currentTimeMillis() + 6000L
+                                    voiceEngine.speakNarration(execResult.reply)
+                                }
+                                return@launch
+                            }
+                            finishSimpleViewModelReply(previewAction.copy(replyHi = execResult.reply), speakResponses, fromLiveLoop, false)
+                        }
+                    } else if (decision.phone.length >= 7) {
+                        val reply = IntentActionRouter.executeCallFromAi(getApplication(), decision.phone, decision.say)
+                        _externalAppLaunchEvents.tryEmit(Unit)
+                        finishSimpleViewModelReply(
+                            DakshAction(reply, GeminiBrainClient.ACTION_CALL, decision.phone, false),
+                            speakResponses,
+                            fromLiveLoop,
+                            false,
+                        )
+                    } else {
+                        val reply = decision.say.ifBlank { "जी बॉस, बताइए किस काम के लिए नंबर चाहिए?" }
+                        finishSimpleViewModelReply(previewAction.copy(replyHi = reply), speakResponses, fromLiveLoop, false)
+                    }
+                }
+
+                "youtube_play" -> {
+                    PendingTaskManager.clear()
+                    val handOff = FloatingDakshService.isRunning.value
+                    val ytAction = DakshAction(
+                        replyHi = decision.say,
+                        action = LocalCommandParser.ACTION_YOUTUBE_SEARCH,
+                        target = decision.query.ifBlank { prompt },
+                        needsConfirm = false,
+                    )
+                    val execResult = IntentActionRouter.executeYouTubeFromAi(
+                        context = getApplication(),
+                        query = decision.query.ifBlank { prompt },
+                        autoplay = decision.autoplay,
+                        dynamicSay = decision.say,
+                        userPrompt = prompt,
+                        onAsyncReply = { asyncReply ->
+                            taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, asyncReply)
+                            _uiState.update {
+                                it.copy(
+                                    isAskingBrain = false,
+                                    brainStatus = null,
+                                    brainAction = ytAction.copy(replyHi = asyncReply),
+                                )
+                            }
+                            if (speakResponses) {
+                                keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                                voiceEngine.speakFinal(asyncReply) {
+                                    finishViewModelFollowUp(fromLiveLoop = fromLiveLoop, handOffToFloatingBubble = handOff)
+                                }
+                            } else {
+                                finishViewModelFollowUp(fromLiveLoop = fromLiveLoop, handOffToFloatingBubble = handOff)
+                            }
+                        },
+                    )
+                    if (handOff) {
+                        liveLoopRestartJob?.cancel()
+                        liveLoopRestartJob = null
+                        FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.24f)
+                        _uiState.update { it.copy(isLiveMode = false) }
+                    }
+                    _externalAppLaunchEvents.tryEmit(Unit)
+                    if (execResult.awaitingAsyncReply) {
+                        _uiState.update {
+                            it.copy(
+                                isAskingBrain = false,
+                                brainStatus = GeminiBrainClient.STATUS_THINKING,
+                                brainAction = ytAction.copy(replyHi = execResult.reply),
+                            )
+                        }
+                        if (speakResponses && execResult.reply.isNotBlank()) {
+                            keepTtsOnStopUntilMs = System.currentTimeMillis() + 6000L
+                            voiceEngine.speakNarration(execResult.reply)
+                        }
+                        return@launch
+                    }
+                    finishSimpleViewModelReply(ytAction.copy(replyHi = execResult.reply), speakResponses, fromLiveLoop, handOff)
+                }
+
+                "open_app" -> {
+                    PendingTaskManager.clear()
+                    val handOff = FloatingDakshService.isRunning.value
+                    val hwCmd = LocalCommandParser.parseHardwareOrSystemOnly(prompt)
+                    if (hwCmd != null && hwCmd.action.action == LocalCommandParser.ACTION_OPEN_SETTINGS) {
+                        val reply = IntentActionRouter.execute(getApplication(), hwCmd.action, prompt)
+                        val spoken = decision.say.ifBlank { reply }
+                        if (handOff) {
+                            liveLoopRestartJob?.cancel()
+                            liveLoopRestartJob = null
+                            FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.24f)
+                            _uiState.update { it.copy(isLiveMode = false) }
+                        }
+                        _externalAppLaunchEvents.tryEmit(Unit)
+                        finishSimpleViewModelReply(hwCmd.action.copy(replyHi = spoken), speakResponses, fromLiveLoop, handOff)
+                    } else {
+                        val targetApp = decision.app.ifBlank { decision.query.ifBlank { prompt } }
+                        val reply = IntentActionRouter.executeOpenAppFromAi(getApplication(), targetApp, decision.say)
+                        val launchedOk = !reply.contains("इंस्टॉल नहीं") && !reply.contains("खुल नहीं सका") && !reply.contains("साफ़ नहीं मिला")
+                        if (launchedOk) {
+                            if (handOff) {
+                                liveLoopRestartJob?.cancel()
+                                liveLoopRestartJob = null
+                                FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.24f)
+                                _uiState.update { it.copy(isLiveMode = false) }
+                            }
+                            _externalAppLaunchEvents.tryEmit(Unit)
+                        }
+                        finishSimpleViewModelReply(
+                            DakshAction(reply, LocalCommandParser.ACTION_OPEN_APP, targetApp, false),
+                            speakResponses,
+                            fromLiveLoop,
+                            launchedOk && handOff,
+                        )
+                    }
+                }
+
+                "call" -> {
+                    PendingTaskManager.clear()
+                    val target = decision.phone.ifBlank { decision.contact }
+                    val reply = IntentActionRouter.executeCallFromAi(getApplication(), target, decision.say)
+                    _externalAppLaunchEvents.tryEmit(Unit)
+                    finishSimpleViewModelReply(
+                        DakshAction(reply, GeminiBrainClient.ACTION_CALL, target, false),
+                        speakResponses,
+                        fromLiveLoop,
+                        false,
+                    )
+                }
+
+                "chrome_search" -> {
+                    PendingTaskManager.clear()
+                    val handOff = FloatingDakshService.isRunning.value
+                    val q = decision.query.ifBlank { decision.app }
+                    val reply = IntentActionRouter.executeChromeFromAi(getApplication(), q, decision.say)
+                    if (handOff) {
+                        liveLoopRestartJob?.cancel()
+                        liveLoopRestartJob = null
+                        FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.24f)
+                        _uiState.update { it.copy(isLiveMode = false) }
+                    }
+                    _externalAppLaunchEvents.tryEmit(Unit)
+                    finishSimpleViewModelReply(
+                        DakshAction(reply, GeminiBrainClient.ACTION_CHROME, q, false),
+                        speakResponses,
+                        fromLiveLoop,
+                        handOff,
+                    )
+                }
+
+                "task" -> {
+                    PendingTaskManager.clear()
+                    val hwCmd = LocalCommandParser.parseHardwareOrSystemOnly(prompt)
+                    if (hwCmd != null) {
+                        val customized = if (hwCmd.action.action != LocalCommandParser.ACTION_READ_NOTIFICATIONS &&
+                            decision.say.isNotBlank()
+                        ) {
+                            hwCmd.copy(action = hwCmd.action.copy(replyHi = decision.say))
+                        } else {
+                            hwCmd
+                        }
+                        executeLocalCommandResult(customized, prompt, speakResponses, fromLiveLoop)
+                        return@launch
+                    }
+                    launchTaskLoopFromViewModel(
+                        goal = prompt,
+                        initialTargetApp = decision.app,
+                        actionPreview = DakshAction(
+                            replyHi = decision.say.ifBlank { "बॉस, काम शुरू कर रहा हूँ।" },
+                            action = GeminiBrainClient.ACTION_APP_TASK,
+                            target = decision.app,
+                            needsConfirm = false,
+                        ),
+                        initialDynamicSay = decision.say,
+                        fromLiveLoop = fromLiveLoop,
+                    )
+                }
+
+                else -> {
+                    // "chat": clear pending contact context so greetings & questions never get stuck
+                    PendingTaskManager.clear()
+                    val hwCmd = LocalCommandParser.parseHardwareOrSystemOnly(prompt)
+                    if (hwCmd != null) {
+                        val customized = if (hwCmd.action.action != LocalCommandParser.ACTION_READ_NOTIFICATIONS &&
+                            decision.say.isNotBlank()
+                        ) {
+                            hwCmd.copy(action = hwCmd.action.copy(replyHi = decision.say))
+                        } else {
+                            hwCmd
+                        }
+                        executeLocalCommandResult(customized, prompt, speakResponses, fromLiveLoop)
+                        return@launch
+                    }
+
+                    if (SmartModelRouter.isCasualGreeting(prompt) && decision.say.isNotBlank()) {
+                        wakeBurstJob?.cancel()
+                        wakeBurstJob = null
+                        _uiState.update { it.copy(isWakeBurst = false) }
+                        finishSimpleViewModelReply(
+                            DakshAction(decision.say, GeminiBrainClient.ACTION_REPLY_ONLY, "", false),
+                            speakResponses,
+                            fromLiveLoop,
+                            false,
+                        )
+                        return@launch
+                    }
+
+                    streamDetailedChatResponse(
+                        prompt = prompt,
+                        screenHint = screenHint,
+                        speakResponses = speakResponses,
+                        fromLiveLoop = fromLiveLoop,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun finishSimpleViewModelReply(
+        action: DakshAction,
+        speakResponses: Boolean,
+        fromLiveLoop: Boolean,
+        handOffToFloatingBubble: Boolean,
+    ) {
+        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, action.replyHi)
+        _uiState.update {
+            it.copy(
+                isAskingBrain = false,
+                brainStatus = null,
+                brainAction = action,
+                voiceError = null,
+            )
+        }
+        if (speakResponses) {
+            keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+            voiceEngine.speakFinal(action.replyHi) {
+                finishViewModelFollowUp(
+                    fromLiveLoop = fromLiveLoop,
+                    handOffToFloatingBubble = handOffToFloatingBubble,
+                )
+            }
+        } else {
+            finishViewModelFollowUp(
+                fromLiveLoop = fromLiveLoop,
+                handOffToFloatingBubble = handOffToFloatingBubble,
+            )
+        }
+    }
+
+    private fun runOfflineOrFallbackCommand(
+        prompt: String,
+        speakResponses: Boolean,
+        fromLiveLoop: Boolean,
+    ) {
         val pendingFollowUpResult = IntentActionRouter.tryHandlePendingFollowUp(
             context = getApplication(),
             rawTranscript = prompt,
@@ -634,274 +1678,256 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             if (pendingFollowUpResult.awaitingAsyncReply) {
+                if (speakResponses && pendingFollowUpResult.reply.isNotBlank()) {
+                    keepTtsOnStopUntilMs = System.currentTimeMillis() + 6000L
+                    voiceEngine.speakNarration(pendingFollowUpResult.reply)
+                }
                 return
             }
-            taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, pendingFollowUpResult.reply)
+            finishSimpleViewModelReply(
+                DakshAction(pendingFollowUpResult.reply, LocalCommandParser.ACTION_WHATSAPP_MESSAGE, "", false),
+                speakResponses,
+                fromLiveLoop,
+                false,
+            )
+            return
+        }
+
+        val localCmd = LocalCommandParser.parse(prompt)
+        if (localCmd != null) {
+            executeLocalCommandResult(localCmd, prompt, speakResponses, fromLiveLoop)
+            return
+        }
+
+        finishSimpleViewModelReply(
+            DakshAction(GeminiBrainClient.OFFLINE_FRIENDLY_REPLY_HI, GeminiBrainClient.ACTION_REPLY_ONLY, "", false),
+            speakResponses,
+            fromLiveLoop,
+            false,
+        )
+    }
+
+    private fun executeLocalCommandResult(
+        localCmd: com.daksh.assistant.actions.LocalCommand,
+        prompt: String,
+        speakResponses: Boolean,
+        fromLiveLoop: Boolean,
+    ) {
+        if (localCmd.action.action == LocalCommandParser.ACTION_DISMISS_FOLLOW_UP) {
+            liveLoopRestartJob?.cancel()
+            liveLoopRestartJob = null
+            consecutiveLiveErrors = 0
+            if (taskLoop.isRunning()) {
+                taskLoop.stopTask()
+            }
+            _uiState.update {
+                it.copy(
+                    isLiveMode = false,
+                    isAskingBrain = false,
+                    brainStatus = null,
+                    brainAction = localCmd.action,
+                    voiceError = null,
+                )
+            }
+            taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, localCmd.action.replyHi)
             if (speakResponses) {
-                keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
-                voiceEngine.speakFinal(pendingFollowUpResult.reply) {
-                    finishViewModelFollowUp(
-                        fromLiveLoop = fromLiveLoop,
-                        handOffToFloatingBubble = false,
-                    )
+                voiceEngine.speakFinal(localCmd.action.replyHi) {
+                    FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
                 }
+            } else {
+                FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
             }
             return
         }
 
-        // 0-API FIRST: execute instant device/system/greeting commands BEFORE checking Gemini API key
-        val localCmd = LocalCommandParser.parse(prompt)
-        if (localCmd != null) {
-            if (localCmd.action.action == LocalCommandParser.ACTION_DISMISS_FOLLOW_UP) {
-                liveLoopRestartJob?.cancel()
-                liveLoopRestartJob = null
-                consecutiveLiveErrors = 0
-                if (taskLoop.isRunning()) {
-                    taskLoop.stopTask()
-                }
+        if (localCmd.action.action == GeminiBrainClient.ACTION_APP_TASK &&
+            !localCmd.action.needsConfirm
+        ) {
+            launchTaskLoopFromViewModel(
+                goal = prompt.ifBlank { localCmd.action.target },
+                initialTargetApp = localCmd.action.target,
+                actionPreview = localCmd.action,
+                initialDynamicSay = localCmd.action.replyHi,
+                fromLiveLoop = fromLiveLoop,
+            )
+            return
+        }
+
+        val isExternalLaunch = localCmd.shouldMinimize &&
+            IntentActionRouter.isExternalLaunchAction(localCmd.action.action)
+        val handOffToFloatingBubble = isExternalLaunch &&
+            IntentActionRouter.isFollowUpEligibleAction(localCmd.action.action) &&
+            FloatingDakshService.isRunning.value
+
+        val execResult = IntentActionRouter.executeWithCallback(
+            context = getApplication(),
+            action = localCmd.action,
+            userPrompt = prompt,
+            onAsyncReply = { asyncReply ->
+                taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, asyncReply)
                 _uiState.update {
                     it.copy(
-                        isLiveMode = false,
                         isAskingBrain = false,
                         brainStatus = null,
-                        brainAction = localCmd.action,
+                        brainAction = localCmd.action.copy(replyHi = asyncReply),
                         voiceError = null,
                     )
                 }
-                taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, localCmd.action.replyHi)
                 if (speakResponses) {
-                    voiceEngine.speakFinal(localCmd.action.replyHi) {
-                        FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
-                    }
-                } else {
-                    FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
-                }
-                return
-            }
-
-            if (localCmd.action.action == GeminiBrainClient.ACTION_APP_TASK &&
-                !localCmd.action.needsConfirm
-            ) {
-                launchTaskLoopFromViewModel(
-                    goal = prompt.ifBlank { localCmd.action.target },
-                    initialTargetApp = localCmd.action.target,
-                    actionPreview = localCmd.action,
-                    fromLiveLoop = fromLiveLoop,
-                )
-                return
-            }
-
-            val isExternalLaunch = localCmd.shouldMinimize &&
-                IntentActionRouter.isExternalLaunchAction(localCmd.action.action)
-            val handOffToFloatingBubble = isExternalLaunch &&
-                IntentActionRouter.isFollowUpEligibleAction(localCmd.action.action) &&
-                FloatingDakshService.isRunning.value
-
-            val execResult = IntentActionRouter.executeWithCallback(
-                context = getApplication(),
-                action = localCmd.action,
-                userPrompt = prompt,
-                onAsyncReply = { asyncReply ->
-                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, asyncReply)
-                    _uiState.update {
-                        it.copy(
-                            isAskingBrain = false,
-                            brainStatus = null,
-                            brainAction = localCmd.action.copy(replyHi = asyncReply),
-                            voiceError = null,
-                        )
-                    }
-                    if (speakResponses) {
-                        keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
-                        voiceEngine.speakFinal(asyncReply) {
-                            finishViewModelFollowUp(
-                                fromLiveLoop = fromLiveLoop,
-                                handOffToFloatingBubble = handOffToFloatingBubble,
-                            )
-                        }
-                    } else {
+                    keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                    voiceEngine.speakFinal(asyncReply) {
                         finishViewModelFollowUp(
                             fromLiveLoop = fromLiveLoop,
                             handOffToFloatingBubble = handOffToFloatingBubble,
                         )
                     }
-                },
-                onFallbackToTaskLoop = { fallbackGoal ->
-                    launchTaskLoopFromViewModel(
-                        goal = fallbackGoal,
-                        initialTargetApp = "",
-                        actionPreview = localCmd.action,
-                        fromLiveLoop = fromLiveLoop,
-                    )
-                },
-            )
-            if (isExternalLaunch) {
-                if (handOffToFloatingBubble) {
-                    liveLoopRestartJob?.cancel()
-                    liveLoopRestartJob = null
-                    FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.24f)
-                    _uiState.update { it.copy(isLiveMode = false) }
-                }
-                _externalAppLaunchEvents.tryEmit(Unit)
-            }
-            _uiState.update {
-                it.copy(
-                    isAskingBrain = false,
-                    brainStatus = if (execResult.awaitingAsyncReply) GeminiBrainClient.STATUS_THINKING else null,
-                    brainAction = localCmd.action.copy(replyHi = execResult.reply),
-                    voiceError = null,
-                )
-            }
-            if (execResult.awaitingAsyncReply) {
-                return
-            }
-            taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, execResult.reply)
-            if (speakResponses) {
-                keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
-                voiceEngine.speakFinal(execResult.reply) {
+                } else {
                     finishViewModelFollowUp(
                         fromLiveLoop = fromLiveLoop,
                         handOffToFloatingBubble = handOffToFloatingBubble,
                     )
                 }
-            } else {
-                finishViewModelFollowUp(
+            },
+            onFallbackToTaskLoop = { fallbackGoal ->
+                launchTaskLoopFromViewModel(
+                    goal = fallbackGoal,
+                    initialTargetApp = "",
+                    actionPreview = localCmd.action,
                     fromLiveLoop = fromLiveLoop,
-                    handOffToFloatingBubble = handOffToFloatingBubble,
                 )
+            },
+        )
+        if (isExternalLaunch) {
+            if (handOffToFloatingBubble) {
+                liveLoopRestartJob?.cancel()
+                liveLoopRestartJob = null
+                FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.24f)
+                _uiState.update { it.copy(isLiveMode = false) }
             }
-            return
+            _externalAppLaunchEvents.tryEmit(Unit)
         }
-
         _uiState.update {
             it.copy(
-                isAskingBrain = true,
-                brainStatus = if (prompt.isNotEmpty()) GeminiBrainClient.STATUS_THINKING else null,
-                brainAction = null,
+                isAskingBrain = false,
+                brainStatus = if (execResult.awaitingAsyncReply) GeminiBrainClient.STATUS_THINKING else null,
+                brainAction = localCmd.action.copy(replyHi = execResult.reply),
                 voiceError = null,
             )
         }
-        if (prompt.isNotEmpty()) {
-            triggerWakeBurst()
+        if (execResult.awaitingAsyncReply) {
+            if (speakResponses && execResult.reply.isNotBlank()) {
+                keepTtsOnStopUntilMs = System.currentTimeMillis() + 6000L
+                voiceEngine.speakNarration(execResult.reply)
+            }
+            return
         }
+        finishSimpleViewModelReply(
+            localCmd.action.copy(replyHi = execResult.reply),
+            speakResponses,
+            fromLiveLoop,
+            handOffToFloatingBubble,
+        )
+    }
 
+    private suspend fun streamDetailedChatResponse(
+        prompt: String,
+        screenHint: String,
+        speakResponses: Boolean,
+        fromLiveLoop: Boolean,
+    ) {
         var streamedSentenceCount = 0
         if (speakResponses && prompt.isNotEmpty()) {
             voiceEngine.beginStreamingSpeech()
         }
 
-        val screenHint = captureExternalScreenHint()
-        viewModelScope.launch {
-            brainClient.askDaksh(
-                userText = prompt,
-                screenContextHint = screenHint,
-                onStatus = { status ->
-                    _uiState.update { it.copy(brainStatus = status) }
-                },
-                onStreamReply = { partialReply ->
-                    _uiState.update {
-                        it.copy(
-                            brainStatus = null,
-                            brainAction = DakshAction(
-                                replyHi = partialReply,
-                                action = GeminiBrainClient.ACTION_REPLY_ONLY,
-                                target = "",
-                                needsConfirm = false,
-                            ),
-                        )
-                    }
-                },
-                onSentenceChunk = { sentence, _ ->
-                    if (speakResponses) {
-                        streamedSentenceCount += 1
-                        wakeBurstJob?.cancel()
-                        wakeBurstJob = null
-                        _uiState.update { it.copy(isWakeBurst = false) }
-                        keepTtsOnStopUntilMs = System.currentTimeMillis() + 45000L
-                        voiceEngine.speakStreamSentence(sentence)
-                    }
-                },
-                onResult = { action ->
-                    val shouldMinimizeForExternalApp = !action.needsConfirm && action.action in EXTERNAL_LAUNCH_ACTIONS
+        brainClient.askDaksh(
+            userText = prompt,
+            screenContextHint = screenHint,
+            forceDetailedChat = true,
+            onStatus = { status ->
+                _uiState.update { it.copy(brainStatus = status) }
+            },
+            onStreamReply = { partialReply ->
+                _uiState.update {
+                    it.copy(
+                        brainStatus = null,
+                        brainAction = DakshAction(
+                            replyHi = partialReply,
+                            action = GeminiBrainClient.ACTION_REPLY_ONLY,
+                            target = "",
+                            needsConfirm = false,
+                        ),
+                    )
+                }
+            },
+            onSentenceChunk = { sentence, _ ->
+                if (speakResponses) {
+                    streamedSentenceCount += 1
+                    wakeBurstJob?.cancel()
+                    wakeBurstJob = null
+                    _uiState.update { it.copy(isWakeBurst = false) }
+                    keepTtsOnStopUntilMs = System.currentTimeMillis() + 45000L
+                    voiceEngine.speakStreamSentence(sentence)
+                }
+            },
+            onResult = { action ->
+                val shouldMinimizeForExternalApp = !action.needsConfirm && action.action in EXTERNAL_LAUNCH_ACTIONS
 
-                    if (action.action == GeminiBrainClient.ACTION_APP_TASK && !action.needsConfirm) {
-                        val taskGoal = prompt.ifBlank { action.target }
-                        launchTaskLoopFromViewModel(
-                            goal = taskGoal,
-                            initialTargetApp = action.target,
-                            actionPreview = action,
-                            fromLiveLoop = fromLiveLoop,
-                        )
-                        return@askDaksh
-                    }
+                if (action.action == GeminiBrainClient.ACTION_APP_TASK && !action.needsConfirm) {
+                    val taskGoal = prompt.ifBlank { action.target }
+                    launchTaskLoopFromViewModel(
+                        goal = taskGoal,
+                        initialTargetApp = action.target,
+                        actionPreview = action,
+                        initialDynamicSay = action.replyHi,
+                        fromLiveLoop = fromLiveLoop,
+                    )
+                    return@askDaksh
+                }
 
-                    val handOffToFloatingBubble = shouldMinimizeForExternalApp &&
-                        IntentActionRouter.isFollowUpEligibleAction(action.action) &&
-                        FloatingDakshService.isRunning.value
+                val handOffToFloatingBubble = shouldMinimizeForExternalApp &&
+                    IntentActionRouter.isFollowUpEligibleAction(action.action) &&
+                    FloatingDakshService.isRunning.value
 
-                    if (!action.needsConfirm) {
-                        val execResult = IntentActionRouter.executeWithCallback(
-                            context = getApplication(),
-                            action = action,
-                            userPrompt = prompt,
-                            onAsyncReply = { asyncReply ->
-                                taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, asyncReply)
-                                _uiState.update {
-                                    it.copy(
-                                        isAskingBrain = false,
-                                        brainStatus = null,
-                                        brainAction = action.copy(replyHi = asyncReply),
-                                    )
-                                }
-                                if (speakResponses) {
-                                    keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
-                                    voiceEngine.speakFinal(asyncReply) {
-                                        finishViewModelFollowUp(
-                                            fromLiveLoop = fromLiveLoop,
-                                            handOffToFloatingBubble = handOffToFloatingBubble,
-                                        )
-                                    }
-                                } else {
+                if (!action.needsConfirm) {
+                    val execResult = IntentActionRouter.executeWithCallback(
+                        context = getApplication(),
+                        action = action,
+                        userPrompt = prompt,
+                        onAsyncReply = { asyncReply ->
+                            taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, asyncReply)
+                            _uiState.update {
+                                it.copy(
+                                    isAskingBrain = false,
+                                    brainStatus = null,
+                                    brainAction = action.copy(replyHi = asyncReply),
+                                )
+                            }
+                            if (speakResponses) {
+                                keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                                voiceEngine.speakFinal(asyncReply) {
                                     finishViewModelFollowUp(
                                         fromLiveLoop = fromLiveLoop,
                                         handOffToFloatingBubble = handOffToFloatingBubble,
                                     )
                                 }
-                            },
-                            onFallbackToTaskLoop = { fallbackGoal ->
-                                launchTaskLoopFromViewModel(
-                                    goal = fallbackGoal,
-                                    initialTargetApp = "",
-                                    actionPreview = action,
+                            } else {
+                                finishViewModelFollowUp(
                                     fromLiveLoop = fromLiveLoop,
-                                )
-                            },
-                        )
-                        if (execResult.awaitingAsyncReply) {
-                            if (speakResponses) {
-                                voiceEngine.stopAll()
-                            }
-                            if (shouldMinimizeForExternalApp) {
-                                if (handOffToFloatingBubble) {
-                                    liveLoopRestartJob?.cancel()
-                                    liveLoopRestartJob = null
-                                    FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.24f)
-                                    _uiState.update { it.copy(isLiveMode = false) }
-                                }
-                                _externalAppLaunchEvents.tryEmit(Unit)
-                            }
-                            _uiState.update {
-                                it.copy(
-                                    isAskingBrain = false,
-                                    brainStatus = GeminiBrainClient.STATUS_THINKING,
-                                    brainAction = action.copy(replyHi = execResult.reply),
+                                    handOffToFloatingBubble = handOffToFloatingBubble,
                                 )
                             }
-                            return@askDaksh
-                        }
-
-                        val finalReply = execResult.reply
-                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, finalReply)
+                        },
+                        onFallbackToTaskLoop = { fallbackGoal ->
+                            launchTaskLoopFromViewModel(
+                                goal = fallbackGoal,
+                                initialTargetApp = "",
+                                actionPreview = action,
+                                fromLiveLoop = fromLiveLoop,
+                            )
+                        },
+                    )
+                    if (execResult.awaitingAsyncReply) {
                         if (shouldMinimizeForExternalApp) {
                             if (handOffToFloatingBubble) {
                                 liveLoopRestartJob?.cancel()
@@ -914,71 +1940,95 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                         _uiState.update {
                             it.copy(
                                 isAskingBrain = false,
-                                brainStatus = null,
-                                brainAction = action.copy(replyHi = finalReply),
+                                brainStatus = GeminiBrainClient.STATUS_THINKING,
+                                brainAction = action.copy(replyHi = execResult.reply),
                             )
                         }
-                        if (speakResponses && action.action != GeminiBrainClient.ACTION_CAMERA_VISION) {
-                            if (streamedSentenceCount > 0 && finalReply == action.replyHi) {
-                                keepTtsOnStopUntilMs = System.currentTimeMillis() + 45000L
-                                voiceEngine.finishStreamingSpeech {
-                                    finishViewModelFollowUp(
-                                        fromLiveLoop = fromLiveLoop,
-                                        handOffToFloatingBubble = handOffToFloatingBubble,
-                                    )
-                                }
-                            } else {
-                                keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
-                                voiceEngine.speakFinal(finalReply) {
-                                    finishViewModelFollowUp(
-                                        fromLiveLoop = fromLiveLoop,
-                                        handOffToFloatingBubble = handOffToFloatingBubble,
-                                    )
-                                }
-                            }
-                        } else if (action.action != GeminiBrainClient.ACTION_CAMERA_VISION) {
-                            finishViewModelFollowUp(
-                                fromLiveLoop = fromLiveLoop,
-                                handOffToFloatingBubble = handOffToFloatingBubble,
-                            )
+                        if (speakResponses && execResult.reply.isNotBlank()) {
+                            keepTtsOnStopUntilMs = System.currentTimeMillis() + 6000L
+                            voiceEngine.speakNarration(execResult.reply)
                         }
-                    } else {
-                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, action.replyHi)
-                        _uiState.update {
-                            it.copy(
-                                isAskingBrain = false,
-                                brainStatus = null,
-                                brainAction = action,
-                            )
+                        return@askDaksh
+                    }
+
+                    val finalReply = execResult.reply
+                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, finalReply)
+                    if (shouldMinimizeForExternalApp) {
+                        if (handOffToFloatingBubble) {
+                            liveLoopRestartJob?.cancel()
+                            liveLoopRestartJob = null
+                            FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.24f)
+                            _uiState.update { it.copy(isLiveMode = false) }
                         }
-                        if (speakResponses) {
-                            if (streamedSentenceCount > 0) {
-                                keepTtsOnStopUntilMs = System.currentTimeMillis() + 45000L
-                                voiceEngine.finishStreamingSpeech {
-                                    finishViewModelFollowUp(
-                                        fromLiveLoop = fromLiveLoop,
-                                        handOffToFloatingBubble = handOffToFloatingBubble,
-                                    )
-                                }
-                            } else {
-                                keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
-                                voiceEngine.speakFinal(action.replyHi) {
-                                    finishViewModelFollowUp(
-                                        fromLiveLoop = fromLiveLoop,
-                                        handOffToFloatingBubble = handOffToFloatingBubble,
-                                    )
-                                }
+                        _externalAppLaunchEvents.tryEmit(Unit)
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isAskingBrain = false,
+                            brainStatus = null,
+                            brainAction = action.copy(replyHi = finalReply),
+                        )
+                    }
+                    if (speakResponses && action.action != GeminiBrainClient.ACTION_CAMERA_VISION) {
+                        if (streamedSentenceCount > 0 && finalReply == action.replyHi) {
+                            keepTtsOnStopUntilMs = System.currentTimeMillis() + 45000L
+                            voiceEngine.finishStreamingSpeech {
+                                finishViewModelFollowUp(
+                                    fromLiveLoop = fromLiveLoop,
+                                    handOffToFloatingBubble = handOffToFloatingBubble,
+                                )
                             }
                         } else {
-                            finishViewModelFollowUp(
-                                fromLiveLoop = fromLiveLoop,
-                                handOffToFloatingBubble = handOffToFloatingBubble,
-                            )
+                            keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                            voiceEngine.speakFinal(finalReply) {
+                                finishViewModelFollowUp(
+                                    fromLiveLoop = fromLiveLoop,
+                                    handOffToFloatingBubble = handOffToFloatingBubble,
+                                )
+                            }
                         }
+                    } else if (action.action != GeminiBrainClient.ACTION_CAMERA_VISION) {
+                        finishViewModelFollowUp(
+                            fromLiveLoop = fromLiveLoop,
+                            handOffToFloatingBubble = handOffToFloatingBubble,
+                        )
                     }
-                },
-            )
-        }
+                } else {
+                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, action.replyHi)
+                    _uiState.update {
+                        it.copy(
+                            isAskingBrain = false,
+                            brainStatus = null,
+                            brainAction = action,
+                        )
+                    }
+                    if (speakResponses) {
+                        if (streamedSentenceCount > 0) {
+                            keepTtsOnStopUntilMs = System.currentTimeMillis() + 45000L
+                            voiceEngine.finishStreamingSpeech {
+                                finishViewModelFollowUp(
+                                    fromLiveLoop = fromLiveLoop,
+                                    handOffToFloatingBubble = handOffToFloatingBubble,
+                                )
+                            }
+                        } else {
+                            keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                            voiceEngine.speakFinal(action.replyHi) {
+                                finishViewModelFollowUp(
+                                    fromLiveLoop = fromLiveLoop,
+                                    handOffToFloatingBubble = handOffToFloatingBubble,
+                                )
+                            }
+                        }
+                    } else {
+                        finishViewModelFollowUp(
+                            fromLiveLoop = fromLiveLoop,
+                            handOffToFloatingBubble = handOffToFloatingBubble,
+                        )
+                    }
+                }
+            },
+        )
     }
 
     private fun finishViewModelFollowUp(
@@ -998,6 +2048,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         goal: String,
         initialTargetApp: String,
         actionPreview: DakshAction,
+        initialDynamicSay: String = "",
         fromLiveLoop: Boolean,
     ) {
         val handOffToFloatingBubble = FloatingDakshService.isRunning.value
@@ -1019,6 +2070,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             FloatingDakshService.startTaskLoop(
                 goal = goal,
                 initialTargetApp = initialTargetApp,
+                initialDynamicSay = initialDynamicSay,
             )
             return
         }
@@ -1037,6 +2089,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         taskLoop.start(
             goal = goal,
             initialTargetApp = initialTargetApp,
+            initialDynamicSay = initialDynamicSay,
             onHudUpdate = { hudMsg ->
                 val stillRunning = taskLoop.isRunning()
                 _uiState.update { state ->
@@ -1109,8 +2162,14 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             },
             onError = { errorMsg ->
                 voiceEngine.stopListening()
-                _uiState.update { it.copy(voiceError = errorMsg) }
-                taskLoop.cancelUserInput()
+                val waitingInline = taskLoop.taskStatus.value == DakshTaskLoop.TaskStatus.BLOCKED_SENSITIVE ||
+                    AgentTimelineStore.state.value.runStatus == AgentRunStatus.WAITING_FOR_YOU
+                if (waitingInline) {
+                    _uiState.update { it.copy(voiceError = null) }
+                } else {
+                    _uiState.update { it.copy(voiceError = errorMsg) }
+                    taskLoop.cancelUserInput()
+                }
             },
             onAmplitude = { amp ->
                 FloatingDakshService.updateExternalGlowAmplitude(amp)
