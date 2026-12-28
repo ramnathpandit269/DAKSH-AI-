@@ -9,15 +9,40 @@ class SecurePrefsManager(context: Context) {
 
     private val appContext = context.applicationContext
 
-    val isEncrypted: Boolean
-    private val prefs: SharedPreferences
+    @Volatile
+    private var prefsPair: Pair<SharedPreferences, Boolean>? = null
 
-    init {
-        PersonaRegistry.init(appContext)
-        UserPrefs.init(appContext)
-        val result = createEncryptedPrefsOrFallback(appContext)
-        prefs = result.first
-        isEncrypted = result.second
+    val isEncrypted: Boolean
+        get() = prefsPair?.second ?: true
+
+    private val prefs: SharedPreferences
+        get() = ensurePrefs().first
+
+    private fun ensurePrefs(): Pair<SharedPreferences, Boolean> {
+        prefsPair?.let { return it }
+        return synchronized(this) {
+            prefsPair ?: run {
+                PersonaRegistry.init(appContext)
+                UserPrefs.init(appContext)
+                createEncryptedPrefsOrFallback(appContext).also { prefsPair = it }
+            }
+        }
+    }
+
+    /**
+     * Safe to call from Dispatchers.IO after the first frame renders.
+     * Pre-warms EncryptedSharedPreferences off the main thread.
+     */
+    fun warmUp(): Pair<String, String> {
+        val store = ensurePrefs().first
+        val key = store.getString(KEY_API_KEY, "") ?: ""
+        val storedModel = store.getString(KEY_SELECTED_MODEL, GeminiModels.DEFAULT)
+        val model = if (storedModel != null && storedModel in GeminiModels.supported) {
+            storedModel
+        } else {
+            GeminiModels.DEFAULT
+        }
+        return key to model
     }
 
     fun getApiKey(): String = prefs.getString(KEY_API_KEY, "") ?: ""
@@ -37,6 +62,10 @@ class SecurePrefsManager(context: Context) {
             .putString(KEY_API_KEY, apiKey.trim())
             .putString(KEY_SELECTED_MODEL, safeModel)
             .apply()
+        if (apiKey.trim().isNotEmpty()) {
+            ApiKeyManager.init(appContext, apiKey)
+            ApiKeyManager.syncLegacyGeminiKey(apiKey)
+        }
     }
 
     fun clearApiKey() {

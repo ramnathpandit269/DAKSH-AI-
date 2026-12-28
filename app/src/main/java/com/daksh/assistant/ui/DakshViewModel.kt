@@ -22,6 +22,7 @@ import com.daksh.assistant.brain.DakshAction
 import com.daksh.assistant.brain.GeminiBrainClient
 import com.daksh.assistant.brain.NetworkUtils
 import com.daksh.assistant.brain.SmartModelRouter
+import com.daksh.assistant.data.ApiKeyManager
 import com.daksh.assistant.data.ConnectionLogStore
 import com.daksh.assistant.data.ConnectionResult
 import com.daksh.assistant.data.DakshTool
@@ -42,6 +43,7 @@ import com.daksh.assistant.vision.CameraVisionHelper
 import com.daksh.assistant.voice.FillerVoiceEngine
 import com.example.R
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -167,6 +169,33 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         DakshNotificationListener.addListener(personalMessageListener)
+        // Warm up EncryptedSharedPreferences & ApiKeyManager off the main thread
+        // so Keystore IPC never stalls startup or triggers ANR.
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val (savedKey, savedModel) = prefsManager.warmUp()
+                val encrypted = prefsManager.isEncrypted
+                val hasKey = savedKey.isNotBlank()
+                ApiKeyManager.init(getApplication(), savedKey)
+                _uiState.update { state ->
+                    val effectiveKey = if (state.apiKeyInput.isBlank()) savedKey else state.apiKeyInput
+                    val effectiveHasKey = effectiveKey.isNotBlank() || ApiKeyManager.hasAnyEnabledKey()
+                    state.copy(
+                        apiKeyInput = effectiveKey,
+                        selectedModel = savedModel,
+                        isEncryptedStorage = encrypted,
+                        hasSavedKey = effectiveHasKey,
+                        reactorState = if (state.isTesting || state.connectionResult != null) {
+                            state.reactorState
+                        } else if (effectiveHasKey || hasKey) {
+                            ReactorState.READY
+                        } else {
+                            ReactorState.KEY_REQUIRED
+                        },
+                    )
+                }
+            }
+        }
         viewModelScope.launch {
             voiceEngine.isFillerVoiceEnabled.collect { enabled ->
                 _uiState.update { it.copy(isFillerVoiceEnabled = enabled) }
@@ -292,15 +321,14 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun loadInitialState(): DakshUiState {
-        val savedKey = prefsManager.getApiKey()
-        val savedModel = prefsManager.getSelectedModel()
-        val hasKey = savedKey.isNotBlank()
+        // Return lightweight defaults immediately so first frame renders before
+        // EncryptedSharedPreferences/Keystore IPC runs on Dispatchers.IO in init {}.
         return DakshUiState(
-            apiKeyInput = savedKey,
-            selectedModel = savedModel,
-            isEncryptedStorage = prefsManager.isEncrypted,
-            hasSavedKey = hasKey,
-            reactorState = if (hasKey) ReactorState.READY else ReactorState.KEY_REQUIRED,
+            apiKeyInput = "",
+            selectedModel = GeminiModels.DEFAULT,
+            isEncryptedStorage = true,
+            hasSavedKey = false,
+            reactorState = ReactorState.KEY_REQUIRED,
             isFillerVoiceEnabled = voiceEngine.isFillerEnabled(),
             cinematicOrbDance = PersonaRegistry.isCinematicOrbDanceEnabled(getApplication()),
             userTitleInput = UserPrefs.getUserTitle(getApplication()),
@@ -2594,11 +2622,29 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             voiceEngine.beginStreamingSpeech()
         }
 
+        val recentHistory = kotlinx.coroutines.withContext(Dispatchers.IO) {
+            runCatching {
+                val desc = taskMemoryStore.getRecentChats(limit = 16)
+                val chrono = desc.asReversed()
+                    .map { it.role to it.text }
+                val trimmed = if (chrono.isNotEmpty() &&
+                    chrono.last().first.equals("user", ignoreCase = true) &&
+                    chrono.last().second.trim().equals(prompt.trim(), ignoreCase = true)
+                ) {
+                    chrono.dropLast(1)
+                } else {
+                    chrono
+                }
+                trimmed.takeLast(8)
+            }.getOrDefault(emptyList())
+        }
+
         brainClient.askDaksh(
             userText = prompt,
             screenContextHint = screenHint,
             forceDetailedChat = true,
             enableGoogleSearch = enableGoogleSearch,
+            conversationHistory = recentHistory,
             onStatus = { status ->
                 _uiState.update { it.copy(brainStatus = status) }
             },

@@ -4,6 +4,9 @@ import android.util.Base64
 import com.daksh.assistant.actions.LocalCommandParser
 import com.daksh.assistant.actions.PendingTaskState
 import com.daksh.assistant.agent.ActiveSessionContext
+import com.daksh.assistant.data.ApiKeyEntry
+import com.daksh.assistant.data.ApiKeyManager
+import com.daksh.assistant.data.ApiProvider
 import com.daksh.assistant.data.ConnectionLogStore
 import com.daksh.assistant.data.GeminiModels
 import com.daksh.assistant.data.PersonaConfig
@@ -102,13 +105,107 @@ class GeminiBrainClient(
         ConnectionLogStore.append("$contextLabel FAIL [$summary]")
     }
 
-    fun hasApiKey(): Boolean = prefsManager.getApiKey().trim().isNotEmpty()
+    fun hasApiKey(): Boolean =
+        ApiKeyManager.hasAnyEnabledKey(ApiProvider.GEMINI) || prefsManager.getApiKey().trim().isNotEmpty()
+
+    private fun resolveGeminiKeyPool(): List<ApiKeyEntry> {
+        val managed = ApiKeyManager.getOrderedWorkingKeys(ApiProvider.GEMINI)
+        if (managed.isNotEmpty()) return managed
+        val legacy = prefsManager.getApiKey().trim()
+        return if (legacy.isNotEmpty()) {
+            listOf(
+                ApiKeyEntry(
+                    id = "legacy_single_key",
+                    provider = ApiProvider.GEMINI,
+                    label = "Primary Gemini",
+                    keyValue = legacy,
+                ),
+            )
+        } else {
+            emptyList()
+        }
+    }
+
+    /**
+     * Lightweight background call asking for a concise 3-4 word chat title.
+     */
+    suspend fun generateChatTitle(firstPrompt: String): String? = withContext(Dispatchers.IO) {
+        val cleaned = firstPrompt.trim().take(240)
+        if (cleaned.isEmpty()) return@withContext null
+        val keyPool = resolveGeminiKeyPool()
+        if (keyPool.isEmpty()) return@withContext null
+
+        val systemInstruction =
+            "Generate a concise 3 to 4 word title summarizing the user's message in the same language (Hindi or English). " +
+                "Output ONLY the title text with no quotes, no punctuation, and no markdown."
+        val basePayload = buildPlainTextPayloadJson(
+            systemInstructionText = systemInstruction,
+            userText = cleaned,
+            maxOutputTokens = 24,
+            temperature = 0.2,
+        ).toString()
+
+        val models = SmartModelRouter.planTinyIntentModels(
+            savedModel = prefsManager.getSelectedModel(),
+            hasScreenHint = false,
+            userText = cleaned,
+        )
+
+        for (keyEntry in keyPool) {
+            for (model in models) {
+                val payload = if (model.startsWith("gemma", ignoreCase = true)) {
+                    overrideMaxOutputTokens(basePayload, 32)
+                } else {
+                    basePayload
+                }
+                when (val attempt = executePlainTextWithThinkingFallback(keyEntry.keyValue, model, payload)) {
+                    is RawAttemptResult.Success -> {
+                        if (keyEntry.id != "legacy_single_key") {
+                            ApiKeyManager.markKeySuccess(keyEntry.id, attempt.latencyMs)
+                        }
+                        val title = attempt.text
+                            .replace(Regex("[\"'`*#।.!?]"), "")
+                            .replace(Regex("\\s+"), " ")
+                            .trim()
+                            .split(" ")
+                            .take(4)
+                            .joinToString(" ")
+                        if (title.isNotBlank()) return@withContext title
+                    }
+                    is RawAttemptResult.RateLimited -> {
+                        if (keyEntry.id != "legacy_single_key") {
+                            ApiKeyManager.markKeyFailed(keyEntry.id, attempt.errorCode, attempt.detail)
+                        }
+                    }
+                    is RawAttemptResult.ServiceUnavailable -> {
+                        if (keyEntry.id != "legacy_single_key") {
+                            ApiKeyManager.markKeyFailed(keyEntry.id, attempt.errorCode, attempt.detail)
+                        }
+                    }
+                    is RawAttemptResult.Timeout -> {
+                        if (keyEntry.id != "legacy_single_key") {
+                            ApiKeyManager.markKeyFailed(keyEntry.id, attempt.errorCode, attempt.detail)
+                        }
+                    }
+                    is RawAttemptResult.FatalError -> {
+                        if (keyEntry.id != "legacy_single_key") {
+                            ApiKeyManager.markKeyFailed(keyEntry.id, attempt.errorCode, attempt.detail)
+                        }
+                        break
+                    }
+                    is RawAttemptResult.FallbackableHttpError -> Unit
+                }
+            }
+        }
+        null
+    }
 
     suspend fun askDaksh(
         userText: String,
         screenContextHint: String = "",
         forceDetailedChat: Boolean = false,
         enableGoogleSearch: Boolean = false,
+        conversationHistory: List<Pair<String, String>> = emptyList(),
         onStatus: (String) -> Unit,
         onStreamReply: ((String) -> Unit)? = null,
         onSentenceChunk: ((sentence: String, isFirstSentence: Boolean) -> Unit)? = null,
@@ -131,8 +228,8 @@ class GeminiBrainClient(
         }
 
         val offlineIdentityReply = LocalCommandParser.parseOfflineIdentityFallback(cleanedInput, userTitle)?.replyHi
-        val apiKey = prefsManager.getApiKey().trim()
-        if (apiKey.isEmpty()) {
+        val keyPool = resolveGeminiKeyPool()
+        if (keyPool.isEmpty()) {
             emitResult(
                 onResult,
                 DakshAction(
@@ -171,15 +268,17 @@ class GeminiBrainClient(
                 userText = promptWithContext,
                 maxOutputTokens = CHAT_MAX_OUTPUT_TOKENS,
                 enableGoogleSearch = enableGoogleSearch,
+                conversationHistory = conversationHistory,
             ).toString()
         } else {
             buildPayloadJson(
                 userText = promptWithContext,
                 maxOutputTokens = CHAT_MAX_OUTPUT_TOKENS,
+                conversationHistory = conversationHistory,
             ).toString()
         }
         runStreamingWithFallback(
-            apiKey = apiKey,
+            keyPool = keyPool,
             models = models,
             payloadJson = payload,
             isPlainText = usePlainTextMode,
@@ -299,8 +398,8 @@ class GeminiBrainClient(
         onStatus: (String) -> Unit,
         onResult: (String?) -> Unit,
     ) {
-        val apiKey = prefsManager.getApiKey().trim()
-        if (apiKey.isEmpty()) {
+        val keyPool = resolveGeminiKeyPool()
+        if (keyPool.isEmpty()) {
             emitRawResult(onResult, null)
             return
         }
@@ -324,58 +423,80 @@ class GeminiBrainClient(
         var rawOutput: String? = null
         var usedModel = ""
         var lastErrorText = ""
-        for ((index, model) in models.withIndex()) {
-            val hasNext = index < models.lastIndex
-            when (val attempt = executeRawModelWithThinkingFallback(apiKey, model, basePayload)) {
-                is RawAttemptResult.Success -> {
-                    rawOutput = attempt.text
-                    usedModel = model
-                    clearLastError()
-                    ConnectionLogStore.append("TASK OK $model (${attempt.latencyMs}ms)")
-                    break
-                }
-
-                is RawAttemptResult.RateLimited -> {
-                    lastErrorText = formatErrorLine(model, attempt.errorCode, attempt.detail, attempt.latencyMs)
-                    recordError("TASK", model, attempt.errorCode, attempt.detail, attempt.latencyMs)
-                    if (hasNext) {
-                        ConnectionLogStore.append("TASK switch $model -> ${models[index + 1]} (HTTP 429)")
-                        emitStatus(onStatus, STATUS_RETRYING)
+        outer@ for ((keyIdx, keyEntry) in keyPool.withIndex()) {
+            val hasNextKey = keyIdx < keyPool.lastIndex
+            for ((index, model) in models.withIndex()) {
+                val hasNext = index < models.lastIndex || hasNextKey
+                when (val attempt = executeRawModelWithThinkingFallback(keyEntry.keyValue, model, basePayload)) {
+                    is RawAttemptResult.Success -> {
+                        if (keyEntry.id != "legacy_single_key") {
+                            ApiKeyManager.markKeySuccess(keyEntry.id, attempt.latencyMs)
+                        }
+                        rawOutput = attempt.text
+                        usedModel = model
+                        clearLastError()
+                        ConnectionLogStore.append("TASK OK $model (${attempt.latencyMs}ms)")
+                        break@outer
                     }
-                }
 
-                is RawAttemptResult.ServiceUnavailable -> {
-                    lastErrorText = formatErrorLine(model, attempt.errorCode, attempt.detail, attempt.latencyMs)
-                    recordError("TASK", model, attempt.errorCode, attempt.detail, attempt.latencyMs)
-                    if (hasNext) {
-                        ConnectionLogStore.append("TASK switch $model -> ${models[index + 1]} (HTTP ${attempt.errorCode ?: 503})")
-                        emitStatus(onStatus, STATUS_RETRYING)
+                    is RawAttemptResult.RateLimited -> {
+                        if (keyEntry.id != "legacy_single_key") {
+                            ApiKeyManager.markKeyFailed(keyEntry.id, attempt.errorCode, attempt.detail)
+                        }
+                        lastErrorText = formatErrorLine(model, attempt.errorCode, attempt.detail, attempt.latencyMs)
+                        recordError("TASK", model, attempt.errorCode, attempt.detail, attempt.latencyMs)
+                        if (hasNextKey) continue@outer
+                        if (hasNext) {
+                            ConnectionLogStore.append("TASK switch $model -> ${models[index + 1]} (HTTP 429)")
+                            emitStatus(onStatus, STATUS_RETRYING)
+                        }
                     }
-                }
 
-                is RawAttemptResult.Timeout -> {
-                    lastErrorText = formatErrorLine(model, attempt.errorCode, attempt.detail, attempt.latencyMs)
-                    recordError("TASK", model, attempt.errorCode, attempt.detail, attempt.latencyMs)
-                    if (hasNext) {
-                        ConnectionLogStore.append("TASK switch $model -> ${models[index + 1]} (timeout)")
-                        emitStatus(onStatus, STATUS_RETRYING)
+                    is RawAttemptResult.ServiceUnavailable -> {
+                        if (keyEntry.id != "legacy_single_key") {
+                            ApiKeyManager.markKeyFailed(keyEntry.id, attempt.errorCode, attempt.detail)
+                        }
+                        lastErrorText = formatErrorLine(model, attempt.errorCode, attempt.detail, attempt.latencyMs)
+                        recordError("TASK", model, attempt.errorCode, attempt.detail, attempt.latencyMs)
+                        if (hasNextKey) continue@outer
+                        if (hasNext) {
+                            ConnectionLogStore.append("TASK switch $model -> ${models[index + 1]} (HTTP ${attempt.errorCode ?: 503})")
+                            emitStatus(onStatus, STATUS_RETRYING)
+                        }
                     }
-                }
 
-                is RawAttemptResult.FallbackableHttpError -> {
-                    lastErrorText = formatErrorLine(model, attempt.errorCode, attempt.detail, attempt.latencyMs)
-                    recordError("TASK", model, attempt.errorCode, attempt.detail, attempt.latencyMs)
-                    if (hasNext) {
-                        ConnectionLogStore.append("TASK switch $model -> ${models[index + 1]} (HTTP ${attempt.errorCode})")
-                        emitStatus(onStatus, STATUS_RETRYING)
+                    is RawAttemptResult.Timeout -> {
+                        if (keyEntry.id != "legacy_single_key") {
+                            ApiKeyManager.markKeyFailed(keyEntry.id, attempt.errorCode, attempt.detail)
+                        }
+                        lastErrorText = formatErrorLine(model, attempt.errorCode, attempt.detail, attempt.latencyMs)
+                        recordError("TASK", model, attempt.errorCode, attempt.detail, attempt.latencyMs)
+                        if (hasNextKey) continue@outer
+                        if (hasNext) {
+                            ConnectionLogStore.append("TASK switch $model -> ${models[index + 1]} (timeout)")
+                            emitStatus(onStatus, STATUS_RETRYING)
+                        }
                     }
-                }
 
-                is RawAttemptResult.FatalError -> {
-                    lastErrorText = formatErrorLine(model, attempt.errorCode, attempt.detail, attempt.latencyMs)
-                    recordError("TASK", model, attempt.errorCode, attempt.detail, attempt.latencyMs)
-                    rawOutput = null
-                    break
+                    is RawAttemptResult.FallbackableHttpError -> {
+                        lastErrorText = formatErrorLine(model, attempt.errorCode, attempt.detail, attempt.latencyMs)
+                        recordError("TASK", model, attempt.errorCode, attempt.detail, attempt.latencyMs)
+                        if (hasNext && index < models.lastIndex) {
+                            ConnectionLogStore.append("TASK switch $model -> ${models[index + 1]} (HTTP ${attempt.errorCode})")
+                            emitStatus(onStatus, STATUS_RETRYING)
+                        }
+                    }
+
+                    is RawAttemptResult.FatalError -> {
+                        if (keyEntry.id != "legacy_single_key") {
+                            ApiKeyManager.markKeyFailed(keyEntry.id, attempt.errorCode, attempt.detail)
+                        }
+                        lastErrorText = formatErrorLine(model, attempt.errorCode, attempt.detail, attempt.latencyMs)
+                        recordError("TASK", model, attempt.errorCode, attempt.detail, attempt.latencyMs)
+                        if (hasNextKey) continue@outer
+                        rawOutput = null
+                        break@outer
+                    }
                 }
             }
         }
@@ -668,8 +789,8 @@ class GeminiBrainClient(
     ): OnlineCommandDecision? = withContext(Dispatchers.IO) {
         val cleanedInput = userText.trim()
         if (cleanedInput.isEmpty()) return@withContext null
-        val apiKey = prefsManager.getApiKey().trim()
-        if (apiKey.isEmpty()) return@withContext null
+        val keyPool = resolveGeminiKeyPool()
+        if (keyPool.isEmpty()) return@withContext null
 
         val persona = PersonaRegistry.getActivePersona()
         val systemPrompt = buildOnlineRouterSystemInstruction(persona)
@@ -734,63 +855,77 @@ class GeminiBrainClient(
             )
         }
 
-        for ((index, model) in models.withIndex()) {
-            val hasNext = index < models.lastIndex
-            val modelBasePayload = if (model.startsWith("gemma", ignoreCase = true)) {
-                overrideMaxOutputTokens(basePayload, 256)
-            } else {
-                basePayload
-            }
-            val useThinking = shouldIncludeThinkingConfig(model)
-            val payloadWithThinking = preparePayloadForModel(
-                basePayloadJson = modelBasePayload,
-                model = model,
-                includeThinkingConfig = useThinking,
-            )
-            var attempt = executeHelperPost(apiKey, model, payloadWithThinking)
-            if (useThinking && attempt.code == HTTP_BAD_REQUEST) {
-                markThinkingConfigUnsupported(model)
-                ConnectionLogStore.append("ROUTER $model HTTP 400 with thinkingConfig -> retrying plain")
-                attempt = executeHelperPost(apiKey, model, modelBasePayload)
-            }
-            if (attempt.code in 200..299) {
-                val embeddedErr = extractApiError(attempt.body)
-                if (embeddedErr.isNotBlank()) {
-                    recordError("ROUTER", model, attempt.code, embeddedErr, attempt.latencyMs)
-                    if (hasNext) {
-                        ConnectionLogStore.append("ROUTER switch $model -> ${models[index + 1]} (embedded error)")
-                    }
-                    continue
+        outer@ for ((keyIdx, keyEntry) in keyPool.withIndex()) {
+            val hasNextKey = keyIdx < keyPool.lastIndex
+            for ((index, model) in models.withIndex()) {
+                val hasNext = index < models.lastIndex || hasNextKey
+                val modelBasePayload = if (model.startsWith("gemma", ignoreCase = true)) {
+                    overrideMaxOutputTokens(basePayload, 256)
+                } else {
+                    basePayload
                 }
-                val rawText = extractCandidateText(attempt.body).trim()
-                val parsed = parseOnlineCommandDecision(rawText)
-                if (parsed != null) {
-                    clearLastError()
-                    ConnectionLogStore.append("ROUTER OK $model HTTP ${attempt.code} (${attempt.latencyMs}ms) -> ${parsed.intent}")
-                    withContext(Dispatchers.Main) {
-                        onModelUsed?.invoke(SmartModelRouter.shortModelTag(model))
-                    }
-                    return@withContext parsed
-                }
-                recordError(
-                    contextLabel = "ROUTER",
+                val useThinking = shouldIncludeThinkingConfig(model)
+                val payloadWithThinking = preparePayloadForModel(
+                    basePayloadJson = modelBasePayload,
                     model = model,
-                    httpCode = attempt.code,
-                    detail = "Invalid/empty JSON: ${rawText.take(120)}",
-                    latencyMs = attempt.latencyMs,
+                    includeThinkingConfig = useThinking,
                 )
-            } else {
-                val errDetail = extractApiError(attempt.body)
-                    .ifBlank { attempt.body.take(180) }
-                    .ifBlank { "HTTP ${attempt.code} failure" }
-                recordError("ROUTER", model, attempt.code.takeIf { it > 0 }, errDetail, attempt.latencyMs)
-                if (attempt.code == HTTP_UNAUTHORIZED || attempt.code == HTTP_FORBIDDEN) {
-                    return@withContext null
+                var attempt = executeHelperPost(keyEntry.keyValue, model, payloadWithThinking)
+                if (useThinking && attempt.code == HTTP_BAD_REQUEST) {
+                    markThinkingConfigUnsupported(model)
+                    ConnectionLogStore.append("ROUTER $model HTTP 400 with thinkingConfig -> retrying plain")
+                    attempt = executeHelperPost(keyEntry.keyValue, model, modelBasePayload)
                 }
-            }
-            if (hasNext) {
-                val reason = attempt.code.takeIf { it > 0 }?.let { "HTTP $it" } ?: "ERR/Timeout"
-                ConnectionLogStore.append("ROUTER switch $model -> ${models[index + 1]} ($reason)")
+                if (attempt.code in 200..299) {
+                    val embeddedErr = extractApiError(attempt.body)
+                    if (embeddedErr.isNotBlank()) {
+                        recordError("ROUTER", model, attempt.code, embeddedErr, attempt.latencyMs)
+                        if (hasNext && index < models.lastIndex) {
+                            ConnectionLogStore.append("ROUTER switch $model -> ${models[index + 1]} (embedded error)")
+                        }
+                        continue
+                    }
+                    val rawText = extractCandidateText(attempt.body).trim()
+                    val parsed = parseOnlineCommandDecision(rawText)
+                    if (parsed != null) {
+                        if (keyEntry.id != "legacy_single_key") {
+                            ApiKeyManager.markKeySuccess(keyEntry.id, attempt.latencyMs)
+                        }
+                        clearLastError()
+                        ConnectionLogStore.append("ROUTER OK $model HTTP ${attempt.code} (${attempt.latencyMs}ms) -> ${parsed.intent}")
+                        withContext(Dispatchers.Main) {
+                            onModelUsed?.invoke(SmartModelRouter.shortModelTag(model))
+                        }
+                        return@withContext parsed
+                    }
+                    recordError(
+                        contextLabel = "ROUTER",
+                        model = model,
+                        httpCode = attempt.code,
+                        detail = "Invalid/empty JSON: ${rawText.take(120)}",
+                        latencyMs = attempt.latencyMs,
+                    )
+                } else {
+                    val errDetail = extractApiError(attempt.body)
+                        .ifBlank { attempt.body.take(180) }
+                        .ifBlank { "HTTP ${attempt.code} failure" }
+                    recordError("ROUTER", model, attempt.code.takeIf { it > 0 }, errDetail, attempt.latencyMs)
+                    if (attempt.code == HTTP_TOO_MANY_REQUESTS || attempt.code <= 0 ||
+                        attempt.code == HTTP_UNAUTHORIZED || attempt.code == HTTP_FORBIDDEN
+                    ) {
+                        if (keyEntry.id != "legacy_single_key") {
+                            ApiKeyManager.markKeyFailed(keyEntry.id, attempt.code.takeIf { it > 0 }, errDetail)
+                        }
+                        if (hasNextKey) continue@outer
+                        if (attempt.code == HTTP_UNAUTHORIZED || attempt.code == HTTP_FORBIDDEN) {
+                            return@withContext null
+                        }
+                    }
+                }
+                if (hasNext && index < models.lastIndex) {
+                    val reason = attempt.code.takeIf { it > 0 }?.let { "HTTP $it" } ?: "ERR/Timeout"
+                    ConnectionLogStore.append("ROUTER switch $model -> ${models[index + 1]} ($reason)")
+                }
             }
         }
         null
@@ -1020,7 +1155,7 @@ class GeminiBrainClient(
     )
 
     private suspend fun runStreamingWithFallback(
-        apiKey: String,
+        keyPool: List<ApiKeyEntry>,
         models: List<String>,
         payloadJson: String,
         isPlainText: Boolean = false,
@@ -1040,122 +1175,142 @@ class GeminiBrainClient(
         var lastErrorDetail = ""
         var spokeRateLimitNotice = false
 
-        for ((index, model) in models.withIndex()) {
-            val hasNext = index < models.lastIndex
-            val streamAttempt = executeStreamingWithThinkingFallback(
-                apiKey = apiKey,
-                model = model,
-                basePayloadJson = payloadJson,
-                isPlainText = isPlainText,
-                hasGoogleSearchTool = hasGoogleSearchTool,
-                onStreamReply = onStreamReply,
-                onSentenceChunk = onSentenceChunk,
-            )
-
-            if (streamAttempt is AttemptResult.Success) {
-                clearLastError()
-                ConnectionLogStore.append(
-                    if (hasGoogleSearchTool) "SSE+SEARCH OK $model (${streamAttempt.latencyMs}ms)"
-                    else "SSE OK $model (${streamAttempt.latencyMs}ms)",
+        outer@ for ((keyIndex, keyEntry) in keyPool.withIndex()) {
+            val hasNextKey = keyIndex < keyPool.lastIndex
+            for ((index, model) in models.withIndex()) {
+                val hasNext = index < models.lastIndex || hasNextKey
+                val streamAttempt = executeStreamingWithThinkingFallback(
+                    apiKey = keyEntry.keyValue,
+                    model = model,
+                    basePayloadJson = payloadJson,
+                    isPlainText = isPlainText,
+                    hasGoogleSearchTool = hasGoogleSearchTool,
+                    onStreamReply = onStreamReply,
+                    onSentenceChunk = onSentenceChunk,
                 )
-                finalAction = streamAttempt.action
-                break
-            }
 
-            if (streamAttempt is AttemptResult.FatalError) {
-                lastErrorCode = streamAttempt.errorCode
+                if (streamAttempt is AttemptResult.Success) {
+                    if (keyEntry.id != "legacy_single_key") {
+                        ApiKeyManager.markKeySuccess(keyEntry.id, streamAttempt.latencyMs)
+                    }
+                    clearLastError()
+                    ConnectionLogStore.append(
+                        if (hasGoogleSearchTool) "SSE+SEARCH OK $model (${streamAttempt.latencyMs}ms)"
+                        else "SSE OK $model (${streamAttempt.latencyMs}ms)",
+                    )
+                    finalAction = streamAttempt.action
+                    break@outer
+                }
+
+                if (streamAttempt is AttemptResult.FatalError) {
+                    if (keyEntry.id != "legacy_single_key") {
+                        ApiKeyManager.markKeyFailed(keyEntry.id, streamAttempt.errorCode, streamAttempt.detail)
+                    }
+                    lastErrorCode = streamAttempt.errorCode
+                    lastErrorModel = model
+                    lastErrorDetail = streamAttempt.detail
+                    lastErrorLine = formatErrorLine(model, streamAttempt.errorCode, streamAttempt.detail, streamAttempt.latencyMs)
+                    recordError("SSE", model, streamAttempt.errorCode, streamAttempt.detail, streamAttempt.latencyMs)
+                    if (hasNextKey) {
+                        // Silently rotate to next API key without showing error to user
+                        continue@outer
+                    }
+                    finalAction = DakshAction(
+                        replyHi = formatExactErrorHi(model, streamAttempt.errorCode, streamAttempt.detail),
+                        action = ACTION_REPLY_ONLY,
+                        target = "",
+                        needsConfirm = false,
+                    )
+                    break@outer
+                }
+
+                // Streaming failed/timed out/empty -> check 429/timeout for silent multi-key failover
+                val streamErrCode = streamAttempt.errorCodeOrNull()
+                val streamErrDetail = streamAttempt.detailOrEmpty()
+                val streamLatency = streamAttempt.latencyOrZero()
+                lastErrorCode = streamErrCode
                 lastErrorModel = model
-                lastErrorDetail = streamAttempt.detail
-                lastErrorLine = formatErrorLine(model, streamAttempt.errorCode, streamAttempt.detail, streamAttempt.latencyMs)
-                recordError("SSE", model, streamAttempt.errorCode, streamAttempt.detail, streamAttempt.latencyMs)
-                finalAction = DakshAction(
-                    replyHi = formatExactErrorHi(model, streamAttempt.errorCode, streamAttempt.detail),
-                    action = ACTION_REPLY_ONLY,
-                    target = "",
-                    needsConfirm = false,
+                lastErrorDetail = streamErrDetail
+                lastErrorLine = formatErrorLine(model, streamErrCode, streamErrDetail, streamLatency)
+                ConnectionLogStore.append(
+                    "SSE FAIL $model (${streamErrCode?.let { "HTTP $it" } ?: "timeout"} ${streamLatency}ms): $streamErrDetail",
                 )
-                break
-            }
 
-            // Streaming failed/timed out/empty -> fall back to non-streaming generateContent on the SAME model first
-            val streamErrCode = streamAttempt.errorCodeOrNull()
-            val streamErrDetail = streamAttempt.detailOrEmpty()
-            val streamLatency = streamAttempt.latencyOrZero()
-            lastErrorCode = streamErrCode
-            lastErrorModel = model
-            lastErrorDetail = streamErrDetail
-            lastErrorLine = formatErrorLine(model, streamErrCode, streamErrDetail, streamLatency)
-            ConnectionLogStore.append(
-                "SSE FAIL $model (${streamErrCode?.let { "HTTP $it" } ?: "timeout"} ${streamLatency}ms): $streamErrDetail -> fallback generateContent",
-            )
-
-            if (streamErrCode == HTTP_TOO_MANY_REQUESTS) {
-                // Skip redundant non-streaming hit on same rate-limited model, move straight to next model
-                recordError("SSE", model, streamErrCode, streamErrDetail, streamLatency)
-                if (hasNext) {
-                    ConnectionLogStore.append("CHAT switch $model -> ${models[index + 1]} (HTTP 429)")
-                    if (!spokeRateLimitNotice) {
+                if (streamErrCode == HTTP_TOO_MANY_REQUESTS || streamAttempt is AttemptResult.Timeout) {
+                    if (keyEntry.id != "legacy_single_key") {
+                        ApiKeyManager.markKeyFailed(keyEntry.id, streamErrCode, streamErrDetail)
+                    }
+                    if (hasNextKey) {
+                        // Silent auto-failover to next working key without stopping task or showing error
+                        continue@outer
+                    }
+                    if (hasNext && streamErrCode == HTTP_TOO_MANY_REQUESTS && !spokeRateLimitNotice) {
                         spokeRateLimitNotice = true
                         val spoken = buildSpokenErrorHi(HTTP_TOO_MANY_REQUESTS, switchingModel = true)
                         withContext(Dispatchers.Main) {
                             onErrorNotice?.invoke(spoken, lastErrorLine.orEmpty())
                         }
                     }
-                    emitStatus(onStatus, STATUS_RETRYING)
-                }
-                continue
-            }
-
-            val syncAttempt = executeModelRequestWithThinkingFallback(
-                apiKey = apiKey,
-                model = model,
-                basePayloadJson = payloadJson,
-                isPlainText = isPlainText,
-                hasGoogleSearchTool = hasGoogleSearchTool,
-            )
-            when (syncAttempt) {
-                is AttemptResult.Success -> {
-                    clearLastError()
-                    ConnectionLogStore.append("REST OK $model (${syncAttempt.latencyMs}ms) [stream fallback]")
-                    finalAction = syncAttempt.action
-                    break
+                    recordError("SSE", model, streamErrCode, streamErrDetail, streamLatency)
+                    if (hasNext) emitStatus(onStatus, STATUS_RETRYING)
+                    continue
                 }
 
-                is AttemptResult.FatalError -> {
-                    lastErrorCode = syncAttempt.errorCode
-                    lastErrorModel = model
-                    lastErrorDetail = syncAttempt.detail
-                    lastErrorLine = formatErrorLine(model, syncAttempt.errorCode, syncAttempt.detail, syncAttempt.latencyMs)
-                    recordError("REST", model, syncAttempt.errorCode, syncAttempt.detail, syncAttempt.latencyMs)
-                    finalAction = DakshAction(
-                        replyHi = formatExactErrorHi(model, syncAttempt.errorCode, syncAttempt.detail),
-                        action = ACTION_REPLY_ONLY,
-                        target = "",
-                        needsConfirm = false,
-                    )
-                    break
-                }
-
-                else -> {
-                    val syncCode = syncAttempt.errorCodeOrNull()
-                    val syncDetail = syncAttempt.detailOrEmpty()
-                    val syncLatency = syncAttempt.latencyOrZero()
-                    lastErrorCode = syncCode
-                    lastErrorModel = model
-                    lastErrorDetail = syncDetail
-                    lastErrorLine = formatErrorLine(model, syncCode, syncDetail, syncLatency)
-                    recordError("REST", model, syncCode, syncDetail, syncLatency)
-                    if (hasNext) {
-                        val reason = syncCode?.let { "HTTP $it" } ?: "timeout/err"
-                        ConnectionLogStore.append("CHAT switch $model -> ${models[index + 1]} ($reason)")
-                        if (syncCode == HTTP_TOO_MANY_REQUESTS && !spokeRateLimitNotice) {
-                            spokeRateLimitNotice = true
-                            val spoken = buildSpokenErrorHi(HTTP_TOO_MANY_REQUESTS, switchingModel = true)
-                            withContext(Dispatchers.Main) {
-                                onErrorNotice?.invoke(spoken, lastErrorLine.orEmpty())
-                            }
+                val syncAttempt = executeModelRequestWithThinkingFallback(
+                    apiKey = keyEntry.keyValue,
+                    model = model,
+                    basePayloadJson = payloadJson,
+                    isPlainText = isPlainText,
+                    hasGoogleSearchTool = hasGoogleSearchTool,
+                )
+                when (syncAttempt) {
+                    is AttemptResult.Success -> {
+                        if (keyEntry.id != "legacy_single_key") {
+                            ApiKeyManager.markKeySuccess(keyEntry.id, syncAttempt.latencyMs)
                         }
-                        emitStatus(onStatus, STATUS_RETRYING)
+                        clearLastError()
+                        ConnectionLogStore.append("REST OK $model (${syncAttempt.latencyMs}ms) [stream fallback]")
+                        finalAction = syncAttempt.action
+                        break@outer
+                    }
+
+                    is AttemptResult.FatalError -> {
+                        if (keyEntry.id != "legacy_single_key") {
+                            ApiKeyManager.markKeyFailed(keyEntry.id, syncAttempt.errorCode, syncAttempt.detail)
+                        }
+                        lastErrorCode = syncAttempt.errorCode
+                        lastErrorModel = model
+                        lastErrorDetail = syncAttempt.detail
+                        lastErrorLine = formatErrorLine(model, syncAttempt.errorCode, syncAttempt.detail, syncAttempt.latencyMs)
+                        recordError("REST", model, syncAttempt.errorCode, syncAttempt.detail, syncAttempt.latencyMs)
+                        if (hasNextKey) continue@outer
+                        finalAction = DakshAction(
+                            replyHi = formatExactErrorHi(model, syncAttempt.errorCode, syncAttempt.detail),
+                            action = ACTION_REPLY_ONLY,
+                            target = "",
+                            needsConfirm = false,
+                        )
+                        break@outer
+                    }
+
+                    else -> {
+                        val syncCode = syncAttempt.errorCodeOrNull()
+                        val syncDetail = syncAttempt.detailOrEmpty()
+                        val syncLatency = syncAttempt.latencyOrZero()
+                        if (keyEntry.id != "legacy_single_key" && (syncCode == HTTP_TOO_MANY_REQUESTS || syncCode == null)) {
+                            ApiKeyManager.markKeyFailed(keyEntry.id, syncCode, syncDetail)
+                            if (hasNextKey) continue@outer
+                        }
+                        lastErrorCode = syncCode
+                        lastErrorModel = model
+                        lastErrorDetail = syncDetail
+                        lastErrorLine = formatErrorLine(model, syncCode, syncDetail, syncLatency)
+                        recordError("REST", model, syncCode, syncDetail, syncLatency)
+                        if (hasNext) {
+                            val reason = syncCode?.let { "HTTP $it" } ?: "timeout/err"
+                            ConnectionLogStore.append("CHAT switch $model -> ${if (index < models.lastIndex) models[index + 1] else "next key"} ($reason)")
+                            emitStatus(onStatus, STATUS_RETRYING)
+                        }
                     }
                 }
             }
@@ -1606,10 +1761,70 @@ class GeminiBrainClient(
         text
     }
 
+    private fun buildContentsWithHistory(
+        conversationHistory: List<Pair<String, String>>,
+        latestUserText: String,
+    ): JSONArray {
+        val contents = JSONArray()
+        val normalized = mutableListOf<Pair<String, String>>()
+        for ((role, text) in conversationHistory.takeLast(8)) {
+            val cleaned = text.trim()
+            if (cleaned.isEmpty()) continue
+            val apiRole = if (role.equals("user", ignoreCase = true)) "user" else "model"
+            // Drop leading model turns so Gemini contents always begins with "user"
+            if (normalized.isEmpty() && apiRole != "user") continue
+            // Merge consecutive same-role entries to keep roles strictly alternating
+            if (normalized.isNotEmpty() && normalized.last().first == apiRole) {
+                val prev = normalized.removeAt(normalized.lastIndex)
+                normalized.add(apiRole to "${prev.second}\n$cleaned")
+            } else {
+                normalized.add(apiRole to cleaned)
+            }
+        }
+        val cleanedLatest = latestUserText.trim()
+        // Avoid duplicating the latest user message if it was already at the tail of history
+        if (normalized.isNotEmpty() &&
+            normalized.last().first == "user" &&
+            normalized.last().second.equals(cleanedLatest, ignoreCase = true)
+        ) {
+            normalized.removeAt(normalized.lastIndex)
+        }
+        // If history still ends with "user", append latest cleanly as a merged user turn
+        for ((apiRole, msg) in normalized.takeLast(8)) {
+            if (apiRole == "user" && msg == normalized.last().second && normalized.last().first == "user" && msg == cleanedLatest) {
+                continue
+            }
+            contents.put(
+                JSONObject()
+                    .put("role", apiRole)
+                    .put("parts", JSONArray().put(JSONObject().put("text", msg))),
+            )
+        }
+        // Ensure final alternating turn is "user" with the latest message
+        if (contents.length() > 0 && contents.getJSONObject(contents.length() - 1).optString("role") == "user") {
+            val lastObj = contents.getJSONObject(contents.length() - 1)
+            val prevText = lastObj.optJSONArray("parts")?.optJSONObject(0)?.optString("text").orEmpty()
+            val merged = if (prevText.isBlank() || prevText.equals(cleanedLatest, ignoreCase = true)) {
+                cleanedLatest
+            } else {
+                "$prevText\n$cleanedLatest"
+            }
+            lastObj.put("parts", JSONArray().put(JSONObject().put("text", merged)))
+        } else {
+            contents.put(
+                JSONObject()
+                    .put("role", "user")
+                    .put("parts", JSONArray().put(JSONObject().put("text", cleanedLatest))),
+            )
+        }
+        return contents
+    }
+
     private fun buildPlainChatPayloadJson(
         userText: String,
         maxOutputTokens: Int = CHAT_MAX_OUTPUT_TOKENS,
         enableGoogleSearch: Boolean = false,
+        conversationHistory: List<Pair<String, String>> = emptyList(),
     ): JSONObject {
         val persona = PersonaRegistry.getActivePersona()
         val userTitle = UserPrefs.getUserTitle()
@@ -1617,6 +1832,7 @@ class GeminiBrainClient(
         val sysText = "You are ${persona.hindiName} (${persona.codeName}), a warm, witty, lightly funny personal AI buddy named दक्ष (Daksh) created by अक्षय कुमार (Akshay Kumar). " +
             "Current local date & time: $nowTime. Address user warmly as \"$userTitle\". " +
             "Match the user's exact language (Hindi, Hinglish, or Bhojpuri). " +
+            "CONVERSATION MEMORY & ANTI-REPEAT: Carefully read all prior user/model turns in this conversation. NEVER repeat an answer or explanation you just gave. Answer follow-up questions directly in context and continue naturally in Hindi/Hinglish. " +
             "DUAL-TONE PERSONALITY: For casual chat and daily topics, be warm, witty, and lightly funny like a smart friend. For study, formulas, math, science, coding, and troubleshooting, AUTOMATICALLY switch to 100% clear, serious, accurate, structured explanations with zero fluff or jokes inside formulas/code. Never sound robotic. " +
             (if (enableGoogleSearch) "Use Google Search results to give accurate, up-to-date live facts (rates, weather, news, scores, prices, latest info) with exact numbers and dates directly in your reply. " else "") +
             "ANSWER COMPLETELY: NEVER stop after an intro line ending with ':'. Always output the FULL, detailed, well-structured answer with clean Markdown headings (## शीर्षक), bullet points (- ...), numbered steps, tables, Unicode math symbols (sin²θ + cos²θ = 1, √3/2, π, °, ×, ÷, ≤, ≥, ≠ — never raw LaTeX), and complete code blocks when requested."
@@ -1624,16 +1840,13 @@ class GeminiBrainClient(
             "parts",
             JSONArray().put(JSONObject().put("text", sysText)),
         )
-        val userContent = JSONObject()
-            .put("role", "user")
-            .put("parts", JSONArray().put(JSONObject().put("text", userText)))
         val generationConfig = JSONObject()
             .put("temperature", if (enableGoogleSearch) 0.2 else 0.35)
             .put("maxOutputTokens", maxOutputTokens)
 
         return JSONObject()
             .put("system_instruction", systemInstruction)
-            .put("contents", JSONArray().put(userContent))
+            .put("contents", buildContentsWithHistory(conversationHistory, userText))
             .put("generationConfig", generationConfig)
             .apply {
                 if (enableGoogleSearch) {
@@ -1645,14 +1858,12 @@ class GeminiBrainClient(
     private fun buildPayloadJson(
         userText: String,
         maxOutputTokens: Int = CHAT_MAX_OUTPUT_TOKENS,
+        conversationHistory: List<Pair<String, String>> = emptyList(),
     ): JSONObject {
         val systemInstruction = JSONObject().put(
             "parts",
             JSONArray().put(JSONObject().put("text", buildSystemInstruction())),
         )
-        val userContent = JSONObject()
-            .put("role", "user")
-            .put("parts", JSONArray().put(JSONObject().put("text", userText)))
 
         val generationConfig = JSONObject()
             .put("temperature", 0.3)
@@ -1661,7 +1872,7 @@ class GeminiBrainClient(
 
         return JSONObject()
             .put("system_instruction", systemInstruction)
-            .put("contents", JSONArray().put(userContent))
+            .put("contents", buildContentsWithHistory(conversationHistory, userText))
             .put("generationConfig", generationConfig)
     }
 

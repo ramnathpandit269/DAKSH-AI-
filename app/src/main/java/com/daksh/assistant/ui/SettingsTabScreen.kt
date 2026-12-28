@@ -56,6 +56,8 @@ import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Email
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
@@ -83,12 +85,20 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.daksh.assistant.data.ApiKeyManager
+import com.daksh.assistant.data.ApiProvider
+import com.daksh.assistant.ui.theme.SignalAmber
+import com.daksh.assistant.ui.theme.SignalEmerald
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -186,153 +196,355 @@ fun SettingsTabScreen(
     modifier: Modifier = Modifier,
 ) {
     val focusManager = LocalFocusManager.current
-    val scrollState = rememberScrollState()
-
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .imePadding(),
-        contentAlignment = Alignment.TopCenter,
+    var currentSubPage by rememberSaveable { mutableStateOf(SettingsSubPage.MENU) }
+    var toolsSearchQuery by rememberSaveable { mutableStateOf("") }
+    val managedKeys by ApiKeyManager.keysFlow.collectAsStateWithLifecycle()
+    val geminiKeyCount = remember(managedKeys) {
+        managedKeys.count { it.provider == ApiProvider.GEMINI && it.isEnabled }
+    }
+    val enabledToolsCount = remember(uiState.toolsConfig) {
+        DakshTool.entries.count { uiState.toolsConfig.isEnabled(it) }
+    }
+    val grantedPermsCount = remember(
+        hasOverlayPermission,
+        isAccessibilityEnabled,
+        hasNotificationPermission,
+        hasPhoneContactsPermission,
+        hasCameraPermission,
     ) {
-        Column(
-            modifier = Modifier
+        listOf(
+            hasOverlayPermission,
+            isAccessibilityEnabled,
+            hasNotificationPermission,
+            hasPhoneContactsPermission,
+            hasCameraPermission,
+        ).count { it }
+    }
+    val accent = Color(activePersona.primaryColorHex)
+
+    BackHandler(enabled = currentSubPage != SettingsSubPage.MENU) {
+        focusManager.clearFocus()
+        currentSubPage = SettingsSubPage.MENU
+    }
+
+    Crossfade(
+        targetState = currentSubPage,
+        animationSpec = tween(durationMillis = 180),
+        label = "settings_subpage_crossfade",
+    ) { page ->
+        val scrollState = rememberScrollState()
+        Box(
+            modifier = modifier
                 .fillMaxSize()
-                .widthIn(max = 580.dp)
-                .verticalScroll(scrollState)
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+                .imePadding(),
+            contentAlignment = Alignment.TopCenter,
         ) {
-            SettingsHeaderRow(
-                reactorState = uiState.reactorState,
-                selectedModel = uiState.selectedModel,
-            )
-
-            PersonaGalleryLauncherButton(
-                activePersona = activePersona,
-                onClick = {
-                    focusManager.clearFocus()
-                    onOpenPersonaGallery()
-                },
-            )
-
-            CinematicOrbDanceToggleCard(
-                enabled = uiState.cinematicOrbDance,
-                activePersona = activePersona,
-                onToggle = onToggleCinematicOrbDance,
-            )
-
-            UserHonorificCard(
-                value = uiState.userTitleInput,
-                activePersona = activePersona,
-                onValueChange = onUserTitleInputChanged,
-                onSaveClick = {
-                    focusManager.clearFocus()
-                    onSaveUserTitleClicked()
-                },
-            )
-
-            WhatsAppConfirmToggleCard(
-                enabled = uiState.whatsappConfirmBeforeSend,
-                activePersona = activePersona,
-                onToggle = onToggleWhatsAppConfirmBeforeSend,
-            )
-
-            VoiceBoostToggleCard(
-                enabled = uiState.voiceBoostEnabled,
-                activePersona = activePersona,
-                onToggle = onToggleVoiceBoost,
-            )
-
-            ToolsExtensionsPanel(
-                toolsConfig = uiState.toolsConfig,
-                activePersona = activePersona,
-                onToggleTool = onToggleTool,
-            )
-
-            ApiConfigPanel(
-                uiState = uiState,
-                onApiKeyChanged = onApiKeyChanged,
-                onToggleApiKeyVisibility = onToggleApiKeyVisibility,
-                onModelSelected = onModelSelected,
-                onSaveClicked = {
-                    focusManager.clearFocus()
-                    onSaveClicked()
-                },
-                onClearKeyClicked = {
-                    focusManager.clearFocus()
-                    onClearKeyClicked()
-                },
-                onTestConnectionClicked = {
-                    focusManager.clearFocus()
-                    onTestConnectionClicked()
-                },
-            )
-
-            AnimatedVisibility(
-                visible = uiState.statusMessage != null,
-                enter = fadeIn() + expandVertically(),
-                exit = fadeOut() + shrinkVertically(),
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .widthIn(max = 580.dp)
+                    .verticalScroll(scrollState)
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                StatusBanner(
-                    message = uiState.statusMessage.orEmpty(),
-                    isEncrypted = uiState.isEncryptedStorage,
-                    onDismiss = onDismissStatusMessage,
-                )
+                when (page) {
+                    SettingsSubPage.MENU -> {
+                        SettingsHeaderRow(
+                            reactorState = uiState.reactorState,
+                            selectedModel = uiState.selectedModel,
+                        )
+
+                        SettingsMenuCard(
+                            icon = Icons.Outlined.Key,
+                            title = "API की व मॉडल",
+                            subtitle = "मल्टी-API की ऑटो-रोटेशन, मॉडल चयन, कनेक्शन लॉग और टेस्ट",
+                            badgeText = if (geminiKeyCount > 0) "$geminiKeyCount KEY" else if (uiState.hasSavedKey) "1 KEY" else "ADD",
+                            badgeColor = if (geminiKeyCount > 0 || uiState.hasSavedKey) SignalEmerald else SignalAmber,
+                            accentColor = EmeraldPrimary,
+                            testTag = "settings_menu_api_keys",
+                            onClick = {
+                                focusManager.clearFocus()
+                                currentSubPage = SettingsSubPage.API_KEYS_MODEL
+                            },
+                        )
+
+                        SettingsMenuCard(
+                            icon = Icons.Rounded.AutoAwesome,
+                            title = "फ्लोटिंग बबल व अवतार",
+                            subtitle = "6–7 अवतार/बबल स्टाइल, HUD एनिमेशन, Voice Boost और आपका नाम",
+                            badgeText = activePersona.hindiName,
+                            badgeColor = accent,
+                            accentColor = accent,
+                            testTag = "settings_menu_bubble_avatar",
+                            onClick = {
+                                focusManager.clearFocus()
+                                currentSubPage = SettingsSubPage.BUBBLE_AVATAR
+                            },
+                        )
+
+                        SettingsMenuCard(
+                            icon = Icons.Rounded.Extension,
+                            title = "टूल्स व प्लगइन्स",
+                            subtitle = "Google Search, YouTube, WhatsApp, Calling, Camera, Apps सर्च व टॉगल",
+                            badgeText = "$enabledToolsCount/${DakshTool.entries.size} ON",
+                            badgeColor = SignalEmerald,
+                            accentColor = NeonMint,
+                            testTag = "settings_menu_tools",
+                            onClick = {
+                                focusManager.clearFocus()
+                                currentSubPage = SettingsSubPage.TOOLS_PLUGINS
+                            },
+                        )
+
+                        SettingsMenuCard(
+                            icon = Icons.Rounded.Shield,
+                            title = "परमिशन व एक्सेसिबिलिटी",
+                            subtitle = "Overlay, Accessibility, Notifications, Mic, Contacts, Camera और Confirm Before Send",
+                            badgeText = "$grantedPermsCount/5 ON",
+                            badgeColor = if (grantedPermsCount >= 4) SignalEmerald else SignalAmber,
+                            accentColor = if (isAccessibilityEnabled) SignalEmerald else SignalAmber,
+                            testTag = "settings_menu_permissions",
+                            onClick = {
+                                focusManager.clearFocus()
+                                currentSubPage = SettingsSubPage.PERMISSIONS_ACCESSIBILITY
+                            },
+                        )
+                    }
+
+                    SettingsSubPage.API_KEYS_MODEL -> {
+                        SettingsSubPageTopBar(
+                            title = "API की व मॉडल",
+                            subtitle = "मल्टी-की ऑटो-रोटेशन, मॉडल चयन और कनेक्शन लॉग",
+                            accentColor = EmeraldPrimary,
+                            onBack = {
+                                focusManager.clearFocus()
+                                currentSubPage = SettingsSubPage.MENU
+                            },
+                        )
+
+                        MultiGeminiKeyManagerPanel(accentColor = EmeraldPrimary)
+
+                        ApiConfigPanel(
+                            uiState = uiState,
+                            onApiKeyChanged = onApiKeyChanged,
+                            onToggleApiKeyVisibility = onToggleApiKeyVisibility,
+                            onModelSelected = onModelSelected,
+                            onSaveClicked = {
+                                focusManager.clearFocus()
+                                onSaveClicked()
+                            },
+                            onClearKeyClicked = {
+                                focusManager.clearFocus()
+                                onClearKeyClicked()
+                            },
+                            onTestConnectionClicked = {
+                                focusManager.clearFocus()
+                                onTestConnectionClicked()
+                            },
+                        )
+
+                        AnimatedVisibility(
+                            visible = uiState.statusMessage != null,
+                            enter = fadeIn() + expandVertically(),
+                            exit = fadeOut() + shrinkVertically(),
+                        ) {
+                            StatusBanner(
+                                message = uiState.statusMessage.orEmpty(),
+                                isEncrypted = uiState.isEncryptedStorage,
+                                onDismiss = onDismissStatusMessage,
+                            )
+                        }
+
+                        ConnectionLogPanel(
+                            isTesting = uiState.isTesting,
+                            connectionResult = uiState.connectionResult,
+                        )
+
+                        BrainTestPanel(
+                            brainInput = uiState.brainInput,
+                            brainStatus = uiState.brainStatus,
+                            isAskingBrain = uiState.isAskingBrain,
+                            brainAction = uiState.brainAction,
+                            isFillerVoiceEnabled = uiState.isFillerVoiceEnabled,
+                            isListening = uiState.isListening,
+                            voiceError = uiState.voiceError,
+                            ttsError = uiState.ttsError,
+                            onClearTtsError = onClearTtsError,
+                            onBrainInputChanged = onBrainInputChanged,
+                            onAskDakshClicked = {
+                                focusManager.clearFocus()
+                                onAskDakshClicked()
+                            },
+                            onToggleFillerVoice = onToggleFillerVoice,
+                            onSpeakButtonClicked = {
+                                focusManager.clearFocus()
+                                onSpeakButtonClicked()
+                            },
+                        )
+                    }
+
+                    SettingsSubPage.BUBBLE_AVATAR -> {
+                        SettingsSubPageTopBar(
+                            title = "फ्लोटिंग बबल व अवतार",
+                            subtitle = "अवतार स्टाइल, HUD एनिमेशन, Voice Boost व नाम",
+                            accentColor = accent,
+                            onBack = {
+                                focusManager.clearFocus()
+                                currentSubPage = SettingsSubPage.MENU
+                            },
+                        )
+
+                        PersonaGalleryLauncherButton(
+                            activePersona = activePersona,
+                            onClick = {
+                                focusManager.clearFocus()
+                                onOpenPersonaGallery()
+                            },
+                        )
+
+                        CinematicOrbDanceToggleCard(
+                            enabled = uiState.cinematicOrbDance,
+                            activePersona = activePersona,
+                            onToggle = onToggleCinematicOrbDance,
+                        )
+
+                        VoiceBoostToggleCard(
+                            enabled = uiState.voiceBoostEnabled,
+                            activePersona = activePersona,
+                            onToggle = onToggleVoiceBoost,
+                        )
+
+                        UserHonorificCard(
+                            value = uiState.userTitleInput,
+                            activePersona = activePersona,
+                            onValueChange = onUserTitleInputChanged,
+                            onSaveClick = {
+                                focusManager.clearFocus()
+                                onSaveUserTitleClicked()
+                            },
+                        )
+                    }
+
+                    SettingsSubPage.TOOLS_PLUGINS -> {
+                        SettingsSubPageTopBar(
+                            title = "टूल्स व प्लगइन्स",
+                            subtitle = "खोजें, चालू/बंद करें और कनेक्शन स्थिति देखें",
+                            accentColor = NeonMint,
+                            onBack = {
+                                focusManager.clearFocus()
+                                currentSubPage = SettingsSubPage.MENU
+                            },
+                        )
+
+                        OutlinedTextField(
+                            value = toolsSearchQuery,
+                            onValueChange = { toolsSearchQuery = it },
+                            placeholder = {
+                                Text(
+                                    text = "टूल खोजें (YouTube, WhatsApp, Camera...)",
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        fontFamily = NotoSansDevanagariFontFamily,
+                                    ),
+                                    color = TextMuted,
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Search,
+                                    contentDescription = "टूल खोजें",
+                                    tint = NeonMint,
+                                )
+                            },
+                            trailingIcon = {
+                                if (toolsSearchQuery.isNotEmpty()) {
+                                    IconButton(onClick = { toolsSearchQuery = "" }) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Close,
+                                            contentDescription = "साफ़ करें",
+                                            tint = TextMuted,
+                                        )
+                                    }
+                                }
+                            },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = NeonMint,
+                                unfocusedBorderColor = EmeraldSubtleBorder,
+                                focusedContainerColor = InputSurface.copy(alpha = 0.85f),
+                                unfocusedContainerColor = InputSurface.copy(alpha = 0.72f),
+                                focusedTextColor = TextPrimary,
+                                unfocusedTextColor = TextPrimary,
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("tools_search_input"),
+                        )
+
+                        ToolsExtensionsPanel(
+                            toolsConfig = uiState.toolsConfig,
+                            activePersona = activePersona,
+                            searchQuery = toolsSearchQuery,
+                            onToggleTool = onToggleTool,
+                        )
+                    }
+
+                    SettingsSubPage.PERMISSIONS_ACCESSIBILITY -> {
+                        SettingsSubPageTopBar(
+                            title = "परमिशन व एक्सेसिबिलिटी",
+                            subtitle = "लाइव स्थिति, सुरक्षा और Android सेटिंग्स शॉर्टकट",
+                            accentColor = SignalEmerald,
+                            onBack = {
+                                focusManager.clearFocus()
+                                currentSubPage = SettingsSubPage.MENU
+                            },
+                        )
+
+                        PermissionsLiveStatusCard(
+                            hasOverlayPermission = hasOverlayPermission,
+                            isAccessibilityEnabled = isAccessibilityEnabled,
+                            hasNotificationPermission = hasNotificationPermission,
+                            hasPhoneContactsPermission = hasPhoneContactsPermission,
+                            hasCameraPermission = hasCameraPermission,
+                        )
+
+                        WhatsAppConfirmToggleCard(
+                            enabled = uiState.whatsappConfirmBeforeSend,
+                            activePersona = activePersona,
+                            onToggle = onToggleWhatsAppConfirmBeforeSend,
+                        )
+
+                        NotificationAlertPanel(
+                            isNotificationListenerEnabled = isNotificationListenerEnabled,
+                            autoReadNotifications = autoReadNotifications,
+                            onOpenNotificationListenerSettings = onOpenNotificationListenerSettings,
+                            onToggleAutoReadNotifications = onToggleAutoReadNotifications,
+                        )
+
+                        OverlayServicePanel(
+                            hasOverlayPermission = hasOverlayPermission,
+                            hasNotificationPermission = hasNotificationPermission,
+                            hasPhoneContactsPermission = hasPhoneContactsPermission,
+                            hasCameraPermission = hasCameraPermission,
+                            isAccessibilityEnabled = isAccessibilityEnabled,
+                            isServiceRunning = isOverlayServiceRunning,
+                            recentTaskLog = recentTaskLog,
+                            onRequestOverlayPermission = onRequestOverlayPermission,
+                            onRequestNotificationPermission = onRequestNotificationPermission,
+                            onRequestPhoneContactsPermission = onRequestPhoneContactsPermission,
+                            onRequestCameraPermission = onRequestCameraPermission,
+                            onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+                            onTestCameraVision = onTestCameraVision,
+                            onStartService = onStartOverlayService,
+                            onStopService = onStopOverlayService,
+                        )
+
+                        AndroidSystemShortcutsCard()
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
             }
-
-            ConnectionLogPanel(
-                isTesting = uiState.isTesting,
-                connectionResult = uiState.connectionResult,
-            )
-
-            BrainTestPanel(
-                brainInput = uiState.brainInput,
-                brainStatus = uiState.brainStatus,
-                isAskingBrain = uiState.isAskingBrain,
-                brainAction = uiState.brainAction,
-                isFillerVoiceEnabled = uiState.isFillerVoiceEnabled,
-                isListening = uiState.isListening,
-                voiceError = uiState.voiceError,
-                ttsError = uiState.ttsError,
-                onClearTtsError = onClearTtsError,
-                onBrainInputChanged = onBrainInputChanged,
-                onAskDakshClicked = {
-                    focusManager.clearFocus()
-                    onAskDakshClicked()
-                },
-                onToggleFillerVoice = onToggleFillerVoice,
-                onSpeakButtonClicked = {
-                    focusManager.clearFocus()
-                    onSpeakButtonClicked()
-                },
-            )
-
-            NotificationAlertPanel(
-                isNotificationListenerEnabled = isNotificationListenerEnabled,
-                autoReadNotifications = autoReadNotifications,
-                onOpenNotificationListenerSettings = onOpenNotificationListenerSettings,
-                onToggleAutoReadNotifications = onToggleAutoReadNotifications,
-            )
-
-            OverlayServicePanel(
-                hasOverlayPermission = hasOverlayPermission,
-                hasNotificationPermission = hasNotificationPermission,
-                hasPhoneContactsPermission = hasPhoneContactsPermission,
-                hasCameraPermission = hasCameraPermission,
-                isAccessibilityEnabled = isAccessibilityEnabled,
-                isServiceRunning = isOverlayServiceRunning,
-                recentTaskLog = recentTaskLog,
-                onRequestOverlayPermission = onRequestOverlayPermission,
-                onRequestNotificationPermission = onRequestNotificationPermission,
-                onRequestPhoneContactsPermission = onRequestPhoneContactsPermission,
-                onRequestCameraPermission = onRequestCameraPermission,
-                onOpenAccessibilitySettings = onOpenAccessibilitySettings,
-                onTestCameraVision = onTestCameraVision,
-                onStartService = onStartOverlayService,
-                onStopService = onStopOverlayService,
-            )
-
-            Spacer(modifier = Modifier.height(12.dp))
         }
     }
 }
@@ -2362,9 +2574,22 @@ private fun VoiceBoostToggleCard(
 private fun ToolsExtensionsPanel(
     toolsConfig: ToolsConfig,
     activePersona: PersonaConfig,
+    searchQuery: String = "",
     onToggleTool: (DakshTool, Boolean) -> Unit,
 ) {
     val accent = Color(activePersona.primaryColorHex)
+    val filteredTools = remember(searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) {
+            DakshTool.entries
+        } else {
+            DakshTool.entries.filter {
+                it.labelHi.lowercase().contains(q) ||
+                    it.captionHi.lowercase().contains(q) ||
+                    it.name.lowercase().contains(q)
+            }
+        }
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -2415,7 +2640,18 @@ private fun ToolsExtensionsPanel(
             modifier = Modifier.padding(vertical = 2.dp),
         )
 
-        DakshTool.entries.forEachIndexed { index, tool ->
+        if (filteredTools.isEmpty()) {
+            Text(
+                text = "कोई टूल नहीं मिला — दूसरा नाम खोजें।",
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontFamily = NotoSansDevanagariFontFamily,
+                ),
+                color = TextMuted,
+                modifier = Modifier.padding(vertical = 8.dp),
+            )
+        }
+
+        filteredTools.forEachIndexed { index, tool ->
             val enabled = toolsConfig.isEnabled(tool)
             val icon = when (tool) {
                 DakshTool.GOOGLE_LIVE_SEARCH -> Icons.Rounded.Search
@@ -2425,6 +2661,8 @@ private fun ToolsExtensionsPanel(
                 DakshTool.CAMERA_SELFIE -> Icons.Rounded.CameraAlt
                 DakshTool.ALARMS_TIMERS_CALENDAR -> Icons.Rounded.Alarm
                 DakshTool.UNIVERSAL_APPS_PLAY_STORE -> Icons.Rounded.Apps
+                DakshTool.GMAIL_TOOLS -> Icons.Rounded.Email
+                DakshTool.WEB_BROWSER -> Icons.Rounded.Language
             }
 
             Row(
@@ -2448,16 +2686,33 @@ private fun ToolsExtensionsPanel(
                         tint = if (enabled) accent else TextMuted,
                         modifier = Modifier.size(19.dp),
                     )
-                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                        Text(
-                            text = tool.labelHi,
-                            style = MaterialTheme.typography.bodyMedium.copy(
-                                fontFamily = NotoSansDevanagariFontFamily,
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 13.5.sp,
-                            ),
-                            color = if (enabled) TextPrimary else TextSecondary,
-                        )
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = tool.labelHi,
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontFamily = NotoSansDevanagariFontFamily,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.5.sp,
+                                ),
+                                color = if (enabled) TextPrimary else TextSecondary,
+                                modifier = Modifier.weight(1f, fill = false),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = if (enabled) "ON" else "OFF",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 9.sp,
+                                ),
+                                color = if (enabled) SignalEmerald else TextMuted,
+                            )
+                        }
                         Text(
                             text = tool.captionHi,
                             style = MaterialTheme.typography.labelSmall.copy(
@@ -2485,7 +2740,7 @@ private fun ToolsExtensionsPanel(
                 )
             }
 
-            if (index < DakshTool.entries.lastIndex) {
+            if (index < filteredTools.lastIndex) {
                 HorizontalDivider(
                     thickness = 0.5.dp,
                     color = EmeraldSubtleBorder.copy(alpha = 0.45f),

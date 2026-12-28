@@ -27,6 +27,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.daksh.assistant.agent.DakshTaskLoop
 import com.daksh.assistant.automation.DakshAccessibilityService
 import com.daksh.assistant.data.UserPrefs
@@ -88,16 +92,13 @@ class MainActivity : ComponentActivity() {
                     mutableStateOf(NotificationPrefs.isAutoReadEnabled(this))
                 }
                 var recentTasks by remember {
-                    mutableStateOf(taskMemoryStore.getRecentTasks(limit = 20))
+                    mutableStateOf<List<com.daksh.assistant.memory.TaskLogEntry>>(emptyList())
                 }
                 var recentChats by remember {
-                    mutableStateOf(taskMemoryStore.getRecentChats(limit = 80))
+                    mutableStateOf<List<com.daksh.assistant.memory.ChatHistoryEntry>>(emptyList())
                 }
                 var recentTaskLog by remember {
-                    mutableStateOf(
-                        taskMemoryStore.getLastActiveTask()
-                            ?: recentTasks.firstOrNull(),
-                    )
+                    mutableStateOf<com.daksh.assistant.memory.TaskLogEntry?>(null)
                 }
                 var startServiceAfterMicGrant by remember { mutableStateOf(false) }
                 var startLiveAfterMicGrant by remember { mutableStateOf(false) }
@@ -115,14 +116,18 @@ class MainActivity : ComponentActivity() {
 
                 LaunchedEffect(liveTaskUpdate) {
                     if (liveTaskUpdate != null) {
-                        val updatedList = taskMemoryStore.getRecentTasks(limit = 20)
+                        val updatedList = withContext(Dispatchers.IO) {
+                            runCatching { taskMemoryStore.getRecentTasks(limit = 20) }.getOrDefault(emptyList())
+                        }
                         recentTasks = updatedList
                         recentTaskLog = liveTaskUpdate
                     }
                 }
 
                 LaunchedEffect(chatUpdatedSeq) {
-                    recentChats = taskMemoryStore.getRecentChats(limit = 80)
+                    recentChats = withContext(Dispatchers.IO) {
+                        runCatching { taskMemoryStore.getRecentChats(limit = 80) }.getOrDefault(emptyList())
+                    }
                 }
 
                 val lifecycleOwner = LocalLifecycleOwner.current
@@ -138,11 +143,17 @@ class MainActivity : ComponentActivity() {
                                 isAccessibilityEnabled = DakshAccessibilityService.isEnabledInSettings(this@MainActivity)
                                 isNotificationListenerEnabled = DakshNotificationListener.isEnabledInSettings(this@MainActivity)
                                 autoReadNotifications = NotificationPrefs.isAutoReadEnabled(this@MainActivity)
-                                val updatedList = taskMemoryStore.getRecentTasks(limit = 20)
-                                recentTasks = updatedList
-                                recentChats = taskMemoryStore.getRecentChats(limit = 80)
-                                recentTaskLog = taskMemoryStore.getLastActiveTask()
-                                    ?: updatedList.firstOrNull()
+                                lifecycleScope.launch(Dispatchers.IO) {
+                                    val updatedList = runCatching { taskMemoryStore.getRecentTasks(limit = 20) }.getOrDefault(emptyList())
+                                    val updatedChats = runCatching { taskMemoryStore.getRecentChats(limit = 80) }.getOrDefault(emptyList())
+                                    val lastTask = runCatching { taskMemoryStore.getLastActiveTask() }.getOrNull()
+                                        ?: updatedList.firstOrNull()
+                                    withContext(Dispatchers.Main) {
+                                        recentTasks = updatedList
+                                        recentChats = updatedChats
+                                        recentTaskLog = lastTask
+                                    }
+                                }
                             }
 
                             Lifecycle.Event.ON_PAUSE -> {

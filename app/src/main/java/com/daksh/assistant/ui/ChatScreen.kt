@@ -6,18 +6,21 @@ import android.content.Context
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -28,20 +31,32 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.rounded.AddComment
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Forum
+import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -57,20 +72,27 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.daksh.assistant.data.PersonaConfig
 import com.daksh.assistant.data.PersonaRegistry
+import com.daksh.assistant.data.db.ChatMessage
+import com.daksh.assistant.data.db.ChatSession
 import com.daksh.assistant.memory.ChatHistoryEntry
 import com.daksh.assistant.memory.TaskMemoryStore
 import com.daksh.assistant.ui.theme.EmeraldBorder
 import com.daksh.assistant.ui.theme.EmeraldGlowWash
+import com.daksh.assistant.ui.theme.EmeraldPrimary
 import com.daksh.assistant.ui.theme.EmeraldSubtleBorder
 import com.daksh.assistant.ui.theme.InputSurface
+import com.daksh.assistant.ui.theme.JetBrainsMonoFontFamily
 import com.daksh.assistant.ui.theme.NeonMint
 import com.daksh.assistant.ui.theme.NotoSansDevanagariFontFamily
+import com.daksh.assistant.ui.theme.PanelElevated
+import com.daksh.assistant.ui.theme.PanelSolid
 import com.daksh.assistant.ui.theme.SignalDanger
 import com.daksh.assistant.ui.theme.TextMuted
 import com.daksh.assistant.ui.theme.TextPrimary
 import com.daksh.assistant.ui.theme.TextSecondary
 import com.daksh.assistant.ui.theme.VoidBlack
 import com.example.R
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -78,25 +100,51 @@ import java.util.Locale
 @Composable
 fun ChatScreen(
     chats: List<ChatHistoryEntry>,
+    sessions: List<ChatSession> = emptyList(),
+    activeChatId: String? = null,
+    sessionMessages: List<ChatMessage> = emptyList(),
     streamingReply: String?,
     isStreaming: Boolean,
     chatInput: String = "",
     isChatListening: Boolean = false,
     activePersona: PersonaConfig = PersonaRegistry.getActivePersona(),
     onClearChatsClicked: () -> Unit,
+    onNewChatClicked: () -> Unit = {},
+    onSelectSession: (String) -> Unit = {},
+    onDeleteSession: (String) -> Unit = {},
     onChatInputChanged: (String) -> Unit = {},
     onChatMicClicked: () -> Unit = {},
     onChatSendClicked: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val listState = rememberLazyListState()
     val accentColor = remember(activePersona.secondaryColorHex) {
         Color(activePersona.secondaryColorHex)
     }
 
-    // Store returns newest-first (DESC); show chronological oldest-top -> newest-bottom
-    val chronological = remember(chats) { chats.asReversed() }
+    // Prefer Room sessionMessages when available; fall back to legacy chats for backwards compatibility
+    val chronological = remember(sessionMessages, chats) {
+        if (sessionMessages.isNotEmpty() || sessions.isNotEmpty()) {
+            sessionMessages.map { msg ->
+                ChatHistoryEntry(
+                    id = msg.id,
+                    role = msg.role,
+                    text = msg.content,
+                    timestamp = msg.timestamp,
+                )
+            }
+        } else {
+            chats.asReversed()
+        }
+    }
+    val activeSessionTitle = remember(sessions, activeChatId) {
+        sessions.firstOrNull { it.chatId == activeChatId }?.title
+            ?.takeIf { it.isNotBlank() }
+            ?: context.getString(R.string.chat_screen_title)
+    }
     val showLiveBubble = isStreaming &&
         !streamingReply.isNullOrBlank() &&
         chronological.lastOrNull()?.let { it.role != TaskMemoryStore.ROLE_ASSISTANT || it.text != streamingReply } != false
@@ -109,169 +157,375 @@ fun ChatScreen(
         }
     }
 
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .imePadding()
-            .padding(horizontal = 16.dp),
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        modifier = modifier.fillMaxSize(),
+        drawerContent = {
+            ModalDrawerSheet(
+                drawerContainerColor = PanelSolid,
+                drawerContentColor = TextPrimary,
+                modifier = Modifier
+                    .widthIn(max = 310.dp)
+                    .fillMaxHeight(),
+            ) {
+                ChatSessionsDrawerContent(
+                    sessions = sessions,
+                    activeChatId = activeChatId,
+                    accentColor = accentColor,
+                    onNewChat = {
+                        onNewChatClicked()
+                        scope.launch { drawerState.close() }
+                    },
+                    onSelectSession = { id ->
+                        onSelectSession(id)
+                        scope.launch { drawerState.close() }
+                    },
+                    onDeleteSession = onDeleteSession,
+                )
+            }
+        },
     ) {
-        // Top Header Bar with Clear Chat action
-        Row(
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .imePadding()
+                .padding(horizontal = 16.dp),
+        ) {
+            // Top Header Bar with Drawer Toggle, Active Title, New Chat, and Clear Chat
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 12.dp, bottom = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                IconButton(
+                    onClick = { scope.launch { drawerState.open() } },
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(InputSurface.copy(alpha = 0.9f))
+                        .border(1.dp, EmeraldSubtleBorder, RoundedCornerShape(12.dp))
+                        .testTag("chat_drawer_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Menu,
+                        contentDescription = "Open saved chats",
+                        tint = accentColor,
+                    )
+                }
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = activeSessionTitle,
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontFamily = NotoSansDevanagariFontFamily,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                        color = TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "ROOM MEMORY · ${sessions.size} CHATS",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = JetBrainsMonoFontFamily,
+                            letterSpacing = 1.sp,
+                            fontSize = 9.5.sp,
+                        ),
+                        color = accentColor.copy(alpha = 0.85f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                IconButton(
+                    onClick = onNewChatClicked,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(EmeraldGlowWash)
+                        .border(1.dp, EmeraldBorder, RoundedCornerShape(12.dp))
+                        .testTag("chat_new_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AddComment,
+                        contentDescription = "New chat",
+                        tint = accentColor,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+
+                IconButton(
+                    onClick = {
+                        if (chronological.isNotEmpty()) {
+                            onClearChatsClicked()
+                            Toast.makeText(
+                                context,
+                                context.getString(R.string.chat_cleared_toast),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    },
+                    enabled = chronological.isNotEmpty(),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (chronological.isNotEmpty()) InputSurface.copy(alpha = 0.9f) else Color.Transparent)
+                        .border(
+                            width = 1.dp,
+                            color = if (chronological.isNotEmpty()) EmeraldSubtleBorder else Color.Transparent,
+                            shape = RoundedCornerShape(12.dp),
+                        )
+                        .testTag("chat_clear_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteSweep,
+                        contentDescription = stringResource(R.string.chat_clear_button),
+                        tint = if (chronological.isNotEmpty()) accentColor else TextMuted.copy(alpha = 0.45f),
+                    )
+                }
+            }
+
+            if (totalItems == 0) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(horizontal = 24.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(56.dp)
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(EmeraldGlowWash.copy(alpha = 0.55f))
+                                .border(1.dp, EmeraldSubtleBorder, RoundedCornerShape(18.dp)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Forum,
+                                contentDescription = null,
+                                tint = accentColor,
+                                modifier = Modifier.size(28.dp),
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = stringResource(R.string.chat_live_empty_title),
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontFamily = NotoSansDevanagariFontFamily,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            color = TextPrimary,
+                            textAlign = TextAlign.Center,
+                        )
+                        Text(
+                            text = stringResource(R.string.chat_live_empty_subtitle),
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontFamily = NotoSansDevanagariFontFamily,
+                                lineHeight = 20.sp,
+                            ),
+                            color = TextSecondary,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .testTag("live_chat_list"),
+                    contentPadding = PaddingValues(top = 4.dp, bottom = 18.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    items(items = chronological, key = { it.id }) { entry ->
+                        LiveChatBubbleCard(
+                            entry = entry,
+                            accentColor = accentColor,
+                            onCopy = { copyTextToClipboard(context, entry.text) },
+                        )
+                    }
+
+                    if (showLiveBubble && !streamingReply.isNullOrBlank()) {
+                        item(key = "live_streaming_reply") {
+                            LiveChatBubbleCard(
+                                entry = ChatHistoryEntry(
+                                    id = -1L,
+                                    role = TaskMemoryStore.ROLE_ASSISTANT,
+                                    text = streamingReply,
+                                    timestamp = System.currentTimeMillis(),
+                                ),
+                                accentColor = accentColor,
+                                isLive = true,
+                                onCopy = { copyTextToClipboard(context, streamingReply) },
+                            )
+                        }
+                    }
+                }
+            }
+
+            ChatBottomInputBar(
+                input = chatInput,
+                isListening = isChatListening,
+                isSending = isStreaming,
+                accentColor = accentColor,
+                onInputChanged = onChatInputChanged,
+                onMicClicked = onChatMicClicked,
+                onSendClicked = onChatSendClicked,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp, bottom = 10.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ChatSessionsDrawerContent(
+    sessions: List<ChatSession>,
+    activeChatId: String?,
+    accentColor: Color,
+    onNewChat: () -> Unit,
+    onSelectSession: (String) -> Unit,
+    onDeleteSession: (String) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 14.dp, vertical = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(
+            text = "सेव की गई चैट्स",
+            style = MaterialTheme.typography.titleMedium.copy(
+                fontFamily = NotoSansDevanagariFontFamily,
+                fontWeight = FontWeight.Bold,
+            ),
+            color = TextPrimary,
+        )
+        Text(
+            text = "AUTO-TITLED CHAT MEMORY",
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = JetBrainsMonoFontFamily,
+                fontSize = 9.5.sp,
+                letterSpacing = 1.sp,
+            ),
+            color = accentColor.copy(alpha = 0.8f),
+        )
+
+        Button(
+            onClick = onNewChat,
+            shape = RoundedCornerShape(12.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = EmeraldPrimary,
+                contentColor = VoidBlack,
+            ),
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 12.dp, bottom = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+                .testTag("drawer_new_chat_button"),
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = stringResource(R.string.chat_screen_title),
-                    style = MaterialTheme.typography.headlineSmall.copy(
-                        fontFamily = NotoSansDevanagariFontFamily,
-                        fontWeight = FontWeight.Bold,
-                    ),
-                    color = TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = stringResource(R.string.chat_screen_subtitle),
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        letterSpacing = 1.2.sp,
-                        fontSize = 10.sp,
-                    ),
-                    color = accentColor.copy(alpha = 0.85f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-
-            IconButton(
-                onClick = {
-                    if (chats.isNotEmpty()) {
-                        onClearChatsClicked()
-                        Toast.makeText(
-                            context,
-                            context.getString(R.string.chat_cleared_toast),
-                            Toast.LENGTH_SHORT,
-                        ).show()
-                    }
-                },
-                enabled = chats.isNotEmpty(),
-                modifier = Modifier
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(if (chats.isNotEmpty()) InputSurface.copy(alpha = 0.9f) else Color.Transparent)
-                    .border(
-                        width = 1.dp,
-                        color = if (chats.isNotEmpty()) EmeraldSubtleBorder else Color.Transparent,
-                        shape = RoundedCornerShape(12.dp),
-                    )
-                    .testTag("chat_clear_button"),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.DeleteSweep,
-                    contentDescription = stringResource(R.string.chat_clear_button),
-                    tint = if (chats.isNotEmpty()) accentColor else TextMuted.copy(alpha = 0.45f),
-                )
-            }
+            Icon(
+                imageVector = Icons.Rounded.AddComment,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "+ नई चैट",
+                style = MaterialTheme.typography.labelLarge.copy(
+                    fontFamily = NotoSansDevanagariFontFamily,
+                    fontWeight = FontWeight.Bold,
+                ),
+            )
         }
 
-        if (totalItems == 0) {
+        HorizontalDivider(color = EmeraldSubtleBorder)
+
+        if (sessions.isEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
                 contentAlignment = Alignment.Center,
             ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.padding(horizontal = 24.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(56.dp)
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(EmeraldGlowWash.copy(alpha = 0.55f))
-                            .border(1.dp, EmeraldSubtleBorder, RoundedCornerShape(18.dp)),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Forum,
-                            contentDescription = null,
-                            tint = accentColor,
-                            modifier = Modifier.size(28.dp),
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = stringResource(R.string.chat_live_empty_title),
-                        style = MaterialTheme.typography.titleMedium.copy(
-                            fontFamily = NotoSansDevanagariFontFamily,
-                            fontWeight = FontWeight.SemiBold,
-                        ),
-                        color = TextPrimary,
-                        textAlign = TextAlign.Center,
-                    )
-                    Text(
-                        text = stringResource(R.string.chat_live_empty_subtitle),
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            fontFamily = NotoSansDevanagariFontFamily,
-                            lineHeight = 20.sp,
-                        ),
-                        color = TextSecondary,
-                        textAlign = TextAlign.Center,
-                    )
-                }
+                Text(
+                    text = "अभी कोई पुरानी चैट नहीं है।",
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = NotoSansDevanagariFontFamily,
+                    ),
+                    color = TextMuted,
+                )
             }
         } else {
             LazyColumn(
-                state = listState,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
-                    .testTag("live_chat_list"),
-                contentPadding = PaddingValues(top = 4.dp, bottom = 18.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .weight(1f),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(items = chronological, key = { it.id }) { entry ->
-                    LiveChatBubbleCard(
-                        entry = entry,
-                        accentColor = accentColor,
-                        onCopy = { copyTextToClipboard(context, entry.text) },
-                    )
-                }
-
-                if (showLiveBubble && !streamingReply.isNullOrBlank()) {
-                    item(key = "live_streaming_reply") {
-                        LiveChatBubbleCard(
-                            entry = ChatHistoryEntry(
-                                id = -1L,
-                                role = TaskMemoryStore.ROLE_ASSISTANT,
-                                text = streamingReply,
-                                timestamp = System.currentTimeMillis(),
-                            ),
-                            accentColor = accentColor,
-                            isLive = true,
-                            onCopy = { copyTextToClipboard(context, streamingReply) },
+                items(items = sessions, key = { it.chatId }) { session ->
+                    val isSelected = session.chatId == activeChatId
+                    val dateLabel = remember(session.updatedAt) {
+                        runCatching {
+                            SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()).format(Date(session.updatedAt))
+                        }.getOrDefault("")
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (isSelected) EmeraldGlowWash else PanelElevated.copy(alpha = 0.7f))
+                            .border(
+                                width = 1.dp,
+                                color = if (isSelected) EmeraldPrimary else EmeraldSubtleBorder,
+                                shape = RoundedCornerShape(12.dp),
+                            )
+                            .clickable { onSelectSession(session.chatId) }
+                            .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ChatBubbleOutline,
+                            contentDescription = null,
+                            tint = if (isSelected) accentColor else TextMuted,
+                            modifier = Modifier.size(18.dp),
                         )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = session.title.ifBlank { ChatSession.DEFAULT_TITLE },
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontFamily = NotoSansDevanagariFontFamily,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                ),
+                                color = TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (dateLabel.isNotBlank()) {
+                                Text(
+                                    text = dateLabel,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                    color = TextMuted,
+                                )
+                            }
+                        }
+                        IconButton(onClick = { onDeleteSession(session.chatId) }) {
+                            Icon(
+                                imageVector = Icons.Outlined.DeleteOutline,
+                                contentDescription = "Delete chat",
+                                tint = SignalDanger.copy(alpha = 0.8f),
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
                     }
                 }
             }
         }
-
-        ChatBottomInputBar(
-            input = chatInput,
-            isListening = isChatListening,
-            isSending = isStreaming,
-            accentColor = accentColor,
-            onInputChanged = onChatInputChanged,
-            onMicClicked = onChatMicClicked,
-            onSendClicked = onChatSendClicked,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 6.dp, bottom = 10.dp),
-        )
     }
 }
 

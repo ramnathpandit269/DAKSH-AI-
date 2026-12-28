@@ -64,6 +64,12 @@ class DakshAccessibilityService : AccessibilityService() {
         val seenKeys = HashSet<String>()
         lines.add("[0] pkg=$pkg")
 
+        val rootRect = Rect()
+        try {
+            root.getBoundsInScreen(rootRect)
+        } catch (_: Exception) {
+            rootRect.setEmpty()
+        }
         var nextIndex = 1
         traverseForDump(root, lines, infoSnippets, seenKeys) { node ->
             if (nextIndex > MAX_DUMP_NODES) {
@@ -71,7 +77,7 @@ class DakshAccessibilityService : AccessibilityService() {
             } else {
                 val index = nextIndex
                 indexedNodes[index] = node
-                lines.add(formatNodeLine(index, node))
+                lines.add(formatNodeLine(index, node, rootRect))
                 nextIndex += 1
                 true
             }
@@ -84,6 +90,9 @@ class DakshAccessibilityService : AccessibilityService() {
 
         return lines.joinToString(separator = "\n")
     }
+
+    fun extractStructuredSnapshot(): ScreenHelper.ScreenSnapshot =
+        ScreenHelper.extractScreenSnapshot(rootInActiveWindow)
 
     fun findIndexedNodeByTarget(target: String): Int? {
         val trimmed = target.trim().removePrefix("[").removeSuffix("]").trim()
@@ -1827,19 +1836,26 @@ class DakshAccessibilityService : AccessibilityService() {
         seenKeys: MutableSet<String>,
     ): Boolean {
         val isEditable = node.isEditable || isEditTextClass(node)
-        val isClickable = node.isClickable
+        val isClickable = node.isClickable || node.actionList.any {
+            it.id == AccessibilityNodeInfo.ACTION_CLICK
+        }
         if (!isEditable && !isClickable) return false
 
         val label = extractLabel(node)
         val desc = node.contentDescription?.toString()?.trim()?.replace(Regex("\\s+"), " ").orEmpty()
+        val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try { node.hintText?.toString()?.trim()?.replace(Regex("\\s+"), " ").orEmpty() } catch (_: Exception) { "" }
+        } else {
+            ""
+        }
         val shortId = extractShortId(node)
-        if (!isEditable && label.isBlank() && desc.isBlank() && shortId.isBlank()) return false
+        if (!isEditable && label.isBlank() && desc.isBlank() && hint.isBlank() && shortId.isBlank()) return false
         if (!isEditable && isNoiseOrAdNode(label, desc, shortId)) return false
 
-        // Always keep editable fields; deduplicate repeated clickable labels/descriptions
+        // Always keep editable fields; deduplicate repeated clickable icon/text nodes
         if (isEditable) return true
-        val dedupKey = "${label.lowercase()}|${desc.lowercase()}|${shortId.lowercase()}"
-        if (dedupKey == "||") return false
+        val dedupKey = "${label.lowercase()}|${desc.lowercase()}|${hint.lowercase()}|${shortId.lowercase()}"
+        if (dedupKey == "|||") return false
         return seenKeys.add(dedupKey)
     }
 
@@ -1876,7 +1892,11 @@ class DakshAccessibilityService : AccessibilityService() {
         return isAdOrBanner
     }
 
-    private fun formatNodeLine(index: Int, node: AccessibilityNodeInfo): String {
+    private fun formatNodeLine(
+        index: Int,
+        node: AccessibilityNodeInfo,
+        rootRect: Rect = Rect(),
+    ): String {
         val typeTag = when {
             node.isEditable || isEditTextClass(node) -> "EDIT"
             else -> "BTN"
@@ -1884,7 +1904,19 @@ class DakshAccessibilityService : AccessibilityService() {
         val shortClass = node.className?.toString()?.substringAfterLast('.').orEmpty()
         val label = extractLabel(node)
         val desc = node.contentDescription?.toString()?.trim()?.replace(Regex("\\s+"), " ").orEmpty()
+        val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try { node.hintText?.toString()?.trim()?.replace(Regex("\\s+"), " ").orEmpty() } catch (_: Exception) { "" }
+        } else {
+            ""
+        }
         val shortId = extractShortId(node)
+        val rect = Rect()
+        try {
+            node.getBoundsInScreen(rect)
+        } catch (_: Exception) {
+            rect.setEmpty()
+        }
+        val posTag = ScreenHelper.describeScreenPosition(rect, rootRect)
         val parts = mutableListOf<String>()
         parts.add("[$index]")
         parts.add(typeTag)
@@ -1897,9 +1929,14 @@ class DakshAccessibilityService : AccessibilityService() {
         if (desc.isNotBlank() && !desc.equals(label, ignoreCase = true)) {
             parts.add("desc='${desc.take(40)}'")
         }
+        if (hint.isNotBlank() && !hint.equals(label, ignoreCase = true)) {
+            parts.add("hint='${hint.take(32)}'")
+        }
         if (shortId.isNotBlank()) {
             parts.add("id=$shortId")
         }
+        parts.add("pos=$posTag")
+        parts.add("@${rect.left},${rect.top}-${rect.right},${rect.bottom}")
         parts.add("en=${if (node.isEnabled) 1 else 0}")
         parts.add("clk=${if (node.isClickable) 1 else 0}")
         return parts.joinToString(separator = " ")

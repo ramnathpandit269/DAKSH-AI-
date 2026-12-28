@@ -163,4 +163,8 @@
     <string name="chat_mic_desc">चैट में बोलकर पूछें</string>
     <string name="section_tools_extensions">टूल्स और कनेक्टेड ऐप्स</string>
     <string name="section_tools_subtitle">जो टूल चालू होंगे, दक्ष केवल उन्हीं का उपयोग करेगा</string>
+    <string name="nav_connectors">कनेक्टर</string>
+    <string name="nav_api_keys">Keys</string>
+    <string name="connectors_screen_title">कनेक्टर</string>
+    <string name="api_keys_screen_title">API Keys</string>
 </resources>

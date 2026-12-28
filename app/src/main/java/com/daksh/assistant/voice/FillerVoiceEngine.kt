@@ -118,7 +118,11 @@ class FillerVoiceEngine(context: Context) {
         UserPrefs.init(appContext)
         PersonaRegistry.init(appContext)
         currentVoiceGender = PersonaRegistry.getActiveVoiceGender(appContext)
-        initTts(isRetry = false)
+        mainHandler.postDelayed({
+            if (!isReleased.get()) {
+                initTts(isRetry = false)
+            }
+        }, 350L)
         observePersonaVoiceChanges()
         observeVoiceBoostChanges()
     }
@@ -948,25 +952,59 @@ class FillerVoiceEngine(context: Context) {
             return
         }
 
+        val chunks = splitSpeechChunks(text, MAX_TTS_CHUNK_CHARS)
+            .map { stripMarkdownAndEmojiForTts(it) }
+            .filter { it.isNotEmpty() }
+            .ifEmpty { listOf(cleaned) }
+
         runOnMain {
             if (isReleased.get()) return@runOnMain
-            val utteranceId = "${UTTERANCE_FINAL_PREFIX}_${finalUtteranceSeq.incrementAndGet()}"
-            val item = PendingSpeech(
-                text = cleaned,
-                utteranceId = utteranceId,
-                flush = true,
-                isFinal = true,
-                onFinished = onFinished,
-            )
-            if (isTtsReady.get() && tts != null) {
-                dispatchQueuedSpeechOnMain(item)
+            streamCharBudget = 0
+            if (chunks.size == 1) {
+                val utteranceId = "${UTTERANCE_FINAL_PREFIX}_${finalUtteranceSeq.incrementAndGet()}"
+                val item = PendingSpeech(
+                    text = chunks.first(),
+                    utteranceId = utteranceId,
+                    flush = true,
+                    isFinal = true,
+                    onFinished = onFinished,
+                )
+                if (isTtsReady.get() && tts != null) {
+                    dispatchQueuedSpeechOnMain(item)
+                } else {
+                    pendingSpeech = item
+                    ttsInitRetryCount = 0
+                    initTts(isRetry = true)
+                    if (onFinished != null) {
+                        scheduleFinalFallback(utteranceId, chunks.first().length + 30)
+                        finalCallbacks[utteranceId] = onFinished
+                    }
+                }
             } else {
-                pendingSpeech = item
-                ttsInitRetryCount = 0
-                initTts(isRetry = true)
+                // Multi-sentence uninterrupted queue: QUEUE_FLUSH first chunk, QUEUE_ADD every subsequent chunk
+                pendingStreamFinishCallback = onFinished
+                chunks.forEachIndexed { idx, chunk ->
+                    val utteranceId = "${UTTERANCE_STREAM_PREFIX}_${finalUtteranceSeq.incrementAndGet()}"
+                    activeStreamUtterances.add(utteranceId)
+                    lastStreamUtteranceId = utteranceId
+                    streamCharBudget += chunk.length + 12
+                    val item = PendingSpeech(
+                        text = chunk,
+                        utteranceId = utteranceId,
+                        flush = (idx == 0),
+                        isFinal = true,
+                        onFinished = null,
+                    )
+                    if (isTtsReady.get() && tts != null) {
+                        dispatchQueuedSpeechOnMain(item)
+                    } else if (idx == 0) {
+                        pendingSpeech = item
+                        ttsInitRetryCount = 0
+                        initTts(isRetry = true)
+                    }
+                }
                 if (onFinished != null) {
-                    scheduleFinalFallback(utteranceId, cleaned.length + 30)
-                    finalCallbacks[utteranceId] = onFinished
+                    scheduleStreamFallback(streamCharBudget)
                 }
             }
         }
@@ -1082,7 +1120,7 @@ class FillerVoiceEngine(context: Context) {
     private fun splitSpeechChunks(text: String, maxChars: Int): List<String> {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return emptyList()
-        val sentenceRegex = Regex("(?<=[.।?!])\\s+")
+        val sentenceRegex = Regex("(?<=[.।?!])\\s+|\\r?\\n+")
         val parts = trimmed.split(sentenceRegex).map { it.trim() }.filter { it.isNotEmpty() }
         val result = mutableListOf<String>()
         for (part in parts) {
@@ -1321,8 +1359,8 @@ class FillerVoiceEngine(context: Context) {
         private const val MAX_TTS_INIT_RETRIES = 3
         private const val TTS_RETRY_BACKOFF_MS = 700L
         private const val MAX_TTS_CHUNK_CHARS = 300
-        private const val CHUNK_WATCHDOG_MAX_MS = 15000L
-        private const val STREAM_TOTAL_FALLBACK_MAX_MS = 60000L
+        private const val CHUNK_WATCHDOG_MAX_MS = 22000L
+        private const val STREAM_TOTAL_FALLBACK_MAX_MS = 120000L
 
         private fun stripMarkdownAndEmojiForTts(raw: String): String =
             raw

@@ -4,6 +4,7 @@ import android.content.Context
 import com.daksh.assistant.actions.IntentActionRouter
 import com.daksh.assistant.actions.LocalCommandParser
 import com.daksh.assistant.automation.DakshAccessibilityService
+import com.daksh.assistant.automation.ScreenHelper
 import com.daksh.assistant.brain.DakshAction
 import com.daksh.assistant.brain.GeminiBrainClient
 import com.daksh.assistant.data.ConnectionLogStore
@@ -69,6 +70,10 @@ class DakshTaskLoop(
     @Volatile
     private var currentCallContactHint: String = ""
     private var consecutiveNoChangeCount: Int = 0
+    private val antiLoopGuard = ScreenHelper.AntiLoopGuard(
+        maxRepeats = ScreenHelper.DEFAULT_MAX_REPEATS,
+        maxSteps = MAX_STEPS,
+    )
 
     fun isRunning(): Boolean = activeJob?.isActive == true
 
@@ -131,6 +136,7 @@ class DakshTaskLoop(
         callButtonClickedThisTask.set(false)
         currentCallContactHint = extractCallContactHint(reasonOpened)
         consecutiveNoChangeCount = 0
+        antiLoopGuard.reset()
         val cleanLock = lockedActionType.trim().uppercase()
         val effectiveReason = reasonOpened.trim().ifBlank {
             if (initialTargetApp.isNotBlank()) "Opened for goal: ${cleanedGoal.take(80)}" else ""
@@ -435,12 +441,40 @@ class DakshTaskLoop(
                     return
                 }
 
+                val screenSnapshot = service.extractStructuredSnapshot()
                 val screenDump = service.dumpScreenElements()
                 val clickableCount = service.countClickableIndexedNodes()
                 val fgPkg = service.getForegroundPackage()
                 ActiveSessionContext.updateAppOrSite(appOrSite = fgPkg)
                 ActiveSessionContext.updateScreenSummary(screenDump.lineSequence().take(4).joinToString(" | "))
-                val currentScreenSig = "$fgPkg:${screenDump.hashCode()}"
+                val currentScreenSig = if (screenSnapshot.hasMeaningfulText) {
+                    screenSnapshot.stateHash
+                } else {
+                    ScreenHelper.computeScreenHash(fgPkg, screenDump)
+                }
+
+                // Anti-Loop Guard: halt immediately if exact screen repeats 2x or exceeds 6 steps
+                when (val guard = antiLoopGuard.checkScreen(currentScreenSig, step)) {
+                    is ScreenHelper.GuardResult.StopLoop,
+                    is ScreenHelper.GuardResult.StopMaxSteps,
+                    -> {
+                        val stopMsg = ScreenHelper.LOOP_STOP_MESSAGE_HI
+                        updateMemory(taskId, step, "Stopped: Anti-Loop Guard", TaskMemoryStore.STATUS_STOPPED)
+                        memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, stopMsg)
+                        activeTaskId = -1L
+                        setStatus(TaskStatus.IDLE)
+                        if (reportToAgentTimeline) {
+                            AgentTimelineStore.upsertStep(timelineStepNo, AgentStepStatus.BLOCKED, expectedBadge, stopMsg)
+                            AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = stopMsg)
+                        }
+                        postHud(onHudUpdate, stopMsg)
+                        voice.speakAndAwait(stopMsg)
+                        notifyFinished(onTaskFinished, false)
+                        return
+                    }
+                    ScreenHelper.GuardResult.Continue -> Unit
+                }
+
                 if (currentScreenSig != lastScreenSig) {
                     lastScreenSig = currentScreenSig
                     sameScreenFailCount = 0
@@ -460,11 +494,15 @@ class DakshTaskLoop(
                 )
                 if (directOutcome) return
 
-                val fallbackJpeg = maybeCaptureFallbackScreenshot(
-                    service = service,
-                    clickableCount = clickableCount,
-                    sameScreenFailCount = sameScreenFailCount,
-                )
+                val fallbackJpeg = if (ScreenHelper.shouldFallbackToScreenshot(screenSnapshot) && clickableCount == 0) {
+                    maybeCaptureFallbackScreenshot(
+                        service = service,
+                        clickableCount = clickableCount,
+                        sameScreenFailCount = sameScreenFailCount,
+                    )
+                } else {
+                    null
+                }
 
                 val elapsed = System.currentTimeMillis() - lastApiCallAtMs
                 if (lastApiCallAtMs > 0L && elapsed < MIN_API_SPACING_MS) {
@@ -661,12 +699,22 @@ class DakshTaskLoop(
 
                     ACTION_CLICK -> {
                         val actionSig = "CLICK:${decision.target.trim().lowercase()}"
+                        if (antiLoopGuard.isDuplicateAction(fgPkg, decision.action, decision.target, currentScreenSig)) {
+                            val afterWaitSig = waitForScreenChange(service, currentScreenSig, ScreenHelper.SCREEN_CHANGE_MAX_WAIT_MS)
+                            if (afterWaitSig == currentScreenSig) {
+                                lastErrorNote = "BLOCKED DUPLICATE: CLICK '${decision.target}' was just executed within 3s on this exact unchanged screen. Pick a different action (scroll, Search icon, Back, or ASK_USER)."
+                                sameActionFailCount += 1
+                                consecutiveFailures += 1
+                                continue
+                            }
+                        }
                         if (ActiveSessionContext.hasFailedOnCurrentScreen(decision.action, decision.target, currentScreenSig)) {
                             lastErrorNote = "FAILED: CLICK '${decision.target}' already did NOT change this screen. Pick a different action (scroll, Search icon, Back, or ASK_USER)."
                             sameActionFailCount += 1
                             consecutiveFailures += 1
                             continue
                         }
+                        antiLoopGuard.recordExecutedAction(fgPkg, decision.action, decision.target, currentScreenSig)
                         val res = handleClickStep(
                             service = service,
                             decision = decision,
@@ -721,13 +769,24 @@ class DakshTaskLoop(
                     }
 
                     ACTION_TYPE -> {
-                        val actionSig = "TYPE:${decision.target.trim().lowercase()}:${decision.text.trim().lowercase().take(24)}"
+                        val typeTargetKey = "${decision.target.trim().lowercase()}:${decision.text.trim().lowercase().take(24)}"
+                        val actionSig = "TYPE:$typeTargetKey"
+                        if (antiLoopGuard.isDuplicateAction(fgPkg, decision.action, typeTargetKey, currentScreenSig)) {
+                            val afterWaitSig = waitForScreenChange(service, currentScreenSig, ScreenHelper.SCREEN_CHANGE_MAX_WAIT_MS)
+                            if (afterWaitSig == currentScreenSig) {
+                                lastErrorNote = "BLOCKED DUPLICATE: TYPE '${decision.target}' was just executed within 3s on this exact unchanged screen. Pick a different action (Send button, scroll, Back, or ASK_USER)."
+                                sameActionFailCount += 1
+                                consecutiveFailures += 1
+                                continue
+                            }
+                        }
                         if (ActiveSessionContext.hasFailedOnCurrentScreen(decision.action, decision.target, currentScreenSig)) {
                             lastErrorNote = "FAILED: TYPE '${decision.target}' already did NOT change this screen. Pick a different input, Search icon, scroll, Back, or ASK_USER."
                             sameActionFailCount += 1
                             consecutiveFailures += 1
                             continue
                         }
+                        antiLoopGuard.recordExecutedAction(fgPkg, decision.action, typeTargetKey, currentScreenSig)
                         val res = handleTypeStep(
                             service = service,
                             decision = decision,
@@ -984,6 +1043,11 @@ class DakshTaskLoop(
                             }
                         }
                     }
+
+                    ACTION_WAIT -> {
+                        delay(WAIT_ACTION_DELAY_MS)
+                        updateMemory(taskId, step, "WAIT", TaskMemoryStore.STATUS_ACTING)
+                    }
                 }
 
                 val isStuck = recordAttemptAndCheckStuck(
@@ -997,13 +1061,14 @@ class DakshTaskLoop(
                 }
 
                 if (sameActionFailCount >= MAX_SAME_ACTION_FAILURES || consecutiveNoChangeCount >= MAX_CONSECUTIVE_NO_CHANGE) {
-                    val failMsg = "$title, स्क्रीन आगे नहीं बढ़ रही है — मैंने बेकार दोहराव रोक दिया। कृपया एक बार स्क्रीन देख लें।"
+                    val failMsg = ScreenHelper.LOOP_STOP_MESSAGE_HI
                     updateMemory(taskId, step, "Stopped: stuck loop detected", TaskMemoryStore.STATUS_STOPPED)
+                    memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, failMsg)
                     activeTaskId = -1L
                     setStatus(TaskStatus.IDLE)
                     if (reportToAgentTimeline) {
                         AgentTimelineStore.upsertStep(timelineStepNo, AgentStepStatus.BLOCKED, stepBadge, failMsg)
-                        AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = null)
+                        AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = failMsg)
                     }
                     postHud(onHudUpdate, failMsg)
                     voice.speakAndAwait(failMsg)
@@ -1016,8 +1081,9 @@ class DakshTaskLoop(
                 }
             }
 
-            val limitMsg = "$title, मैंने $MAX_STEPS कदम पूरे कर लिए हैं। आगे कुछ और करना हो तो बताइए।"
-            updateMemory(taskId, MAX_STEPS, "Finished $MAX_STEPS steps", TaskMemoryStore.STATUS_STOPPED)
+            val limitMsg = ScreenHelper.LOOP_STOP_MESSAGE_HI
+            updateMemory(taskId, MAX_STEPS, "Stopped: max $MAX_STEPS steps reached", TaskMemoryStore.STATUS_STOPPED)
+            memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, limitMsg)
             activeTaskId = -1L
             setStatus(TaskStatus.IDLE)
             if (reportToAgentTimeline) {
@@ -1949,11 +2015,16 @@ class DakshTaskLoop(
         while (System.currentTimeMillis() - startMs < maxWaitMs) {
             if (isCancelled.get()) break
             delay(SCREEN_POLL_INTERVAL_MS)
-            val fgPkg = service.getForegroundPackage()
-            val dump = service.dumpScreenElements()
-            latestSig = "$fgPkg:${dump.hashCode()}"
+            val snap = service.extractStructuredSnapshot()
+            val fgPkg = snap.packageName
+            latestSig = if (snap.hasMeaningfulText) {
+                snap.stateHash
+            } else {
+                val dump = service.dumpScreenElements()
+                ScreenHelper.computeScreenHash(fgPkg, dump)
+            }
             if (beforeSig.isEmpty()) {
-                if (dump.isNotBlank() && fgPkg.isNotBlank()) break
+                if (snap.hasMeaningfulText && fgPkg.isNotBlank()) break
             } else if (latestSig != beforeSig) {
                 break
             }
@@ -2035,7 +2106,7 @@ class DakshTaskLoop(
             "NODE FLAGS: en=1 means enabled, clk=1 means clickable; prefer en=1 Send/Submit/Run buttons after typing. Cross-app actions copy_text, paste_clipboard, switch_app are supported. " +
             "STRICT SAFETY BLOCKLIST: NEVER automate UPI/banking/payment apps, Pay/Transfer/Place Order buttons, PIN/OTP/CVV/Password screens, or permanent Delete/Reset/Uninstall; immediately return action=\"blocked\" with say=\"${sensitiveStopMessage(appContext)}\". " +
             "SPEED & OUTPUT: Reply with ONE single-action raw JSON object only (no markdown fences), plus a brief 1-line Hindi \"say\" update: " +
-            "{\"action\":\"CLICK_NODE|TYPE_TEXT|SCROLL_DOWN|SCROLL_UP|PRESS_BACK|DONE|ASK_USER|open_app|switch_app|copy_text|paste_clipboard|blocked\",\"index\":0,\"target\":\"...\",\"text\":\"...\",\"question\":\"...\",\"say\":\"brief Hindi line\"}"
+            "{\"action\":\"CLICK_NODE|TYPE_TEXT|SCROLL_DOWN|SCROLL_UP|PRESS_BACK|wait|DONE|ASK_USER|open_app|switch_app|copy_text|paste_clipboard|blocked\",\"index\":0,\"target\":\"...\",\"text\":\"...\",\"question\":\"...\",\"say\":\"brief Hindi line\"}"
     }
 
     internal fun parseStepDecision(rawText: String?): StepDecision? {
@@ -2079,6 +2150,7 @@ class DakshTaskLoop(
                 "back", "press_back" -> ACTION_BACK to ""
                 "open_app" -> ACTION_OPEN_APP to rawTarget
                 "switch_app" -> ACTION_SWITCH_APP to rawTarget.ifBlank { text }
+                "wait" -> ACTION_WAIT to ""
                 "copy_text", "copy" -> ACTION_COPY_TEXT to (rawTarget.ifBlank { if (legacyIndex > 0) legacyIndex.toString() else "" })
                 "paste_clipboard", "paste" -> ACTION_PASTE_CLIPBOARD to (rawTarget.ifBlank { if (legacyIndex > 0) legacyIndex.toString() else "" })
                 "ask_user" -> ACTION_ASK_USER to rawTarget
@@ -2165,11 +2237,11 @@ class DakshTaskLoop(
     )
 
     companion object {
-        private const val MAX_STEPS = 25
+        private const val MAX_STEPS = ScreenHelper.DEFAULT_MAX_STEPS
         private const val MAX_SAME_ACTION_FAILURES = 2
         private const val MAX_CONSECUTIVE_NO_CHANGE = 4
-        private const val SCREEN_POLL_INTERVAL_MS = 300L
-        private const val ADAPTIVE_CLICK_MAX_WAIT_MS = 900L
+        private const val SCREEN_POLL_INTERVAL_MS = ScreenHelper.SCREEN_CHANGE_POLL_MS
+        private const val ADAPTIVE_CLICK_MAX_WAIT_MS = ScreenHelper.SCREEN_CHANGE_MAX_WAIT_MS
         private const val ADAPTIVE_LAUNCH_MAX_WAIT_MS = 1800L
         private const val MIN_API_SPACING_MS = 200L
         private const val RETRY_WAIT_MS = 900L
@@ -2186,9 +2258,11 @@ class DakshTaskLoop(
         private const val ACTION_SWITCH_APP = "switch_app"
         private const val ACTION_COPY_TEXT = "copy_text"
         private const val ACTION_PASTE_CLIPBOARD = "paste_clipboard"
+        private const val ACTION_WAIT = "wait"
         private const val ACTION_ASK_USER = "ask_user"
         private const val ACTION_DONE = "done"
         private const val ACTION_BLOCKED = "blocked"
+        private const val WAIT_ACTION_DELAY_MS = 1200L
 
         fun sensitiveStopMessage(context: Context? = null): String =
             "${UserPrefs.getUserTitle(context)}, सुरक्षा के लिए यह काम (पैसा / पासवर्ड / डिलीट) आप खुद कन्फ़र्म कर दें।"

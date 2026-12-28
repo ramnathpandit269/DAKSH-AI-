@@ -53,6 +53,18 @@ enum class DakshTool(
         captionHi = "कोई भी ऐप खोलना, Play Store सर्च और स्क्रीन ऑटोमेशन",
         testTag = "tool_switch_apps",
     ),
+    GMAIL_TOOLS(
+        prefKey = "tool_gmail_tools",
+        labelHi = "Gmail",
+        captionHi = "ईमेल पढ़ना, ड्राफ्ट करना और इनबॉक्स खोलने में मदद",
+        testTag = "tool_switch_gmail",
+    ),
+    WEB_BROWSER(
+        prefKey = "tool_web_browser",
+        labelHi = "Web Browser",
+        captionHi = "वेबसाइट खोलना, वेब सर्च और ब्राउज़र ऑटोमेशन",
+        testTag = "tool_switch_browser",
+    ),
 }
 
 data class ToolsConfig(
@@ -63,6 +75,8 @@ data class ToolsConfig(
     val cameraSelfie: Boolean = true,
     val alarmsTimersCalendar: Boolean = true,
     val universalAppsPlayStore: Boolean = true,
+    val gmailTools: Boolean = true,
+    val webBrowser: Boolean = true,
 ) {
     fun isEnabled(tool: DakshTool): Boolean = when (tool) {
         DakshTool.GOOGLE_LIVE_SEARCH -> googleLiveSearch
@@ -72,6 +86,8 @@ data class ToolsConfig(
         DakshTool.CAMERA_SELFIE -> cameraSelfie
         DakshTool.ALARMS_TIMERS_CALENDAR -> alarmsTimersCalendar
         DakshTool.UNIVERSAL_APPS_PLAY_STORE -> universalAppsPlayStore
+        DakshTool.GMAIL_TOOLS -> gmailTools
+        DakshTool.WEB_BROWSER -> webBrowser
     }
 
     fun withTool(tool: DakshTool, enabled: Boolean): ToolsConfig = when (tool) {
@@ -82,6 +98,8 @@ data class ToolsConfig(
         DakshTool.CAMERA_SELFIE -> copy(cameraSelfie = enabled)
         DakshTool.ALARMS_TIMERS_CALENDAR -> copy(alarmsTimersCalendar = enabled)
         DakshTool.UNIVERSAL_APPS_PLAY_STORE -> copy(universalAppsPlayStore = enabled)
+        DakshTool.GMAIL_TOOLS -> copy(gmailTools = enabled)
+        DakshTool.WEB_BROWSER -> copy(webBrowser = enabled)
     }
 }
 
@@ -107,6 +125,8 @@ object ToolPreferences {
                 cameraSelfie = prefs.getBoolean(DakshTool.CAMERA_SELFIE.prefKey, true),
                 alarmsTimersCalendar = prefs.getBoolean(DakshTool.ALARMS_TIMERS_CALENDAR.prefKey, true),
                 universalAppsPlayStore = prefs.getBoolean(DakshTool.UNIVERSAL_APPS_PLAY_STORE.prefKey, true),
+                gmailTools = prefs.getBoolean(DakshTool.GMAIL_TOOLS.prefKey, true),
+                webBrowser = prefs.getBoolean(DakshTool.WEB_BROWSER.prefKey, true),
             )
             initialized = true
         }
