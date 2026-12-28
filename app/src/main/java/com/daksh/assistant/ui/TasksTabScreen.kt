@@ -21,10 +21,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -42,6 +45,8 @@ import androidx.compose.ui.unit.sp
 import com.daksh.assistant.memory.ChatHistoryEntry
 import com.daksh.assistant.memory.TaskLogEntry
 import com.daksh.assistant.memory.TaskMemoryStore
+import com.daksh.assistant.scheduler.ScheduledAction
+import com.daksh.assistant.scheduler.ScheduledActionManager
 import com.daksh.assistant.ui.theme.EmeraldBorder
 import com.daksh.assistant.ui.theme.EmeraldGlowWash
 import com.daksh.assistant.ui.theme.EmeraldPrimary
@@ -71,6 +76,8 @@ private enum class TasksSection {
 fun TasksTabScreen(
     tasks: List<TaskLogEntry>,
     chats: List<ChatHistoryEntry> = emptyList(),
+    pendingScheduledActions: List<ScheduledAction> = emptyList(),
+    onCancelScheduledAction: (Long) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var selectedSection by rememberSaveable { mutableStateOf(TasksSection.CHAT_HISTORY) }
@@ -100,6 +107,14 @@ fun TasksTabScreen(
                     text = stringResource(R.string.tasks_screen_subtitle),
                     style = MaterialTheme.typography.labelSmall,
                     color = TextMuted,
+                )
+            }
+
+            // Compact "शेड्यूल किए गए काम" section for pending AlarmManager actions
+            if (pendingScheduledActions.isNotEmpty()) {
+                ScheduledActionsSection(
+                    items = pendingScheduledActions,
+                    onCancel = onCancelScheduledAction,
                 )
             }
 
@@ -154,6 +169,96 @@ fun TasksTabScreen(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ScheduledActionsSection(
+    items: List<ScheduledAction>,
+    onCancel: (Long) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(InputSurface.copy(alpha = 0.88f))
+            .border(1.dp, EmeraldBorder, RoundedCornerShape(14.dp))
+            .padding(12.dp)
+            .testTag("scheduled_actions_section"),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Schedule,
+                contentDescription = null,
+                tint = NeonMint,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = "शेड्यूल किए गए काम (${items.size})",
+                style = MaterialTheme.typography.titleSmall.copy(
+                    fontFamily = NotoSansDevanagariFontFamily,
+                    fontWeight = FontWeight.Bold,
+                ),
+                color = NeonMint,
+            )
+        }
+        items.forEach { action ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(PanelSolid.copy(alpha = 0.85f))
+                    .border(1.dp, EmeraldSubtleBorder, RoundedCornerShape(10.dp))
+                    .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp)
+                    .testTag("scheduled_item_${action.id}"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = action.displayLabel,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = NotoSansDevanagariFontFamily,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        color = TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "${action.type.labelHi} • ${ScheduledActionManager.formatTimeHi(action.triggerAtMillis)}",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = NotoSansDevanagariFontFamily,
+                        ),
+                        color = SignalAmber,
+                        maxLines = 1,
+                    )
+                }
+                TextButton(
+                    onClick = { onCancel(action.id) },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("cancel_scheduled_${action.id}"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "रद्द करें",
+                        tint = SignalDanger,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.size(4.dp))
+                    Text(
+                        text = "Cancel",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        color = SignalDanger,
+                    )
                 }
             }
         }

@@ -965,16 +965,20 @@ object LocalCommandParser {
             (hasAny(lower, "कम", "धीमी", "धीमा", "नीचे", "डाउन", "घटा") ||
                 hasAny(latin, "down", "kam", "decrease", "lower", "low", "dheema", "dheemi", "ghata"))
 
-    private fun detectGlobalAction(lower: String, latin: String): String? = when {
-        hasAny(lower, "स्क्रीनशॉट", "स्क्रीन शॉट") || hasAny(latin, "screenshot", "screen shot") -> "TAKE_SCREENSHOT"
-        hasAny(lower, "क्विक सेटिंग", "कंट्रोल सेंटर") || hasAny(latin, "quick settings", "control center") -> "QUICK_SETTINGS"
-        hasAny(lower, "नोटिफिकेशन", "सूचना") || hasAny(latin, "notifications", "notification") -> "NOTIFICATIONS"
-        hasAny(lower, "रीसेंट", "हाल के ऐप", "हाल के एप") || hasAny(latin, "recent apps", "recents", "recent") -> "RECENTS"
-        lower in listOf("बैक", "पीछे जाओ", "पीछे", "वापस जाओ", "वापस") ||
-            latin in listOf("back", "go back", "piche", "piche jao", "wapas jao", "wapas") -> "BACK"
-        lower in listOf("होम", "होम स्क्रीन", "होम पर जाओ") ||
-            latin in listOf("home", "home screen", "go home") -> "HOME"
-        else -> null
+    private fun detectGlobalAction(lower: String, latin: String): String? {
+        val cleanLower = lower.replace(Regex("[.,!?;:'\"|।]+"), " ").replace(Regex("\\s+"), " ").trim()
+        val cleanLatin = latin.replace(Regex("[.,!?;:'\"|।]+"), " ").replace(Regex("\\s+"), " ").trim()
+        return when {
+            hasAny(cleanLower, "स्क्रीनशॉट", "स्क्रीन शॉट") || hasAny(cleanLatin, "screenshot", "screen shot") -> "TAKE_SCREENSHOT"
+            hasAny(cleanLower, "क्विक सेटिंग", "कंट्रोल सेंटर") || hasAny(cleanLatin, "quick settings", "control center") -> "QUICK_SETTINGS"
+            hasAny(cleanLower, "नोटिफिकेशन", "सूचना") || hasAny(cleanLatin, "notifications", "notification") -> "NOTIFICATIONS"
+            hasAny(cleanLower, "रीसेंट", "हाल के ऐप", "हाल के एप") || hasAny(cleanLatin, "recent apps", "recents", "recent") -> "RECENTS"
+            cleanLower in listOf("बैक", "पीछे जाओ", "पीछे", "वापस जाओ", "वापस", "जरा पीछे जाओ", "थोड़ा पीछे जाओ", "बैक करो", "पीछे चलो") ||
+                cleanLatin in listOf("back", "go back", "go back please", "please go back", "back karo", "back please", "piche", "piche jao", "wapas jao", "wapas") -> "BACK"
+            cleanLower in listOf("होम", "होम स्क्रीन", "होम पर जाओ") ||
+                cleanLatin in listOf("home", "home screen", "go home") -> "HOME"
+            else -> null
+        }
     }
 
     private fun isReadNotificationsCommand(lower: String, latin: String): Boolean {

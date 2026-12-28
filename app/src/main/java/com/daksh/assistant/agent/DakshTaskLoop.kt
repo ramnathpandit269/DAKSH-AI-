@@ -206,6 +206,7 @@ class DakshTaskLoop(
         val jobToCancel = activeJob
         activeJob = null
         jobToCancel?.cancel()
+        DakshAccessibilityService.instance?.cancelPendingActions()
 
         val idToStop = activeTaskId
         val wasActive = jobToCancel != null || idToStop > 0L
@@ -467,18 +468,18 @@ class DakshTaskLoop(
                     is ScreenHelper.GuardResult.StopLoop,
                     is ScreenHelper.GuardResult.StopMaxSteps,
                     -> {
-                        val stopMsg = ScreenHelper.LOOP_STOP_MESSAGE_HI
-                        updateMemory(taskId, step, "Stopped: Anti-Loop Guard", TaskMemoryStore.STATUS_STOPPED)
-                        memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, stopMsg)
-                        activeTaskId = -1L
-                        setStatus(TaskStatus.IDLE)
-                        if (reportToAgentTimeline) {
-                            AgentTimelineStore.upsertStep(timelineStepNo, AgentStepStatus.BLOCKED, expectedBadge, stopMsg)
-                            AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = stopMsg)
-                        }
-                        postHud(onHudUpdate, stopMsg)
-                        voice.speakAndAwait(stopMsg)
-                        notifyFinished(onTaskFinished, false)
+                        stopLoopWithCleanSpeech(
+                            taskId = taskId,
+                            step = step,
+                            reason = "Stopped: Anti-Loop Guard",
+                            spokenMsg = ScreenHelper.LOOP_STOP_MESSAGE_HI,
+                            reportToAgentTimeline = reportToAgentTimeline,
+                            timelineStepNo = timelineStepNo,
+                            stepBadge = expectedBadge,
+                            timelineFinalMsg = ScreenHelper.LOOP_STOP_MESSAGE_HI,
+                            onHudUpdate = onHudUpdate,
+                            onTaskFinished = onTaskFinished,
+                        )
                         return
                     }
                     ScreenHelper.GuardResult.Continue -> Unit
@@ -595,18 +596,18 @@ class DakshTaskLoop(
                         )
                     }
                     if (consecutiveFailures >= MAX_SAME_ACTION_FAILURES) {
-                        val failMsg = "$title, आगे का कदम तय नहीं हो सका। कृपया दोबारा कोशिश करें।"
-                        updateMemory(taskId, step, formatWithModelTag("Failed after retries", lastModelTag), TaskMemoryStore.STATUS_STOPPED)
-                        memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, failMsg)
-                        activeTaskId = -1L
-                        setStatus(TaskStatus.IDLE)
-                        if (reportToAgentTimeline) {
-                            AgentTimelineStore.upsertStep(timelineStepNo, AgentStepStatus.BLOCKED, stepBadge, failMsg)
-                            AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = null)
-                        }
-                        postHud(onHudUpdate, failMsg)
-                        voice.speakAndAwait(failMsg)
-                        notifyFinished(onTaskFinished, false)
+                        stopLoopWithCleanSpeech(
+                            taskId = taskId,
+                            step = step,
+                            reason = formatWithModelTag("Failed after retries", lastModelTag),
+                            spokenMsg = "$title, आगे का कदम तय नहीं हो सका। कृपया दोबारा कोशिश करें।",
+                            reportToAgentTimeline = reportToAgentTimeline,
+                            timelineStepNo = timelineStepNo,
+                            stepBadge = stepBadge,
+                            timelineFinalMsg = null,
+                            onHudUpdate = onHudUpdate,
+                            onTaskFinished = onTaskFinished,
+                        )
                         return
                     }
                     delay(RETRY_WAIT_MS)
@@ -1078,18 +1079,18 @@ class DakshTaskLoop(
                 }
 
                 if (sameActionFailCount >= MAX_SAME_ACTION_FAILURES || consecutiveNoChangeCount >= MAX_CONSECUTIVE_NO_CHANGE) {
-                    val failMsg = ScreenHelper.LOOP_STOP_MESSAGE_HI
-                    updateMemory(taskId, step, "Stopped: stuck loop detected", TaskMemoryStore.STATUS_STOPPED)
-                    memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, failMsg)
-                    activeTaskId = -1L
-                    setStatus(TaskStatus.IDLE)
-                    if (reportToAgentTimeline) {
-                        AgentTimelineStore.upsertStep(timelineStepNo, AgentStepStatus.BLOCKED, stepBadge, failMsg)
-                        AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = failMsg)
-                    }
-                    postHud(onHudUpdate, failMsg)
-                    voice.speakAndAwait(failMsg)
-                    notifyFinished(onTaskFinished, false)
+                    stopLoopWithCleanSpeech(
+                        taskId = taskId,
+                        step = step,
+                        reason = "Stopped: stuck loop detected",
+                        spokenMsg = ScreenHelper.LOOP_STOP_MESSAGE_HI,
+                        reportToAgentTimeline = reportToAgentTimeline,
+                        timelineStepNo = timelineStepNo,
+                        stepBadge = stepBadge,
+                        timelineFinalMsg = ScreenHelper.LOOP_STOP_MESSAGE_HI,
+                        onHudUpdate = onHudUpdate,
+                        onTaskFinished = onTaskFinished,
+                    )
                     return
                 }
 
@@ -1098,17 +1099,18 @@ class DakshTaskLoop(
                 }
             }
 
-            val limitMsg = ScreenHelper.LOOP_STOP_MESSAGE_HI
-            updateMemory(taskId, MAX_STEPS, "Stopped: max $MAX_STEPS steps reached", TaskMemoryStore.STATUS_STOPPED)
-            memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, limitMsg)
-            activeTaskId = -1L
-            setStatus(TaskStatus.IDLE)
-            if (reportToAgentTimeline) {
-                AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = limitMsg, modelBadge = lastModelTag.ifBlank { "Flash-3.5" })
-            }
-            postHud(onHudUpdate, limitMsg)
-            voice.speakAndAwait(limitMsg)
-            notifyFinished(onTaskFinished, false)
+            stopLoopWithCleanSpeech(
+                taskId = taskId,
+                step = MAX_STEPS,
+                reason = "Stopped: max $MAX_STEPS steps reached",
+                spokenMsg = ScreenHelper.LOOP_STOP_MESSAGE_HI,
+                reportToAgentTimeline = reportToAgentTimeline,
+                timelineStepNo = null,
+                stepBadge = lastModelTag.ifBlank { "Flash-3.5" },
+                timelineFinalMsg = ScreenHelper.LOOP_STOP_MESSAGE_HI,
+                onHudUpdate = onHudUpdate,
+                onTaskFinished = onTaskFinished,
+            )
         } catch (_: CancellationException) {
             markStopped(taskId, currentStepNumber, "Cancelled")
         } catch (e: Exception) {
@@ -1429,6 +1431,10 @@ class DakshTaskLoop(
                 history.add("CLICK('${decision.target}') -> NOT_FOUND")
                 updateMemory(taskId, step, formatWithModelTag("Target not found", stepBadge), TaskMemoryStore.STATUS_ACTING)
                 return UiActionOutcome.Failed("Target '${decision.target}' was not found on screen.")
+            }
+            if (searchResultsLoadedThisTask && isSearchBoxNodeInfo(pickedNode, decision.target)) {
+                history.add("BLOCKED_SMART_RECLICK_SEARCH_BOX('$pickedIndex')")
+                return UiActionOutcome.Failed("SEARCH STEP COMPLETED: Results are already loaded on screen. DO NOT tap the top search box again — scroll or click a matching result item directly.")
             }
             speakStepNarration(decision.say.ifBlank { "क्लिक कर रहा हूँ..." })
             val smartResult = service.clickDirectNodeSafe(pickedNode)
@@ -2132,6 +2138,22 @@ class DakshTaskLoop(
             combined.contains("खोजें")
     }
 
+    private fun isSearchBoxNodeInfo(
+        node: android.view.accessibility.AccessibilityNodeInfo,
+        rawTarget: String,
+    ): Boolean {
+        val label = node.text?.toString()?.lowercase().orEmpty()
+        val desc = node.contentDescription?.toString()?.lowercase().orEmpty()
+        val id = node.viewIdResourceName?.lowercase().orEmpty()
+        val targetLower = rawTarget.lowercase()
+        val combined = "$label $desc $id $targetLower"
+        return combined.contains("search") ||
+            combined.contains("query") ||
+            combined.contains("url_bar") ||
+            combined.contains("खोज") ||
+            combined.contains("सर्च")
+    }
+
     private fun buildTaskSystemInstruction(
         persona: PersonaConfig,
         lockedActionType: String = "",
@@ -2248,6 +2270,42 @@ class DakshTaskLoop(
         if (currentReportToAgentTimeline) {
             AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = null)
         }
+    }
+
+    private suspend fun stopLoopWithCleanSpeech(
+        taskId: Long,
+        step: Int,
+        reason: String,
+        spokenMsg: String,
+        reportToAgentTimeline: Boolean,
+        timelineStepNo: Int?,
+        stepBadge: String,
+        timelineFinalMsg: String?,
+        onHudUpdate: (String) -> Unit,
+        onTaskFinished: ((Boolean) -> Unit)?,
+    ) {
+        DakshAccessibilityService.instance?.cancelPendingActions()
+        voice.stopAndResetAudioBuffer()
+        updateMemory(taskId, step, reason, TaskMemoryStore.STATUS_STOPPED)
+        memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, spokenMsg)
+        activeTaskId = -1L
+        setStatus(TaskStatus.IDLE)
+        if (reportToAgentTimeline) {
+            if (timelineStepNo != null) {
+                AgentTimelineStore.upsertStep(timelineStepNo, AgentStepStatus.BLOCKED, stepBadge, spokenMsg)
+                AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = timelineFinalMsg)
+            } else {
+                AgentTimelineStore.finishSession(
+                    completedCleanly = false,
+                    finalMessage = timelineFinalMsg,
+                    modelBadge = stepBadge,
+                )
+            }
+        }
+        postHud(onHudUpdate, spokenMsg)
+        delay(80L)
+        voice.speakAndAwait(spokenMsg)
+        notifyFinished(onTaskFinished, false)
     }
 
     private fun badgeForEscalation(level: Int): String = when {

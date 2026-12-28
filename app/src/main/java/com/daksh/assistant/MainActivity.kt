@@ -71,6 +71,7 @@ class MainActivity : ComponentActivity() {
                 val chatSessions by viewModel.chatSessions.collectAsStateWithLifecycle()
                 val activeChatId by viewModel.activeChatId.collectAsStateWithLifecycle()
                 val activeSessionMessages by viewModel.activeSessionMessages.collectAsStateWithLifecycle()
+                val pendingScheduledActions by viewModel.pendingScheduledActions.collectAsStateWithLifecycle()
                 val taskMemoryStore = remember { TaskMemoryStore(applicationContext) }
 
                 var hasOverlayPermission by remember {
@@ -139,6 +140,8 @@ class MainActivity : ComponentActivity() {
                         when (event) {
                             Lifecycle.Event.ON_RESUME -> {
                                 viewModel.setAppForeground(true)
+                                viewModel.refreshUsageAccessStatus()
+                                viewModel.refreshScheduledActions()
                                 hasOverlayPermission = FloatingDakshService.canDrawOverlay(this@MainActivity)
                                 hasNotificationPermission = checkNotificationPermission()
                                 hasPhoneContactsPermission = checkPhoneContactsPermission()
@@ -277,6 +280,8 @@ class MainActivity : ComponentActivity() {
                     chatSessions = chatSessions,
                     activeChatId = activeChatId,
                     activeSessionMessages = activeSessionMessages,
+                    pendingScheduledActions = pendingScheduledActions,
+                    onCancelScheduledAction = viewModel::cancelScheduledAction,
                     onClearChatsClicked = {
                         viewModel.onClearActiveChatMessages()
                         recentChats = emptyList()

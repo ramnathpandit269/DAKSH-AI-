@@ -67,6 +67,11 @@ class FillerVoiceEngine(context: Context) {
     val selectedVoiceName: StateFlow<String?> = _selectedVoiceName.asStateFlow()
 
     private val isTtsReady = AtomicBoolean(false)
+
+    private fun setTtsReady(ready: Boolean) {
+        isTtsReady.set(ready)
+        _isTtsInitializedFlow.value = ready
+    }
     private val isTtsInitializing = AtomicBoolean(false)
     private val finalDelivered = AtomicBoolean(false)
     private val isReleased = AtomicBoolean(false)
@@ -177,7 +182,7 @@ class FillerVoiceEngine(context: Context) {
                     // Ignore previous instance shutdown error.
                 }
                 tts = null
-                isTtsReady.set(false)
+                setTtsReady(false)
 
                 val useGoogleTts = !forceSystemDefaultTts && isGoogleTtsInstalled()
                 val engineLabel = if (useGoogleTts) GOOGLE_TTS_PACKAGE else "system_default"
@@ -200,7 +205,7 @@ class FillerVoiceEngine(context: Context) {
                             configureHindiVoice(newEngine, currentVoiceGender)
                             applyTtsTuning(newEngine)
                             attachUtteranceListener(newEngine)
-                            isTtsReady.set(true)
+                            setTtsReady(true)
 
                             val queued = pendingSpeech
                             pendingSpeech = null
@@ -208,7 +213,7 @@ class FillerVoiceEngine(context: Context) {
                                 dispatchQueuedSpeechOnMain(queued)
                             }
                         } else {
-                            isTtsReady.set(false)
+                            setTtsReady(false)
                             recordTtsError(
                                 "TTS init failed ($engineLabel, status=$status, attempt=${ttsInitRetryCount + 1}/$MAX_TTS_INIT_RETRIES)",
                             )
@@ -250,7 +255,7 @@ class FillerVoiceEngine(context: Context) {
                 tts = newEngine
             } catch (e: Exception) {
                 isTtsInitializing.set(false)
-                isTtsReady.set(false)
+                setTtsReady(false)
                 recordTtsError("TTS init exception: ${e.message ?: e.javaClass.simpleName}")
                 if (!forceSystemDefaultTts) {
                     forceSystemDefaultTts = true
@@ -1048,14 +1053,14 @@ class FillerVoiceEngine(context: Context) {
             requestAudioFocusDuck()
             applyLoudnessBoost(UserPrefs.isVoiceBoostEnabled(appContext))
             val queueMode = if (item.flush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-            scheduleChunkWatchdog()
+            scheduleChunkWatchdog(item.text.length)
             val result = engine.speak(item.text, queueMode, buildSpeakParams(), item.utteranceId)
             if (result == TextToSpeech.ERROR) {
                 val activeVoice = _selectedVoiceName.value ?: "default"
                 recordTtsError("TTS speak() returned ERROR (voice=$activeVoice) — reinitializing")
                 if (!item.replayedAfterReinit) {
                     // Self-heal: re-init TTS (preferring Google TTS, fallback system default) and replay once
-                    isTtsReady.set(false)
+                    setTtsReady(false)
                     forceSystemDefaultTts = false
                     pendingSpeech = item.copy(flush = true, replayedAfterReinit = true)
                     ttsInitRetryCount = 0
@@ -1089,13 +1094,14 @@ class FillerVoiceEngine(context: Context) {
         }
     }
 
-    private fun scheduleChunkWatchdog() {
+    private fun scheduleChunkWatchdog(charCount: Int = 240) {
         chunkWatchdogJob?.cancel()
+        val timeoutMs = (charCount * 110L).coerceIn(CHUNK_WATCHDOG_MAX_MS, 95_000L)
         chunkWatchdogJob = scope.launch {
-            delay(CHUNK_WATCHDOG_MAX_MS)
+            delay(timeoutMs)
             if (isReleased.get()) return@launch
             if (_isSpeaking.value) {
-                recordTtsError("TTS chunk watchdog fired (15s) — resetting stuck isSpeaking state")
+                recordTtsError("TTS chunk watchdog fired (${timeoutMs / 1000}s) — resetting stuck isSpeaking state")
                 activeStreamUtterances.clear()
                 stopSpeechPulseWave()
                 abandonAudioFocusSafe()
@@ -1211,6 +1217,38 @@ class FillerVoiceEngine(context: Context) {
         }
     }
 
+    /**
+     * Immediately cancels any pending/stuck TTS playback, watchdogs, and queued audio
+     * buffers without destroying the speech recognizer, ensuring the next utterance
+     * plays cleanly without repeating syllables.
+     */
+    fun stopAndResetAudioBuffer() {
+        cancelFillerTimer()
+        cancelChunkWatchdog()
+        finalFallbackJob?.cancel()
+        finalFallbackJob = null
+        streamFallbackJob?.cancel()
+        streamFallbackJob = null
+        finalCallbacks.clear()
+        activeStreamUtterances.clear()
+        pendingStreamFinishCallback = null
+        lastStreamUtteranceId = null
+        streamCharBudget = 0
+        streamFirstChunkSent.set(false)
+        pendingSpeech = null
+        stopSpeechPulseWave()
+        abandonAudioFocusSafe()
+        _isSpeaking.value = false
+        emitAmplitude(0f)
+        runOnMain {
+            try {
+                tts?.stop()
+            } catch (_: Exception) {
+                // Ignore stop failure.
+            }
+        }
+    }
+
     fun release() {
         if (!isReleased.compareAndSet(false, true)) return
         stopAll()
@@ -1225,7 +1263,7 @@ class FillerVoiceEngine(context: Context) {
                 // Ignore shutdown failure.
             } finally {
                 tts = null
-                isTtsReady.set(false)
+                setTtsReady(false)
             }
         }
     }
@@ -1329,6 +1367,9 @@ class FillerVoiceEngine(context: Context) {
         private const val ERROR_CODE_SERVER_DISCONNECTED = 11
         private const val ERROR_CODE_LANGUAGE_NOT_SUPPORTED = 12
         private const val ERROR_CODE_LANGUAGE_UNAVAILABLE = 13
+
+        private val _isTtsInitializedFlow = MutableStateFlow(false)
+        val isTtsInitializedFlow: StateFlow<Boolean> = _isTtsInitializedFlow.asStateFlow()
 
         private val _lastTtsError = MutableStateFlow<String?>(null)
         val lastTtsError: StateFlow<String?> = _lastTtsError.asStateFlow()

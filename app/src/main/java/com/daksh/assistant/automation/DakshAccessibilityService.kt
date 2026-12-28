@@ -54,6 +54,12 @@ class DakshAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
+    fun cancelPendingActions() {
+        runCatching {
+            mainHandler.removeCallbacksAndMessages(null)
+        }
+    }
+
     fun dumpScreenElements(): String {
         val root = rootInActiveWindow ?: return "[0] pkg=unknown (no active window)"
         clearIndexedNodes()

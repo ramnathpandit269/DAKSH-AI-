@@ -39,10 +39,16 @@ import com.daksh.assistant.data.db.ChatMessage
 import com.daksh.assistant.data.db.ChatRepository
 import com.daksh.assistant.data.db.ChatSession
 import com.daksh.assistant.data.db.DakshDatabase
+import com.daksh.assistant.device.DeviceStatsReader
 import com.daksh.assistant.memory.TaskMemoryStore
 import com.daksh.assistant.memory.WorkflowMemoryStore
 import com.daksh.assistant.notifications.DakshNotificationListener
+import com.daksh.assistant.notifications.NotificationRadarService
+import com.daksh.assistant.notifications.NotificationRadarStore
 import com.daksh.assistant.notifications.PersonalNotificationAnnouncer
+import com.daksh.assistant.scheduler.ScheduledAction
+import com.daksh.assistant.scheduler.ScheduledActionManager
+import com.daksh.assistant.scheduler.ScheduledActionStore
 import com.daksh.assistant.vision.CameraVisionHelper
 import com.daksh.assistant.voice.FillerVoiceEngine
 import com.example.R
@@ -99,6 +105,9 @@ data class DakshUiState(
     val chatInput: String = "",
     val isChatListening: Boolean = false,
     val toolsConfig: ToolsConfig = ToolsConfig(),
+    val usageAccessNeeded: Boolean = false,
+    val notificationAccessNeeded: Boolean = false,
+    val exactAlarmNeeded: Boolean = false,
 )
 
 class DakshViewModel(application: Application) : AndroidViewModel(application) {
@@ -126,6 +135,8 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _externalAppLaunchEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val externalAppLaunchEvents: SharedFlow<Unit> = _externalAppLaunchEvents.asSharedFlow()
+
+    val pendingScheduledActions: StateFlow<List<ScheduledAction>> = ScheduledActionStore.pendingActionsFlow
 
     // Lazy Room ChatRepository — strictly initialized off Main Thread (Dispatchers.IO) to prevent startup ANR.
     @Volatile
@@ -524,6 +535,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setAppForeground(inForeground: Boolean) {
         isAppInForeground = inForeground
+        ScheduledActionManager.isAppForeground = inForeground
     }
 
     fun stopLiveMode() {
@@ -1698,6 +1710,37 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    fun refreshUsageAccessStatus() {
+        val app = getApplication<Application>()
+        val usageGranted = DeviceStatsReader.hasUsageAccess(app)
+        val notifGranted = NotificationRadarService.isEnabledInSettings(app)
+        val exactGranted = ScheduledActionManager.canScheduleExact(app)
+
+        if (usageGranted) DeviceStatsReader.setUsageAccessNeeded(false)
+        if (notifGranted) NotificationRadarStore.setNotificationAccessNeeded(false)
+        if (exactGranted) ScheduledActionManager.setExactAlarmNeeded(false)
+
+        _uiState.update { state ->
+            state.copy(
+                usageAccessNeeded = if (usageGranted) false else (state.usageAccessNeeded || DeviceStatsReader.usageAccessNeededFlow.value),
+                notificationAccessNeeded = if (notifGranted) false else (state.notificationAccessNeeded || NotificationRadarStore.notificationAccessNeededFlow.value),
+                exactAlarmNeeded = if (exactGranted) false else (state.exactAlarmNeeded || ScheduledActionManager.exactAlarmNeededFlow.value),
+            )
+        }
+    }
+
+    fun refreshScheduledActions() {
+        viewModelScope.launch(Dispatchers.IO) {
+            ScheduledActionStore.getPendingActions(getApplication())
+        }
+    }
+
+    fun cancelScheduledAction(actionId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            ScheduledActionManager.cancel(getApplication(), actionId)
+        }
+    }
+
     private fun askBrain(
         userText: String,
         speakResponses: Boolean,
@@ -1718,6 +1761,86 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             val hwStop = LocalCommandParser.parseHardwareOrSystemOnly(prompt)
             if (hwStop?.action?.action == LocalCommandParser.ACTION_DISMISS_FOLLOW_UP) {
                 executeLocalCommandResult(hwStop, prompt, speakResponses, fromLiveLoop)
+                return
+            }
+        }
+
+        // Layer 0.5 (0 API calls): direct native device stats reader (never launch Settings app to read info)
+        if (prompt.isNotEmpty()) {
+            val statType = DeviceStatsReader.classify(prompt)
+            if (statType != null) {
+                if (taskLoop.isRunning()) {
+                    taskLoop.stopTask()
+                }
+                DakshAccessibilityService.instance?.cancelPendingActions()
+                voiceEngine.stopAndResetAudioBuffer()
+                val statReply = DeviceStatsReader.read(
+                    context = getApplication(),
+                    type = statType,
+                    userTitle = UserPrefs.getUserTitle(getApplication()),
+                )
+                _uiState.update { it.copy(usageAccessNeeded = statReply.needsUsagePermission) }
+                finishSimpleViewModelReply(
+                    action = DakshAction(
+                        statReply.replyHi,
+                        "device_stat_${statType.name.lowercase()}",
+                        "",
+                        false,
+                    ),
+                    speakResponses = speakResponses,
+                    fromLiveLoop = fromLiveLoop,
+                    handOffToFloatingBubble = false,
+                )
+                return
+            }
+
+            // Layer 0.6 (0 API calls): Silent Background Notification Radar (off Main thread)
+            val radarQuery = NotificationRadarStore.classifyQuery(prompt)
+            if (radarQuery != null) {
+                if (taskLoop.isRunning()) taskLoop.stopTask()
+                DakshAccessibilityService.instance?.cancelPendingActions()
+                voiceEngine.stopAndResetAudioBuffer()
+                viewModelScope.launch {
+                    val reply = withContext(Dispatchers.IO) {
+                        NotificationRadarStore.queryAndFormatHindi(
+                            context = getApplication(),
+                            query = radarQuery,
+                            userTitle = UserPrefs.getUserTitle(getApplication()),
+                        )
+                    }
+                    _uiState.update { it.copy(notificationAccessNeeded = reply.needsNotificationAccess) }
+                    finishSimpleViewModelReply(
+                        action = DakshAction(reply.replyHi, "notification_radar_query", "", false),
+                        speakResponses = speakResponses,
+                        fromLiveLoop = fromLiveLoop,
+                        handOffToFloatingBubble = false,
+                    )
+                }
+                return
+            }
+
+            // Layer 0.7 (0 API calls): BAL-Safe Scheduled Action Queue (off Main thread)
+            val parsedSchedule = ScheduledActionManager.parse(prompt)
+            if (parsedSchedule != null) {
+                if (taskLoop.isRunning()) taskLoop.stopTask()
+                DakshAccessibilityService.instance?.cancelPendingActions()
+                voiceEngine.stopAndResetAudioBuffer()
+                viewModelScope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        ScheduledActionManager.schedule(
+                            context = getApplication(),
+                            parsed = parsedSchedule,
+                            userTitle = UserPrefs.getUserTitle(getApplication()),
+                        )
+                    }
+                    _uiState.update { it.copy(exactAlarmNeeded = result.needsExactPermission) }
+                    finishSimpleViewModelReply(
+                        action = DakshAction(result.replyHi, "scheduled_action", "", false),
+                        speakResponses = speakResponses,
+                        fromLiveLoop = fromLiveLoop,
+                        handOffToFloatingBubble = false,
+                    )
+                }
                 return
             }
         }

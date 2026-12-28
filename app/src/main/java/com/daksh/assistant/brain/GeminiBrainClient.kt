@@ -2510,10 +2510,7 @@ class GeminiBrainClient(
         )
 
         fun isLiveInfoQuery(prompt: String): Boolean {
-            val clean = prompt.trim()
-            if (clean.isEmpty()) return false
-            if (EXPLICIT_BROWSER_OR_APP_REGEX.containsMatchIn(clean)) return false
-            return LIVE_INFO_QUERY_REGEX.containsMatchIn(clean)
+            return SearchNeedClassifier.needsGoogleSearch(prompt)
         }
 
         fun looksCompleteDetailedReply(text: String, prompt: String): Boolean {

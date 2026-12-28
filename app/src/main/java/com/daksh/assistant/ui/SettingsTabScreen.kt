@@ -481,6 +481,12 @@ fun SettingsTabScreen(
                                 .testTag("tools_search_input"),
                         )
 
+                        PluginsConnectorPanel(
+                            searchQuery = toolsSearchQuery,
+                            accentColor = NeonMint,
+                            onOpenApiKeys = { currentSubPage = SettingsSubPage.API_KEYS_MODEL },
+                        )
+
                         ToolsExtensionsPanel(
                             toolsConfig = uiState.toolsConfig,
                             activePersona = activePersona,

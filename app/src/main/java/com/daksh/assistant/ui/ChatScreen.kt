@@ -35,10 +35,13 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.rounded.AddComment
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DataUsage
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -74,8 +77,12 @@ import com.daksh.assistant.data.PersonaConfig
 import com.daksh.assistant.data.PersonaRegistry
 import com.daksh.assistant.data.db.ChatMessage
 import com.daksh.assistant.data.db.ChatSession
+import com.daksh.assistant.device.DeviceStatsReader
 import com.daksh.assistant.memory.ChatHistoryEntry
 import com.daksh.assistant.memory.TaskMemoryStore
+import com.daksh.assistant.notifications.NotificationRadarService
+import com.daksh.assistant.scheduler.ScheduledActionManager
+import com.daksh.assistant.ui.theme.AmberWash
 import com.daksh.assistant.ui.theme.EmeraldBorder
 import com.daksh.assistant.ui.theme.EmeraldGlowWash
 import com.daksh.assistant.ui.theme.EmeraldPrimary
@@ -86,6 +93,7 @@ import com.daksh.assistant.ui.theme.NeonMint
 import com.daksh.assistant.ui.theme.NotoSansDevanagariFontFamily
 import com.daksh.assistant.ui.theme.PanelElevated
 import com.daksh.assistant.ui.theme.PanelSolid
+import com.daksh.assistant.ui.theme.SignalAmber
 import com.daksh.assistant.ui.theme.SignalDanger
 import com.daksh.assistant.ui.theme.TextMuted
 import com.daksh.assistant.ui.theme.TextPrimary
@@ -107,6 +115,9 @@ fun ChatScreen(
     isStreaming: Boolean,
     chatInput: String = "",
     isChatListening: Boolean = false,
+    usageAccessNeeded: Boolean = false,
+    notificationAccessNeeded: Boolean = false,
+    exactAlarmNeeded: Boolean = false,
     activePersona: PersonaConfig = PersonaRegistry.getActivePersona(),
     onClearChatsClicked: () -> Unit,
     onNewChatClicked: () -> Unit = {},
@@ -125,9 +136,9 @@ fun ChatScreen(
         Color(activePersona.secondaryColorHex)
     }
 
-    // Prefer Room sessionMessages when available; fall back to legacy chats for backwards compatibility
-    val chronological = remember(sessionMessages, chats) {
-        if (sessionMessages.isNotEmpty() || sessions.isNotEmpty()) {
+    // Prefer Room sessionMessages when a Room session is active; fall back to legacy chats only before init
+    val chronological = remember(sessionMessages, sessions, activeChatId, chats) {
+        if (sessionMessages.isNotEmpty() || sessions.isNotEmpty() || activeChatId != null) {
             sessionMessages.map { msg ->
                 ChatHistoryEntry(
                     id = msg.id,
@@ -368,6 +379,76 @@ fun ChatScreen(
                 }
             }
 
+            if (usageAccessNeeded) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(AmberWash)
+                        .border(1.dp, SignalAmber.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DataUsage,
+                        contentDescription = null,
+                        tint = SignalAmber,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = "स्क्रीन टाइम के लिए Usage Access जरूरी है",
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = NotoSansDevanagariFontFamily,
+                        ),
+                        color = TextPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(
+                        onClick = { DeviceStatsReader.openUsageAccessSettings(context) },
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SignalAmber,
+                            contentColor = VoidBlack,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("grant_usage_access_button"),
+                    ) {
+                        Text(
+                            text = "Usage Access अनुमति दें",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = NotoSansDevanagariFontFamily,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+
+            if (notificationAccessNeeded) {
+                PermissionActionBanner(
+                    icon = Icons.Rounded.NotificationsActive,
+                    message = "अनपढ़े मैसेज के लिए Notification Access चाहिए",
+                    buttonLabel = "अनुमति दें",
+                    testTag = "grant_notification_access_button",
+                    onClick = { NotificationRadarService.openNotificationAccessSettings(context) },
+                )
+            }
+
+            if (exactAlarmNeeded) {
+                PermissionActionBanner(
+                    icon = Icons.Rounded.Schedule,
+                    message = "सटीक समय के लिए Exact Alarm अनुमति दें",
+                    buttonLabel = "अनुमति दें",
+                    testTag = "grant_exact_alarm_button",
+                    onClick = { ScheduledActionManager.openExactAlarmSettings(context) },
+                )
+            }
+
             ChatBottomInputBar(
                 input = chatInput,
                 isListening = isChatListening,
@@ -379,6 +460,63 @@ fun ChatScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = 6.dp, bottom = 10.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun PermissionActionBanner(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    message: String,
+    buttonLabel: String,
+    testTag: String,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(AmberWash)
+            .border(1.dp, SignalAmber.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = SignalAmber,
+            modifier = Modifier.size(18.dp),
+        )
+        Text(
+            text = message,
+            style = MaterialTheme.typography.bodySmall.copy(
+                fontFamily = NotoSansDevanagariFontFamily,
+            ),
+            color = TextPrimary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Button(
+            onClick = onClick,
+            shape = RoundedCornerShape(10.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = SignalAmber,
+                contentColor = VoidBlack,
+            ),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+            modifier = Modifier.testTag(testTag),
+        ) {
+            Text(
+                text = buttonLabel,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = NotoSansDevanagariFontFamily,
+                    fontWeight = FontWeight.SemiBold,
+                ),
+                maxLines = 1,
             )
         }
     }

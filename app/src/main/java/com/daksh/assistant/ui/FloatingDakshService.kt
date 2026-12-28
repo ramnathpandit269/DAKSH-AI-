@@ -53,10 +53,13 @@ import com.daksh.assistant.data.PersonaRegistry
 import com.daksh.assistant.data.SecurePrefsManager
 import com.daksh.assistant.data.ToolPreferences
 import com.daksh.assistant.data.UserPrefs
+import com.daksh.assistant.device.DeviceStatsReader
 import com.daksh.assistant.memory.TaskMemoryStore
 import com.daksh.assistant.memory.WorkflowMemoryStore
 import com.daksh.assistant.notifications.DakshNotificationListener
+import com.daksh.assistant.notifications.NotificationRadarStore
 import com.daksh.assistant.notifications.PersonalNotificationAnnouncer
+import com.daksh.assistant.scheduler.ScheduledActionManager
 import com.daksh.assistant.vision.CameraVisionHelper
 import com.daksh.assistant.voice.FillerVoiceEngine
 import com.example.R
@@ -71,6 +74,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
 class FloatingDakshService : Service() {
@@ -1002,6 +1006,75 @@ class FloatingDakshService : Service() {
                         mainHandler.post { if (isOrbExpanded) orbView?.setMode(OrbMode.SPEAKING) }
                         voiceEngine.speakFinal(hwStop.action.replyHi) {
                             collapseToBubble(keepGlow = false)
+                        }
+                        return@startListening
+                    }
+                }
+
+                // Layer 0.5 (0 API calls): direct native device stats reader (never launch Settings app to read info)
+                if (transcript.isNotBlank()) {
+                    val statType = DeviceStatsReader.classify(transcript)
+                    if (statType != null) {
+                        isFollowUpSessionActive = false
+                        activeAskJob?.cancel()
+                        activeAskJob = null
+                        taskLoop.stopTask()
+                        DakshAccessibilityService.instance?.cancelPendingActions()
+                        voiceEngine.stopAndResetAudioBuffer()
+                        val statReply = DeviceStatsReader.read(
+                            context = this@FloatingDakshService,
+                            type = statType,
+                            userTitle = UserPrefs.getUserTitle(this@FloatingDakshService),
+                            fromOverlay = true,
+                        )
+                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, statReply.replyHi)
+                        finishOverlayActionSpeech(statReply.replyHi, keepFollowUp = false)
+                        return@startListening
+                    }
+
+                    // Layer 0.6 (0 API calls): Silent Background Notification Radar
+                    val radarQuery = NotificationRadarStore.classifyQuery(transcript)
+                    if (radarQuery != null) {
+                        isFollowUpSessionActive = false
+                        activeAskJob?.cancel()
+                        activeAskJob = null
+                        taskLoop.stopTask()
+                        DakshAccessibilityService.instance?.cancelPendingActions()
+                        voiceEngine.stopAndResetAudioBuffer()
+                        serviceScope.launch {
+                            val reply = withContext(Dispatchers.IO) {
+                                NotificationRadarStore.queryAndFormatHindi(
+                                    context = this@FloatingDakshService,
+                                    query = radarQuery,
+                                    userTitle = UserPrefs.getUserTitle(this@FloatingDakshService),
+                                    fromOverlay = true,
+                                )
+                            }
+                            taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, reply.replyHi)
+                            finishOverlayActionSpeech(reply.replyHi, keepFollowUp = false)
+                        }
+                        return@startListening
+                    }
+
+                    // Layer 0.7 (0 API calls): BAL-Safe Scheduled Action Queue
+                    val parsedSchedule = ScheduledActionManager.parse(transcript)
+                    if (parsedSchedule != null) {
+                        isFollowUpSessionActive = false
+                        activeAskJob?.cancel()
+                        activeAskJob = null
+                        taskLoop.stopTask()
+                        DakshAccessibilityService.instance?.cancelPendingActions()
+                        voiceEngine.stopAndResetAudioBuffer()
+                        serviceScope.launch {
+                            val result = withContext(Dispatchers.IO) {
+                                ScheduledActionManager.schedule(
+                                    context = this@FloatingDakshService,
+                                    parsed = parsedSchedule,
+                                    userTitle = UserPrefs.getUserTitle(this@FloatingDakshService),
+                                )
+                            }
+                            taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, result.replyHi)
+                            finishOverlayActionSpeech(result.replyHi, keepFollowUp = false)
                         }
                         return@startListening
                     }

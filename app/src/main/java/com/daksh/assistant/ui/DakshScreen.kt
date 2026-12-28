@@ -117,6 +117,8 @@ fun DakshScreen(
     chatSessions: List<com.daksh.assistant.data.db.ChatSession> = emptyList(),
     activeChatId: String? = null,
     activeSessionMessages: List<com.daksh.assistant.data.db.ChatMessage> = emptyList(),
+    pendingScheduledActions: List<com.daksh.assistant.scheduler.ScheduledAction> = emptyList(),
+    onCancelScheduledAction: (Long) -> Unit = {},
     onClearChatsClicked: () -> Unit = {},
     onNewChatClicked: () -> Unit = {},
     onSelectChatSession: (String) -> Unit = {},
@@ -279,6 +281,9 @@ fun DakshScreen(
                             isStreaming = uiState.isAskingBrain,
                             chatInput = uiState.chatInput,
                             isChatListening = uiState.isChatListening,
+                            usageAccessNeeded = uiState.usageAccessNeeded,
+                            notificationAccessNeeded = uiState.notificationAccessNeeded,
+                            exactAlarmNeeded = uiState.exactAlarmNeeded,
                             activePersona = activePersona,
                             onClearChatsClicked = onClearChatsClicked,
                             onNewChatClicked = onNewChatClicked,
@@ -309,6 +314,8 @@ fun DakshScreen(
                         DakshTab.TASKS -> TasksTabScreen(
                             tasks = tasks,
                             chats = chats,
+                            pendingScheduledActions = pendingScheduledActions,
+                            onCancelScheduledAction = onCancelScheduledAction,
                         )
 
                         DakshTab.SETTINGS -> SettingsTabScreen(
