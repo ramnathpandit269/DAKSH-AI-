@@ -153,6 +153,17 @@ object LocalCommandParser {
                 shouldMinimize = true,
             )
         }
+        parseInAppScroll(lower, latin)?.let { direction ->
+            return LocalCommand(
+                action = DakshAction(
+                    replyHi = if (direction == "DOWN") "नीचे स्क्रॉल कर दिया $title।" else "ऊपर स्क्रॉल कर दिया $title।",
+                    action = ACTION_IN_APP_SCROLL,
+                    target = direction,
+                    needsConfirm = false,
+                ),
+                shouldMinimize = false,
+            )
+        }
         detectGlobalAction(lower, latin)?.let { globalKey ->
             return LocalCommand(
                 action = DakshAction("जी $title, कर दिया।", ACTION_GLOBAL_ACTION, globalKey, false),
@@ -250,13 +261,48 @@ object LocalCommandParser {
         if (isIdentityQuestion(lower, latin)) {
             val activePersona = PersonaRegistry.getActivePersona()
             return DakshAction(
-                replyHi = "मैं ${activePersona.hindiName} हूँ $title!",
+                replyHi = "मेरा नाम ${activePersona.hindiName} है, $title!",
                 action = GeminiBrainClient.ACTION_REPLY_ONLY,
                 target = "",
                 needsConfirm = false,
             )
         }
         return null
+    }
+
+    /**
+     * Zero-API fast router for simple YouTube search requests (e.g., "YouTube खोलो और <X> सर्च करो").
+     * Launches the search directly and asks the user for the next step without calling Gemini.
+     */
+    fun parseFastYouTubeSearchOnly(rawInput: String): LocalCommand? {
+        val input = rawInput.trim()
+        if (input.isEmpty()) return null
+        val normalizedInput = normalizeHindiSttTypos(input)
+        val lower = normalizedInput.lowercase()
+        val latin = transliterateDevanagariToLatin(lower)
+        val mentionsYouTube = hasAny(lower, "यूट्यूब") || hasAny(latin, "youtube")
+        if (!mentionsYouTube) return null
+        val ytResult = parseYouTubeSearch(normalizedInput, lower, latin) ?: return null
+        val (query, autoPlay, channelLatest) = ytResult
+        val targetWithMarkers = buildString {
+            append(query)
+            if (autoPlay) append(YOUTUBE_AUTOPLAY_MARKER)
+            if (channelLatest) append(YOUTUBE_CHANNEL_LATEST_MARKER)
+        }
+        val reply = when {
+            channelLatest -> "YouTube पर $query का लेटेस्ट वीडियो खोल रहा हूँ।"
+            autoPlay -> "YouTube पर $query चला रहा हूँ।"
+            else -> "YouTube पर $query सर्च कर दिया, आगे क्या करना है?"
+        }
+        return LocalCommand(
+            action = DakshAction(
+                replyHi = reply,
+                action = ACTION_YOUTUBE_SEARCH,
+                target = targetWithMarkers,
+                needsConfirm = false,
+            ),
+            shouldMinimize = true,
+        )
     }
 
     fun parse(rawInput: String): LocalCommand? {

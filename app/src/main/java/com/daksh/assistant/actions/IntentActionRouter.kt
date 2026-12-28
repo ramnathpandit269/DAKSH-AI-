@@ -1700,7 +1700,8 @@ object IntentActionRouter {
         } catch (_: Exception) {
             null
         }
-        val canUseGemmaCleaner = localWordCount > 5 &&
+        val canUseGemmaCleaner = localWantsAutoPlay &&
+            localWordCount > 5 &&
             onAsyncReply != null &&
             prefs != null &&
             prefs.getApiKey().isNotBlank() &&
@@ -1818,7 +1819,7 @@ object IntentActionRouter {
         }
 
         val msg = defaultReply.ifBlank {
-            if (cleanQuery.isNotEmpty()) "YouTube पर $cleanQuery सर्च कर रहा हूँ।" else "YouTube खोल रहा हूँ।"
+            if (cleanQuery.isNotEmpty()) "YouTube पर $cleanQuery सर्च कर दिया, आगे क्या करना है?" else "YouTube खोल रहा हूँ।"
         }
         if (invokeAsyncCallback) onAsyncReply?.invoke(msg)
         return ExecutionResult(msg)

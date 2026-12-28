@@ -952,10 +952,10 @@ class FillerVoiceEngine(context: Context) {
             return
         }
 
-        val chunks = splitSpeechChunks(text, MAX_TTS_CHUNK_CHARS)
-            .map { stripMarkdownAndEmojiForTts(it) }
+        val chunks = splitSpeechChunks(cleaned, MAX_TTS_CHUNK_CHARS)
+            .map { it.trim() }
             .filter { it.isNotEmpty() }
-            .ifEmpty { listOf(cleaned) }
+            .ifEmpty { listOf(cleaned.take(MAX_TTS_CHUNK_CHARS)) }
 
         runOnMain {
             if (isReleased.get()) return@runOnMain
@@ -1358,14 +1358,17 @@ class FillerVoiceEngine(context: Context) {
         private const val UTTERANCE_NARRATION_PREFIX = "daksh_narration"
         private const val MAX_TTS_INIT_RETRIES = 3
         private const val TTS_RETRY_BACKOFF_MS = 700L
-        private const val MAX_TTS_CHUNK_CHARS = 300
-        private const val CHUNK_WATCHDOG_MAX_MS = 22000L
-        private const val STREAM_TOTAL_FALLBACK_MAX_MS = 120000L
+        private const val MAX_TTS_CHUNK_CHARS = 3400
+        private const val CHUNK_WATCHDOG_MAX_MS = 30000L
+        private const val STREAM_TOTAL_FALLBACK_MAX_MS = 300000L
+        private const val CODE_BLOCK_SPOKEN_NOTICE = " बाकी कोड चैट पेज पर लिखा है। "
 
         private fun stripMarkdownAndEmojiForTts(raw: String): String =
             raw
+                // Skip raw fenced code blocks completely and read all surrounding text
+                .replace(Regex("```[\\s\\S]*?```"), CODE_BLOCK_SPOKEN_NOTICE)
+                .replace(Regex("```[\\s\\S]*$"), CODE_BLOCK_SPOKEN_NOTICE)
                 .replace(Regex("\\[([^\\]]+)]\\([^)]+\\)"), "$1")
-                .replace(Regex("```[a-zA-Z0-9]*"), " ")
                 .replace("`", "")
                 .replace(Regex("\\*+"), "")
                 .replace(Regex("(?m)^\\s*#+\\s*"), "")

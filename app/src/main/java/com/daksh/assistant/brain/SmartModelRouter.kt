@@ -37,13 +37,7 @@ object SmartModelRouter {
         val trimmed = savedModel.trim()
         val isAuto = strictHighQuota || trimmed.isEmpty() || trimmed == GeminiModels.AUTO
 
-        val isTinyTextOnly = kind == RouteKind.QUERY_CLEAN || kind == RouteKind.NOTIFICATION_REPLY
-        if (isTinyTextOnly && isAuto) {
-            ordered.addAll(GEMMA_BACKUP_TAIL)
-            ordered.addAll(AUTO_PRIORITY_CHAIN)
-            return ordered.toList()
-        }
-
+        // Always use the fast Gemini chain for task planning, button picking, and helpers (never Gemma-26B).
         if (!isAuto && trimmed in GeminiModels.supported && trimmed !in GEMMA_BACKUP_TAIL) {
             ordered.add(trimmed)
         } else {
@@ -80,21 +74,11 @@ object SmartModelRouter {
      */
     fun planTinyIntentModels(
         savedModel: String,
-        hasScreenHint: Boolean,
-        userText: String,
+        @Suppress("UNUSED_PARAMETER") hasScreenHint: Boolean,
+        @Suppress("UNUSED_PARAMETER") userText: String,
     ): List<String> {
-        val lower = userText.trim().lowercase()
-        val needsGemini = hasScreenHint ||
-            userText.length > 140 ||
-            HEAVY_KEYWORDS.any { lower.contains(it) } ||
-            STUDY_OR_SEARCH_KEYWORDS.any { lower.contains(it) }
-        if (needsGemini) {
-            return planTaskModels(savedModel = savedModel, kind = RouteKind.TASK_STEP, escalationLevel = 0)
-        }
-        val ordered = LinkedHashSet<String>()
-        ordered.addAll(GEMMA_BACKUP_TAIL)
-        ordered.addAll(AUTO_PRIORITY_CHAIN)
-        return ordered.toList()
+        // Never switch to slow Gemma-26B for intent/task routing; stick strictly to fast Gemini chain.
+        return planTaskModels(savedModel = savedModel, kind = RouteKind.TASK_STEP, escalationLevel = 0)
     }
 
     /**
@@ -209,9 +193,9 @@ object SmartModelRouter {
     /**
      * Exact instant step-down chain on HTTP 429 / error / >5s timeout:
      * gemini-3.5-flash-lite -> gemini-3.1-flash-lite -> gemini-3.8-flash -> gemini-helium
-     * (Gemma models are only attempted if all 4 Gemini models fail.)
+     * (Never switches to slow Gemma-26B during task planning.)
      */
-    val FALLBACK_CHAIN_429_503: List<String> = AUTO_PRIORITY_CHAIN + GEMMA_BACKUP_TAIL
+    val FALLBACK_CHAIN_429_503: List<String> = AUTO_PRIORITY_CHAIN
 
     private val HEAVY_KEYWORDS = listOf(
         "सिद्ध करो",

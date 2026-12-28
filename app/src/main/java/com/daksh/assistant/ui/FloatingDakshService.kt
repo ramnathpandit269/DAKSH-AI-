@@ -1055,6 +1055,17 @@ class FloatingDakshService : Service() {
                         return@startListening
                     }
 
+                    if (isToolEnabled(DakshTool.YOUTUBE_CONTROL)) {
+                        val ytCmd = LocalCommandParser.parseFastYouTubeSearchOnly(transcript)
+                        if (ytCmd != null) {
+                            collapseToBubble(keepGlow = true)
+                            val exec = IntentActionRouter.execute(this@FloatingDakshService, ytCmd.action, transcript)
+                            taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, exec)
+                            finishOverlayActionSpeech(exec, keepFollowUp = true)
+                            return@startListening
+                        }
+                    }
+
                     if (isToolEnabled(DakshTool.UNIVERSAL_APPS_PLAY_STORE)) {
                         val cached = WorkflowMemoryStore.lookup(this@FloatingDakshService, transcript)
                         if (cached != null) {
@@ -1597,17 +1608,7 @@ class FloatingDakshService : Service() {
                                     orbWakeBurstJob = null
                                     val cleanFull = GeminiBrainClient.cleanLatexToUnicode(decision.fullReply)
                                     taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, cleanFull)
-                                    val spoken = if (GeminiBrainClient.shouldUseTtsSummary(cleanFull)) {
-                                        decision.say.ifBlank {
-                                            GeminiBrainClient.buildSmartTtsSummary(
-                                                cleanFull,
-                                                UserPrefs.getUserTitle(this@FloatingDakshService),
-                                            )
-                                        }
-                                    } else {
-                                        cleanFull
-                                    }
-                                    finishOverlayActionSpeech(spoken, keepFollowUp = false)
+                                    finishOverlayActionSpeech(cleanFull, keepFollowUp = false)
                                     return@launch
                                 }
 
@@ -1790,11 +1791,9 @@ class FloatingDakshService : Service() {
         screenHint: String,
         enableGoogleSearch: Boolean = false,
     ) {
-        var useSummaryTts = GeminiBrainClient.isFormulaOrLongStructuredQuery(transcript)
+        var hasCodeBlock = false
         var latestCleanPartial = ""
-        if (!useSummaryTts) {
-            voiceEngine.beginStreamingSpeech()
-        }
+        voiceEngine.beginStreamingSpeech()
         var streamedSentenceCount = 0
         brainClient.askDaksh(
             userText = transcript,
@@ -1814,19 +1813,19 @@ class FloatingDakshService : Service() {
             onStreamReply = { partial ->
                 val cleanPartial = GeminiBrainClient.cleanLatexToUnicode(partial)
                 latestCleanPartial = cleanPartial
-                if (!useSummaryTts && GeminiBrainClient.shouldUseTtsSummary(cleanPartial)) {
-                    useSummaryTts = true
+                if (cleanPartial.contains("```")) {
+                    hasCodeBlock = true
                 }
             },
             onSentenceChunk = { sentence, _ ->
-                if (!useSummaryTts && !GeminiBrainClient.shouldUseTtsSummary(latestCleanPartial)) {
+                if (!hasCodeBlock && !latestCleanPartial.contains("```")) {
                     streamedSentenceCount += 1
                     orbWakeBurstJob?.cancel()
                     orbWakeBurstJob = null
                     mainHandler.post { if (isOrbExpanded) orbView?.setMode(OrbMode.SPEAKING) }
                     voiceEngine.speakStreamSentence(GeminiBrainClient.cleanLatexToUnicode(sentence))
-                } else if (GeminiBrainClient.shouldUseTtsSummary(latestCleanPartial)) {
-                    useSummaryTts = true
+                } else if (latestCleanPartial.contains("```")) {
+                    hasCodeBlock = true
                 }
             },
             onErrorNotice = { spokenHi, logDetail ->
@@ -1887,31 +1886,19 @@ class FloatingDakshService : Service() {
                             return@askDaksh
                         }
                         val finalReply = GeminiBrainClient.cleanLatexToUnicode(execResult.reply)
-                        val shouldSummarize = useSummaryTts || GeminiBrainClient.shouldUseTtsSummary(finalReply)
+                        val containsCodeFence = hasCodeBlock || finalReply.contains("```")
                         taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, finalReply)
                         if (cleanAction.action != GeminiBrainClient.ACTION_CAMERA_VISION) {
-                            if (shouldSummarize) {
-                                val summary = GeminiBrainClient.buildSmartTtsSummary(
-                                    finalReply,
-                                    UserPrefs.getUserTitle(this@FloatingDakshService),
-                                )
-                                finishOverlayActionSpeech(summary, keepFollowUp)
-                            } else if (streamedSentenceCount > 0 && finalReply == cleanAction.replyHi) {
+                            if (!containsCodeFence && streamedSentenceCount > 0 && finalReply == cleanAction.replyHi) {
                                 finishOverlayStreamedSpeech(keepFollowUp)
                             } else {
                                 finishOverlayActionSpeech(finalReply, keepFollowUp)
                             }
                         }
                     } else {
-                        val shouldSummarize = useSummaryTts || GeminiBrainClient.shouldUseTtsSummary(cleanAction.replyHi)
+                        val containsCodeFence = hasCodeBlock || cleanAction.replyHi.contains("```")
                         taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, cleanAction.replyHi)
-                        if (shouldSummarize) {
-                            val summary = GeminiBrainClient.buildSmartTtsSummary(
-                                cleanAction.replyHi,
-                                UserPrefs.getUserTitle(this@FloatingDakshService),
-                            )
-                            finishOverlayActionSpeech(summary, keepFollowUp)
-                        } else if (streamedSentenceCount > 0) {
+                        if (!containsCodeFence && streamedSentenceCount > 0) {
                             finishOverlayStreamedSpeech(keepFollowUp)
                         } else {
                             finishOverlayActionSpeech(cleanAction.replyHi, keepFollowUp)

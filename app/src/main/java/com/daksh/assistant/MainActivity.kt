@@ -68,6 +68,9 @@ class MainActivity : ComponentActivity() {
                 val agentInlineReplyInput by viewModel.agentInlineReplyInput.collectAsStateWithLifecycle()
                 val isAgentPromptListening by viewModel.isAgentPromptListening.collectAsStateWithLifecycle()
                 val isAgentReplyListening by viewModel.isAgentReplyListening.collectAsStateWithLifecycle()
+                val chatSessions by viewModel.chatSessions.collectAsStateWithLifecycle()
+                val activeChatId by viewModel.activeChatId.collectAsStateWithLifecycle()
+                val activeSessionMessages by viewModel.activeSessionMessages.collectAsStateWithLifecycle()
                 val taskMemoryStore = remember { TaskMemoryStore(applicationContext) }
 
                 var hasOverlayPermission by remember {
@@ -271,10 +274,16 @@ class MainActivity : ComponentActivity() {
                     onSetPersonaVoice = viewModel::onSetPersonaVoice,
                     tasks = recentTasks,
                     chats = recentChats,
+                    chatSessions = chatSessions,
+                    activeChatId = activeChatId,
+                    activeSessionMessages = activeSessionMessages,
                     onClearChatsClicked = {
-                        taskMemoryStore.clearChats()
+                        viewModel.onClearActiveChatMessages()
                         recentChats = emptyList()
                     },
+                    onNewChatClicked = viewModel::onNewChatClicked,
+                    onSelectChatSession = viewModel::onSelectChatSession,
+                    onDeleteChatSession = viewModel::onDeleteChatSession,
                     onToggleLiveMode = {
                         if (uiState.isLiveMode || hasMicPermission()) {
                             viewModel.onToggleLiveMode()

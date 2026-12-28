@@ -70,6 +70,12 @@ class DakshTaskLoop(
     @Volatile
     private var currentCallContactHint: String = ""
     private var consecutiveNoChangeCount: Int = 0
+    @Volatile
+    private var searchSubmittedThisTask: Boolean = false
+    @Volatile
+    private var searchResultsLoadedThisTask: Boolean = false
+    @Volatile
+    private var searchSubmitScreenSig: String = ""
     private val antiLoopGuard = ScreenHelper.AntiLoopGuard(
         maxRepeats = ScreenHelper.DEFAULT_MAX_REPEATS,
         maxSteps = MAX_STEPS,
@@ -136,6 +142,9 @@ class DakshTaskLoop(
         callButtonClickedThisTask.set(false)
         currentCallContactHint = extractCallContactHint(reasonOpened)
         consecutiveNoChangeCount = 0
+        searchSubmittedThisTask = false
+        searchResultsLoadedThisTask = false
+        searchSubmitScreenSig = ""
         antiLoopGuard.reset()
         val cleanLock = lockedActionType.trim().uppercase()
         val effectiveReason = reasonOpened.trim().ifBlank {
@@ -478,6 +487,14 @@ class DakshTaskLoop(
                 if (currentScreenSig != lastScreenSig) {
                     lastScreenSig = currentScreenSig
                     sameScreenFailCount = 0
+                }
+                if (searchSubmittedThisTask &&
+                    !searchResultsLoadedThisTask &&
+                    currentScreenSig != searchSubmitScreenSig &&
+                    clickableCount >= 2
+                ) {
+                    searchResultsLoadedThisTask = true
+                    history.add("SEARCH_RESULTS_LOADED")
                 }
 
                 // Direct Action Lock fast-path: exact Video/Voice Call click or Read Message without typing
@@ -1439,6 +1456,10 @@ class DakshTaskLoop(
             }
         }
 
+        if (searchResultsLoadedThisTask && isSearchBoxTarget(service, resolvedIdx, decision.target)) {
+            history.add("BLOCKED_RECLICK_SEARCH_BOX('$resolvedIdx')")
+            return UiActionOutcome.Failed("SEARCH STEP COMPLETED: Results are already loaded on screen. DO NOT tap the top search box again — scroll or click a matching result item directly.")
+        }
         if (service.isSensitiveNodeAt(resolvedIdx)) {
             val resumed = triggerBlockedSensitive(
                 taskId, step, timelineStepNo, stepBadge, history,
@@ -1497,6 +1518,10 @@ class DakshTaskLoop(
         }
         // Strict Direct Action Lock: never type into a message box during VIDEO_CALL, VOICE_CALL, or READ_MESSAGE
         val isSearchBox = service.isSearchField(resolvedIdx)
+        if (searchResultsLoadedThisTask && isSearchBoxTarget(service, resolvedIdx, decision.target)) {
+            history.add("BLOCKED_RETYPE_SEARCH_BOX('$resolvedIdx')")
+            return UiActionOutcome.Failed("SEARCH STEP COMPLETED: Results are already loaded on screen. DO NOT tap or re-type in the top search box again — scroll or click a matching result item directly.")
+        }
         val isLockedNoMessage = lockedActionType == ActiveSessionContext.ACTION_LOCK_VIDEO_CALL ||
             lockedActionType == ActiveSessionContext.ACTION_LOCK_VOICE_CALL ||
             lockedActionType == ActiveSessionContext.ACTION_LOCK_READ_MESSAGE
@@ -1516,9 +1541,12 @@ class DakshTaskLoop(
         }
         speakStepNarration(decision.say.ifBlank { "टाइप कर रहा हूँ..." })
         val shouldSubmit = isSearchBox || looksLikeSearchIntent(activeGoal, decision.say)
+        val preSubmitSig = if (shouldSubmit) service.extractStructuredSnapshot().stateHash else ""
         val ok = service.typeTextUniversal(resolvedIdx, decision.text, submit = shouldSubmit)
         return if (ok) {
             if (shouldSubmit) {
+                searchSubmittedThisTask = true
+                searchSubmitScreenSig = preSubmitSig
                 delay(240L)
             }
             ActiveSessionContext.recordStep("Typed '${decision.text.take(24)}'")
@@ -2075,12 +2103,33 @@ class DakshTaskLoop(
                 appendLine("LOCK: $lockedActionType")
             }
             appendLine("Step: $step/$MAX_STEPS")
+            if (searchResultsLoadedThisTask) {
+                appendLine("SEARCH STEP COMPLETED: Search results are already loaded on screen. DO NOT tap or re-type in the top search box again! Scroll or click a matching result directly.")
+            }
             if (lastError.isNotBlank()) {
                 appendLine("ERR: $lastError")
             }
             appendLine("UI ([N] index for CLICK_NODE/TYPE_TEXT):")
             append(screenDump)
         }
+    }
+
+    private fun isSearchBoxTarget(
+        service: DakshAccessibilityService,
+        resolvedIdx: Int,
+        rawTarget: String,
+    ): Boolean {
+        if (service.isSearchField(resolvedIdx)) return true
+        val nodeText = service.getNodeTextAt(resolvedIdx)?.lowercase().orEmpty()
+        val targetLower = rawTarget.lowercase()
+        val combined = "$nodeText $targetLower"
+        return combined.contains("search bar") ||
+            combined.contains("search box") ||
+            combined.contains("search_bar") ||
+            combined.contains("search_box") ||
+            combined.contains("search_src_text") ||
+            combined.contains("सर्च बॉक्स") ||
+            combined.contains("खोजें")
     }
 
     private fun buildTaskSystemInstruction(
@@ -2097,7 +2146,8 @@ class DakshTaskLoop(
                 "STRICT READ_MESSAGE LOCK: Open the requested chat and read latest visible messages aloud in \"say\" with action=\"DONE\". NEVER type or reply."
             else -> ""
         }
-        return "You are दक्ष (Daksh), a fast, focused Android UI automation agent (persona: ${persona.hindiName}) created by अक्षय कुमार. Address user as \"$userTitle\". " +
+        return "You are ${persona.hindiName} (${persona.codeName}), a fast, focused Android UI automation agent created by अक्षय कुमार. Address user as \"$userTitle\". " +
+            "STRICT IDENTITY RULE: Your ONLY active name is ${persona.hindiName}. " +
             (if (lockRule.isNotBlank()) "$lockRule " else "") +
             "STRICT TASK FOCUS: Do ONLY what is required to complete the user's exact goal. Dismiss blocking popups/banners ('Close','Skip','Not now','X') cleanly when they block the task. NEVER click ads, promotions, unrelated buttons, or random tabs. " +
             "ANTI-LOOP RULE: Check 'last5' in SESSION. Any entry marked FAILED(no change-DO NOT REPEAT) MUST NEVER be repeated on the same screen — pick a different action (scroll, Search icon, PRESS_BACK, or ASK_USER honestly). " +
