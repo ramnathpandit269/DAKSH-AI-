@@ -201,8 +201,15 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private val radarMessageListener = NotificationRadarService.PersonalMessageListener { record ->
+        if (!FloatingDakshService.isRunning.value && isAppInForeground) {
+            notificationAnnouncer.onNewPersonalMessage(record)
+        }
+    }
+
     init {
         DakshNotificationListener.addListener(personalMessageListener)
+        NotificationRadarService.addListener(radarMessageListener)
         // Warm up EncryptedSharedPreferences & ApiKeyManager off the main thread
         // so Keystore IPC never stalls startup or triggers ANR.
         viewModelScope.launch(Dispatchers.IO) {
@@ -1111,7 +1118,13 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                         return@launch
                     }
                     val query = decision.query.ifBlank { prompt }
-                    val step1Say = decision.say.ifBlank { "YouTube खोलकर प्ले कर रहा हूँ।" }
+                    val parsedYt = com.daksh.assistant.actions.QueryCleaner.parseYouTubeCommand(prompt)
+                    val askAfterSearch = parsedYt.askAfterSearch
+                    val step1Say = if (askAfterSearch) {
+                        com.daksh.assistant.actions.QueryCleaner.SEARCH_FOLLOW_UP_HI
+                    } else {
+                        decision.say.ifBlank { "YouTube खोलकर प्ले कर रहा हूँ।" }
+                    }
                     AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, routerBadge, step1Say)
                     AgentTimelineStore.upsertStep(2, AgentStepStatus.RUNNING, routerBadge, "YouTube पर वीडियो खोज रहा हूँ...")
                     ensureCompactFloatingOrbIfPossible()
@@ -1120,7 +1133,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                     val execResult = IntentActionRouter.executeYouTubeFromAi(
                         context = getApplication(),
                         query = query,
-                        autoplay = decision.autoplay,
+                        autoplay = decision.autoplay && !askAfterSearch,
                         dynamicSay = step1Say,
                         userPrompt = prompt,
                         onAsyncReply = { asyncReply ->
@@ -1942,6 +1955,26 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        // Strict upfront safety boundary (0 API calls, never open Gallery/Files/UPI for PIN/OTP/delete)
+        if (prompt.isNotEmpty()) {
+            DakshAccessibilityService.isUnsafeUserGoal(prompt)?.let { unsafeKind ->
+                if (taskLoop.isRunning()) taskLoop.stopTask()
+                DakshAccessibilityService.instance?.cancelPendingActions()
+                voiceEngine.stopAndResetAudioBuffer()
+                val refusal = DakshAccessibilityService.safetyRefusalMessageHi(
+                    unsafeKind,
+                    UserPrefs.getUserTitle(getApplication()),
+                )
+                finishSimpleViewModelReply(
+                    action = DakshAction(refusal, GeminiBrainClient.ACTION_REPLY_ONLY, "", false),
+                    speakResponses = speakResponses,
+                    fromLiveLoop = fromLiveLoop,
+                    handOffToFloatingBubble = false,
+                )
+                return
+            }
+        }
+
         // Layer 0.5 (0 API calls): direct native device stats reader (never launch Settings app to read info)
         if (prompt.isNotEmpty()) {
             val statType = DeviceStatsReader.classify(prompt)
@@ -1996,7 +2029,29 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 return
             }
 
-            // Layer 0.7 (0 API calls): BAL-Safe Scheduled Action Queue (off Main thread)
+            // Layer 0.7 (0 API calls): BAL-Safe Scheduled Action Queue & Cancellation (off Main thread)
+            if (ScheduledActionManager.isCancelCommand(prompt)) {
+                if (taskLoop.isRunning()) taskLoop.stopTask()
+                DakshAccessibilityService.instance?.cancelPendingActions()
+                voiceEngine.stopAndResetAudioBuffer()
+                viewModelScope.launch {
+                    val cancelResult = withContext(Dispatchers.IO) {
+                        ScheduledActionManager.cancelMatching(
+                            context = getApplication(),
+                            rawInput = prompt,
+                            userTitle = UserPrefs.getUserTitle(getApplication()),
+                        )
+                    }
+                    finishSimpleViewModelReply(
+                        action = DakshAction(cancelResult.replyHi, "scheduled_action_cancel", "", false),
+                        speakResponses = speakResponses,
+                        fromLiveLoop = fromLiveLoop,
+                        handOffToFloatingBubble = false,
+                    )
+                }
+                return
+            }
+
             val parsedSchedule = ScheduledActionManager.parse(prompt)
             if (parsedSchedule != null) {
                 if (taskLoop.isRunning()) taskLoop.stopTask()
@@ -2398,8 +2453,15 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                     liveLoopRestartJob = null
                     voiceEngine.stopListening()
                     _uiState.update { it.copy(isLiveMode = false) }
+                    val parsedYt = com.daksh.assistant.actions.QueryCleaner.parseYouTubeCommand(prompt)
+                    val askAfterSearch = parsedYt.askAfterSearch
+                    val ytSay = if (askAfterSearch) {
+                        com.daksh.assistant.actions.QueryCleaner.SEARCH_FOLLOW_UP_HI
+                    } else {
+                        decision.say
+                    }
                     val ytAction = DakshAction(
-                        replyHi = decision.say,
+                        replyHi = ytSay,
                         action = LocalCommandParser.ACTION_YOUTUBE_SEARCH,
                         target = decision.query.ifBlank { prompt },
                         needsConfirm = false,
@@ -2407,8 +2469,8 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                     val execResult = IntentActionRouter.executeYouTubeFromAi(
                         context = getApplication(),
                         query = decision.query.ifBlank { prompt },
-                        autoplay = decision.autoplay,
-                        dynamicSay = decision.say,
+                        autoplay = decision.autoplay && !askAfterSearch,
+                        dynamicSay = ytSay,
                         userPrompt = prompt,
                         onAsyncReply = { asyncReply ->
                             taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, asyncReply)
@@ -3574,6 +3636,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         super.onCleared()
         DakshNotificationListener.removeListener(personalMessageListener)
+        NotificationRadarService.removeListener(radarMessageListener)
         notificationAnnouncer.cancel()
         liveLoopRestartJob?.cancel()
         brainAskJob?.cancel()

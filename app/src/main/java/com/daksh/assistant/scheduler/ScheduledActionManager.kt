@@ -1,15 +1,21 @@
 package com.daksh.assistant.scheduler
 
 import android.app.AlarmManager
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.SearchManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.provider.Settings
 import com.daksh.assistant.MainActivity
+import com.daksh.assistant.actions.ContactMatcher
+import com.daksh.assistant.actions.LocalCommandParser
+import com.daksh.assistant.actions.PendingTaskManager
+import com.daksh.assistant.data.UserPrefs
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,6 +31,8 @@ data class ParsedScheduledCommand(
     val triggerAtMillis: Long,
     val originalCommand: String,
     val blockedSensitive: Boolean = false,
+    val contactName: String = "",
+    val messageBody: String = "",
 )
 
 data class ScheduleResult(
@@ -34,11 +42,23 @@ data class ScheduleResult(
     val replyHi: String,
 )
 
+data class ScheduleCancelResult(
+    val cancelledCount: Int,
+    val replyHi: String,
+)
+
+data class ResolvedScheduledIntent(
+    val intent: Intent,
+    val buttonLabelHi: String,
+    val notificationText: String,
+    val canAutoLaunch: Boolean,
+)
+
 /**
  * BAL-safe Scheduled Action Manager using AlarmManager (Android 14/15 compliant).
  * Always checks canScheduleExactAlarms() before setExactAndAllowWhileIdle() and falls
  * back gracefully to setAndAllowWhileIdle() if permission is denied.
- * Zero hardcoded website URLs. Enforces UPI/banking/PIN/OTP blocklist.
+ * Zero hardcoded website URLs. Enforces UPI/banking/PIN/OTP/delete safety blocklist.
  */
 object ScheduledActionManager {
 
@@ -48,6 +68,7 @@ object ScheduledActionManager {
 
     private const val YOUTUBE_PACKAGE = "com.google.android.youtube"
     private const val WHATSAPP_PACKAGE = "com.whatsapp"
+    private const val WHATSAPP_BUSINESS_PACKAGE = "com.whatsapp.w4b"
 
     @Volatile
     var isAppForeground: Boolean = false
@@ -60,12 +81,12 @@ object ScheduledActionManager {
     }
 
     private val SENSITIVE_SCHEDULE_REGEX = Regex(
-        "(\\bupi\\b|यूपीआई|gpay|phonepe|paytm|bhim|netbanking|bank|बैंक|पैसे\\s*भेज|transfer|पेमेंट|payment|\\botp\\b|ओटीपी|\\bpin\\b|पिन|cvv|password|पासवर्ड)",
+        "(\\bupi\\b|यूपीआई|gpay|phonepe|paytm|bhim|netbanking|bank|बैंक|पैसे\\s*भेज|transfer|पेमेंट|payment|\\botp\\b|ओटीपी|\\bpin\\b|पिन|cvv|password|पासवर्ड|फोटो\\s*डिलीट|वीडियो\\s*डिलीट|delete\\s*photo|delete\\s*video|delete\\s*file)",
         RegexOption.IGNORE_CASE,
     )
 
     private val RELATIVE_TIME_REGEX = Regex(
-        "(\\d+)\\s*(मिनट|मिनटों|minute|minutes|min|घंटे|घंटा|घण्टे|hour|hours|hr|hrs)\\s*(?:बाद|के\\s*बाद|में|later|from\\s*now)\\s*(.+)",
+        "(\\d+)\\s*(मिनट|मिनटों|minute|minutes|min|घंटे|घंटा|घण्टे|hour|hours|hr|hrs)\\s*(?:के\\s*बाद|बाद|में|later|from\\s*now)\\s*(.+)",
         RegexOption.IGNORE_CASE,
     )
 
@@ -74,9 +95,48 @@ object ScheduledActionManager {
         RegexOption.IGNORE_CASE,
     )
 
+    private val CANCEL_VERB_REGEX = Regex(
+        "(?<![\\p{L}\\p{M}])(?:हटा(?:ओ|ना|\\s*दो|\\s*देना)?|कैंसल|रद्द|बंद\\s*(?:करो|कर\\s*दो)?|डिलीट|मिटा(?:ओ|\\s*दो)?|रोक(?:ो|\\s*दो)?|cancel|delete|remove|clear|dismiss|hatao|hatado|band)(?![\\p{L}\\p{M}])",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val SCHEDULE_NOUN_REGEX = Regex(
+        "(?<![\\p{L}\\p{M}])(?:शेड्यूल|शेड्यूल्ड|schedule|scheduled|रिमाइंडर|reminder)(?![\\p{L}\\p{M}])",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val CALL_BEFORE_KO_REGEX = Regex(
+        """^(.+?)\s+(?:को|ko)\s+(?:एक\s+)?(?:कॉल|फ़ोन|फोन|call|ring|dial)\b.*$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val WA_CONTACT_BEFORE_KO_REGEX = Regex(
+        """^(.+?)\s+(?:को|ko)\s+(?:व्हाट्सएप|व्हाट्सऐप|वाट्सएप|वॉट्सएप|वॉट्सऐप|whatsapp|whats\s*app)\s*(?:पर|पे|में|par|pe|on|in)?\s*(.+)$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val WA_APP_BEFORE_CONTACT_REGEX = Regex(
+        """^(?:व्हाट्सएप|व्हाट्सऐप|वाट्सएप|वॉट्सएप|वॉट्सऐप|whatsapp|whats\s*app)\s*(?:पर|पे|में|par|pe|on|in)?\s*(.+?)\s+(?:को|ko)\s+(.+)$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val GENERIC_CONTACT_BEFORE_KO_REGEX = Regex(
+        """^(.+?)\s+(?:को|ko)\s+(.+)$""",
+        RegexOption.IGNORE_CASE,
+    )
+
     fun parse(rawInput: String, nowMs: Long = System.currentTimeMillis()): ParsedScheduledCommand? {
-        val normalized = normalizeDevanagariDigits(rawInput.trim())
-        if (normalized.isEmpty()) return null
+        val trimmedRaw = rawInput.trim()
+        if (trimmedRaw.isEmpty() || isCancelCommand(trimmedRaw)) return null
+
+        val normalized = normalizeDevanagariDigits(trimmedRaw)
+        val lowerWhole = normalized.lowercase()
+        // Never hijack explicit alarm/timer commands
+        if (lowerWhole.contains("अलार्म") || lowerWhole.contains("alarm") ||
+            lowerWhole.contains("टाइमर") || lowerWhole.contains("timer")
+        ) {
+            return null
+        }
 
         val relativeMatch = RELATIVE_TIME_REGEX.find(normalized)
         val triggerAtMillis: Long
@@ -132,14 +192,25 @@ object ScheduledActionManager {
                 target = "",
                 displayLabel = cleanedBody,
                 triggerAtMillis = triggerAtMillis,
-                originalCommand = rawInput.trim(),
+                originalCommand = trimmedRaw,
                 blockedSensitive = true,
             )
         }
 
         val lower = cleanedBody.lowercase()
+        val mentionsYouTube = lower.contains("youtube") || lower.contains("यूट्यूब")
+        val mentionsWhatsApp = lower.contains("whatsapp") || lower.contains("whats app") ||
+            lower.contains("व्हाट्सएप") || lower.contains("व्हाट्सऐप") ||
+            lower.contains("वाट्सएप") || lower.contains("वॉट्सएप") || lower.contains("वॉट्सऐप")
+        val mentionsVideo = lower.contains("वीडियो") || lower.contains("video")
+        val mentionsMessage = lower.contains("मैसेज") || lower.contains("मेसेज") ||
+            lower.contains("संदेश") || lower.contains("message") || lower.contains("msg")
+        val mentionsRemind = lower.contains("याद") || lower.contains("remind")
+        val mentionsCall = lower.contains("कॉल") || lower.contains("फ़ोन") ||
+            lower.contains("फोन") || Regex("""\bcall\b""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+
         return when {
-            (lower.contains("youtube") || lower.contains("यूट्यूब")) -> {
+            mentionsYouTube -> {
                 val mediaQuery = cleanedBody
                     .replace(Regex("(?i)(youtube|यूट्यूब)\\s*(par|pe|पर)?"), " ")
                     .replace(Regex("(चला\\s*देना|चलाना|प्ले\\s*करना|प्ले\\s*करो|बजा\\s*देना|चलाओ|play)"), " ")
@@ -151,53 +222,53 @@ object ScheduledActionManager {
                     target = mediaQuery,
                     displayLabel = "YouTube: $mediaQuery",
                     triggerAtMillis = triggerAtMillis,
-                    originalCommand = rawInput.trim(),
+                    originalCommand = trimmedRaw,
                 )
             }
-            (lower.contains("whatsapp") || lower.contains("व्हाट्सएप") || lower.contains("वॉट्सएप")) &&
-                (lower.contains("वीडियो") || lower.contains("video")) -> {
-                val contact = cleanedBody
-                    .replace(Regex("(?i)(whatsapp|व्हाट्सएप|वॉट्सएप|video|वीडियो|call|कॉल|को|करना|कर\\s*देना|लगाना)"), " ")
-                    .replace(Regex("\\s+"), " ")
-                    .trim()
-                    .ifBlank { "संपर्क" }
+
+            mentionsWhatsApp && mentionsVideo -> {
+                val contact = extractContactFromVideoCall(cleanedBody).ifBlank { "संपर्क" }
                 ParsedScheduledCommand(
                     type = ScheduledActionType.WHATSAPP_VIDEO_CALL,
                     target = contact,
                     displayLabel = "WhatsApp वीडियो कॉल: $contact",
                     triggerAtMillis = triggerAtMillis,
-                    originalCommand = rawInput.trim(),
+                    originalCommand = trimmedRaw,
+                    contactName = contact,
                 )
             }
-            (lower.contains("मैसेज") || lower.contains("मेसेज") || lower.contains("message")) &&
-                (lower.contains("याद") || lower.contains("remind")) -> {
-                val contact = cleanedBody
-                    .replace(Regex("(?i)(को|मैसेज|मेसेज|message|याद|दिलाना|दिला\\s*देना|remind|करने\\s*की|करना)"), " ")
-                    .replace(Regex("\\s+"), " ")
-                    .trim()
-                    .ifBlank { "मैसेज" }
+
+            (mentionsWhatsApp && mentionsMessage) || (mentionsMessage && mentionsRemind) -> {
+                val (contact, msgBody) = extractWhatsAppContactAndMessage(cleanedBody)
+                val safeContact = contact.ifBlank { "संपर्क" }
+                val label = if (msgBody.isNotBlank()) {
+                    "WhatsApp: $safeContact — \"$msgBody\""
+                } else {
+                    "WhatsApp मैसेज: $safeContact"
+                }
                 ParsedScheduledCommand(
                     type = ScheduledActionType.WHATSAPP_MESSAGE_REMINDER,
-                    target = contact,
-                    displayLabel = "मैसेज याद दिलाना: $contact",
+                    target = safeContact,
+                    displayLabel = label,
                     triggerAtMillis = triggerAtMillis,
-                    originalCommand = rawInput.trim(),
+                    originalCommand = trimmedRaw,
+                    contactName = safeContact,
+                    messageBody = msgBody,
                 )
             }
-            (lower.contains("कॉल") || lower.contains("call")) -> {
-                val contact = cleanedBody
-                    .replace(Regex("(?i)(को|कॉल|call|करना|कर\\s*देना|लगाना|लगा\\s*देना)"), " ")
-                    .replace(Regex("\\s+"), " ")
-                    .trim()
-                    .ifBlank { "संपर्क" }
+
+            mentionsCall -> {
+                val contact = extractContactFromCall(cleanedBody).ifBlank { "संपर्क" }
                 ParsedScheduledCommand(
                     type = ScheduledActionType.CALL_CONTACT,
                     target = contact,
                     displayLabel = "कॉल: $contact",
                     triggerAtMillis = triggerAtMillis,
-                    originalCommand = rawInput.trim(),
+                    originalCommand = trimmedRaw,
+                    contactName = contact,
                 )
             }
+
             else -> {
                 val reminderText = cleanedBody
                     .replace(Regex("(याद\\s*दिलाना|याद\\s*दिला\\s*देना|रिमाइंडर\\s*लगाना|रिमाइंडर)"), " ")
@@ -209,10 +280,196 @@ object ScheduledActionManager {
                     target = reminderText,
                     displayLabel = reminderText,
                     triggerAtMillis = triggerAtMillis,
-                    originalCommand = rawInput.trim(),
+                    originalCommand = trimmedRaw,
                 )
             }
         }
+    }
+
+    fun isCancelCommand(rawInput: String): Boolean {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) return false
+        val lower = trimmed.lowercase()
+        // Never steal alarm/timer dismissal unless user explicitly says schedule
+        val mentionsAlarmOrTimer = lower.contains("अलार्म") || lower.contains("alarm") ||
+            lower.contains("टाइमर") || lower.contains("timer")
+        if (mentionsAlarmOrTimer && !SCHEDULE_NOUN_REGEX.containsMatchIn(trimmed)) {
+            return false
+        }
+        return CANCEL_VERB_REGEX.containsMatchIn(trimmed) && SCHEDULE_NOUN_REGEX.containsMatchIn(trimmed)
+    }
+
+    fun cancelMatching(
+        context: Context,
+        rawInput: String,
+        userTitle: String,
+    ): ScheduleCancelResult {
+        val safeTitle = userTitle.trim().ifBlank { "दोस्त" }
+        val pending = ScheduledActionStore.getPendingActions(context)
+        if (pending.isEmpty()) {
+            return ScheduleCancelResult(
+                cancelledCount = 0,
+                replyHi = "$safeTitle, अभी कोई शेड्यूल किया हुआ काम बाकी नहीं है।",
+            )
+        }
+
+        val lower = rawInput.lowercase()
+        val cancelAll = lower.contains("सभी") || lower.contains("सारे") || lower.contains("सब") ||
+            lower.contains("all") || lower.contains("sabhi") || lower.contains("saare")
+
+        val matched = if (cancelAll) {
+            pending
+        } else {
+            val wantCall = lower.contains("कॉल") || lower.contains("call")
+            val wantWa = lower.contains("व्हाट्सएप") || lower.contains("व्हाट्सऐप") ||
+                lower.contains("वाट्सएप") || lower.contains("whatsapp") ||
+                lower.contains("मैसेज") || lower.contains("मेसेज") || lower.contains("message")
+            val wantYt = lower.contains("यूट्यूब") || lower.contains("youtube")
+
+            val byContactOrTarget = pending.filter { act ->
+                val c = act.contactName.trim().lowercase()
+                val t = act.target.trim().lowercase()
+                (c.length >= 2 && lower.contains(c)) || (t.length >= 2 && lower.contains(t))
+            }
+            when {
+                byContactOrTarget.isNotEmpty() -> byContactOrTarget
+                wantCall -> pending.filter { it.type == ScheduledActionType.CALL_CONTACT || it.type == ScheduledActionType.WHATSAPP_VIDEO_CALL }
+                wantWa -> pending.filter { it.type == ScheduledActionType.WHATSAPP_MESSAGE_REMINDER || it.type == ScheduledActionType.WHATSAPP_VIDEO_CALL }
+                wantYt -> pending.filter { it.type == ScheduledActionType.YOUTUBE_PLAY }
+                else -> pending
+            }
+        }
+
+        if (matched.isEmpty()) {
+            return ScheduleCancelResult(
+                cancelledCount = 0,
+                replyHi = "$safeTitle, इस नाम का कोई शेड्यूल किया हुआ काम नहीं मिला।",
+            )
+        }
+
+        val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        for (act in matched) {
+            runCatching { am?.cancel(buildFirePendingIntent(context, act.id)) }
+            runCatching { nm?.cancel(44_000 + (act.id % 10_000).toInt()) }
+        }
+        ScheduledActionStore.deleteByIds(context, matched.map { it.id })
+
+        val reply = if (matched.size == 1) {
+            "जी $safeTitle, \"${matched.first().displayLabel}\" का शेड्यूल हटा दिया है।"
+        } else {
+            "जी $safeTitle, ${matched.size} शेड्यूल किए हुए काम कैंसल कर दिए हैं।"
+        }
+        return ScheduleCancelResult(cancelledCount = matched.size, replyHi = reply)
+    }
+
+    private fun extractContactFromCall(cleanedBody: String): String {
+        val m = CALL_BEFORE_KO_REGEX.find(cleanedBody)
+        val rawCandidate = m?.groupValues?.getOrNull(1) ?: cleanedBody
+        return cleanContactName(rawCandidate)
+    }
+
+    private fun extractContactFromVideoCall(cleanedBody: String): String {
+        val noWa = cleanedBody
+            .replace(
+                Regex("(?<![\\p{L}\\p{M}])(?:व्हाट्सएप|व्हाट्सऐप|वाट्सएप|वॉट्सएप|वॉट्सऐप|whatsapp|whats\\s*app)(?![\\p{L}\\p{M}])", RegexOption.IGNORE_CASE),
+                " ",
+            )
+            .replace(
+                Regex("(?<![\\p{L}\\p{M}])(?:पर|पे|में|par|pe|on|in|वीडियो|video|कॉल|call)(?![\\p{L}\\p{M}])", RegexOption.IGNORE_CASE),
+                " ",
+            )
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return cleanContactName(noWa)
+    }
+
+    private fun extractWhatsAppContactAndMessage(cleanedBody: String): Pair<String, String> {
+        val m1 = WA_CONTACT_BEFORE_KO_REGEX.find(cleanedBody)
+        val m2 = if (m1 == null) WA_APP_BEFORE_CONTACT_REGEX.find(cleanedBody) else null
+        val m3 = if (m1 == null && m2 == null) GENERIC_CONTACT_BEFORE_KO_REGEX.find(cleanedBody) else null
+
+        val rawContact: String
+        val rawMsg: String
+        when {
+            m1 != null -> {
+                rawContact = m1.groupValues[1]
+                rawMsg = m1.groupValues[2]
+            }
+            m2 != null -> {
+                rawContact = m2.groupValues[1]
+                rawMsg = m2.groupValues[2]
+            }
+            m3 != null -> {
+                rawContact = m3.groupValues[1]
+                rawMsg = m3.groupValues[2]
+            }
+            else -> {
+                val stripped = cleanedBody
+                    .replace(
+                        Regex("(?<![\\p{L}\\p{M}])(?:व्हाट्सएप|व्हाट्सऐप|वाट्सएप|वॉट्सएप|whatsapp|पर|पे|को|मैसेज|मेसेज|संदेश|याद|दिलाना|दिलाओ|दिला\\s*दो|करो|कर\\s*दो|भेजो|भेज\\s*दो|remind|message|msg|send)(?![\\p{L}\\p{M}])", RegexOption.IGNORE_CASE),
+                        " ",
+                    )
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+                return cleanContactName(stripped) to ""
+            }
+        }
+
+        val contact = cleanContactName(rawContact)
+        val cleanedInstruction = rawMsg
+            .replace(
+                Regex("""^(?:कि|ki|that|:|-|\s)+""", RegexOption.IGNORE_CASE),
+                "",
+            )
+            .replace(
+                Regex(
+                    """(?<![\p{L}\p{M}])(?:व्हाट्सएप|व्हाट्सऐप|वाट्सएप|वॉट्सएप|whatsapp)\s*(?:पर|पे|में|par|pe|on)?(?![\p{L}\p{M}])""",
+                    RegexOption.IGNORE_CASE,
+                ),
+                " ",
+            )
+            .replace(
+                Regex(
+                    """(?:\s+(?:का|की|के))?\s*(?:मैसेज|मेसेज|संदेश|message|msg)?\s*(?:याद\s*दिला(?:ना|ओ|दो|देना)|रिमाइंड(?:र)?|remind|कर\s*(?:दो|देना|ना)|करो|कर\s*दीजिए|भेज\s*(?:दो|देना|ना)|भेजो|लिख\s*(?:दो|देना)|लिखो|सेंड\s*(?:करो|कर\s*दो)|send|karo|kar\s*do|bhejo|bhej\s*do)+$""",
+                    RegexOption.IGNORE_CASE,
+                ),
+                "",
+            )
+            .replace(Regex("^(?:मैसेज|मेसेज|संदेश|message|msg|याद\\s*दिलाना|याद|कि|ki|:|-|\\s)+", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+        val composedMsg = if (cleanedInstruction.isNotBlank()) {
+            if (LocalCommandParser.looksLikeCommandStyleMessage(cleanedInstruction) ||
+                cleanedInstruction.endsWith("खाने") ||
+                cleanedInstruction.endsWith("चलने") ||
+                cleanedInstruction.endsWith("लेने") ||
+                cleanedInstruction.endsWith("पीने")
+            ) {
+                LocalCommandParser.composeNaturalMessageLocal(contact, cleanedInstruction)
+            } else {
+                cleanedInstruction
+            }
+        } else {
+            ""
+        }
+
+        return contact to composedMsg
+    }
+
+    private fun cleanContactName(raw: String): String {
+        return raw
+            .replace(
+                Regex(
+                    """(?<![\p{L}\p{M}])(?:हे\s+दक्ष|दक्ष|प्लीज|प्लीज़|कृपया|जरा|मेरे\s+लिए|को|कॉल|फ़ोन|फोन|लगा\s*देना|लगा\s*दो|लगाना|लगाओ|कर\s*देना|कर\s*दो|करना|करो|कर\s*दीजिए|मिला\s*दो|मिलाना|मिलाओ|एक|hey\s+daksh|daksh|please|for\s+me|call|dial|phone|ring|karo|kar\s*do|kar\s*dena|lagao|laga\s*do|ko)(?![\p{L}\p{M}])""",
+                    RegexOption.IGNORE_CASE,
+                ),
+                " ",
+            )
+            .replace(Regex("[.,!?;:'\"|।]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
     }
 
     fun canScheduleExact(context: Context): Boolean {
@@ -256,7 +513,7 @@ object ScheduledActionManager {
                 action = null,
                 exactUsed = false,
                 needsExactPermission = false,
-                replyHi = "$safeTitle, सुरक्षा कारणों से UPI, बैंकिंग, PIN या OTP से जुड़ा कोई काम शेड्यूल नहीं कर सकता।",
+                replyHi = "$safeTitle, सुरक्षा कारणों से UPI, बैंकिंग, PIN, OTP या फोटो/वीडियो डिलीट से जुड़ा कोई काम शेड्यूल नहीं कर सकता।",
             )
         }
 
@@ -267,6 +524,8 @@ object ScheduledActionManager {
             displayLabel = parsed.displayLabel,
             triggerAtMillis = parsed.triggerAtMillis,
             originalCommand = parsed.originalCommand,
+            contactName = parsed.contactName,
+            messageBody = parsed.messageBody,
         )
         val exactUsed = registerAlarm(context, action)
         val needsPerm = !exactUsed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
@@ -302,7 +561,9 @@ object ScheduledActionManager {
     fun cancel(context: Context, actionId: Long) {
         val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
         am?.cancel(buildFirePendingIntent(context, actionId))
-        ScheduledActionStore.markStatus(context, actionId, ScheduledActionStore.STATUS_CANCELLED)
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        runCatching { nm?.cancel(44_000 + (actionId % 10_000).toInt()) }
+        ScheduledActionStore.deleteById(context, actionId)
     }
 
     fun rescheduleAllPending(context: Context) {
@@ -310,7 +571,6 @@ object ScheduledActionManager {
         val pending = ScheduledActionStore.getPendingActions(context)
         for (action in pending) {
             if (action.triggerAtMillis <= now) {
-                // Already passed while device was off — notify immediately via receiver
                 val immediate = Intent(context, ScheduledActionReceiver::class.java).apply {
                     this.action = ACTION_FIRE_SCHEDULED
                     putExtra(EXTRA_ACTION_ID, action.id)
@@ -322,8 +582,13 @@ object ScheduledActionManager {
         }
     }
 
-    fun buildTargetIntent(context: Context, action: ScheduledAction): Intent {
+    /**
+     * Resolves an exact pre-filled Intent for a fired scheduled action.
+     * Must be called off Main thread because ContactsContract lookup may query SQLite.
+     */
+    fun resolveTargetIntent(context: Context, action: ScheduledAction): ResolvedScheduledIntent {
         val pm = context.packageManager
+        val contactQuery = action.contactName.ifBlank { action.target }.trim()
         return when (action.type) {
             ScheduledActionType.YOUTUBE_PLAY -> {
                 val ytSearch = Intent(Intent.ACTION_SEARCH).apply {
@@ -331,7 +596,7 @@ object ScheduledActionManager {
                     putExtra("query", action.target)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-                if (ytSearch.resolveActivity(pm) != null) {
+                val intent = if (ytSearch.resolveActivity(pm) != null) {
                     ytSearch
                 } else {
                     val mediaPlay = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
@@ -340,20 +605,189 @@ object ScheduledActionManager {
                     }
                     if (mediaPlay.resolveActivity(pm) != null) mediaPlay else defaultAppIntent(context)
                 }
+                ResolvedScheduledIntent(
+                    intent = intent,
+                    buttonLabelHi = action.type.buttonLabelHi,
+                    notificationText = action.displayLabel,
+                    canAutoLaunch = true,
+                )
             }
+
             ScheduledActionType.CALL_CONTACT -> {
-                Intent(Intent.ACTION_DIAL).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                val phoneResolution = resolvePhoneForContact(context, contactQuery)
+                if (phoneResolution.phone != null) {
+                    val telUri = Uri.parse("tel:${Uri.encode(phoneResolution.phone)}")
+                    val dialIntent = Intent(Intent.ACTION_DIAL, telUri).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    ResolvedScheduledIntent(
+                        intent = dialIntent,
+                        buttonLabelHi = "कॉल करें (${phoneResolution.displayName})",
+                        notificationText = "${phoneResolution.displayName} (${phoneResolution.phone}) को कॉल करने के लिए टैप करें।",
+                        canAutoLaunch = true,
+                    )
+                } else {
+                    val errText = if (!phoneResolution.hasContactsPerm) {
+                        "$contactQuery का नंबर निकालने के लिए READ_CONTACTS अनुमति चालू करें।"
+                    } else {
+                        "कॉन्टैक्ट्स में \"$contactQuery\" का नंबर नहीं मिला।"
+                    }
+                    ResolvedScheduledIntent(
+                        intent = defaultAppIntent(context),
+                        buttonLabelHi = "Daksh खोलें",
+                        notificationText = errText,
+                        canAutoLaunch = false,
+                    )
                 }
             }
-            ScheduledActionType.WHATSAPP_VIDEO_CALL,
-            ScheduledActionType.WHATSAPP_MESSAGE_REMINDER,
-            -> {
-                pm.getLaunchIntentForPackage(WHATSAPP_PACKAGE)?.apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                } ?: defaultAppIntent(context)
+
+            ScheduledActionType.WHATSAPP_MESSAGE_REMINDER -> {
+                val waPkg = findInstalledWhatsAppPackage(pm)
+                val phoneResolution = resolvePhoneForContact(context, contactQuery)
+                val msg = action.messageBody.trim()
+                val waDigits = phoneResolution.phone?.let { normalizeIndianWhatsAppDigits(it) }.orEmpty()
+
+                if (waPkg != null && waDigits.length >= 7) {
+                    val waUri = Uri.parse(
+                        "https://api.whatsapp.com/send?phone=$waDigits&text=${Uri.encode(msg)}",
+                    )
+                    val waIntent = Intent(Intent.ACTION_VIEW, waUri).apply {
+                        setPackage(waPkg)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    val confirmOn = UserPrefs.isWhatsAppConfirmBeforeSend(context)
+                    val note = if (msg.isNotBlank()) {
+                        if (confirmOn) {
+                            "${phoneResolution.displayName} के लिए मैसेज तैयार है (जांचकर Send दबाएं): \"$msg\""
+                        } else {
+                            "${phoneResolution.displayName} के लिए तैयार मैसेज: \"$msg\""
+                        }
+                    } else {
+                        "${phoneResolution.displayName} की WhatsApp चैट खोलने के लिए टैप करें।"
+                    }
+                    ResolvedScheduledIntent(
+                        intent = waIntent,
+                        buttonLabelHi = "WhatsApp में खोलें",
+                        notificationText = note,
+                        canAutoLaunch = true,
+                    )
+                } else if (waPkg != null && msg.isNotBlank()) {
+                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_TEXT, msg)
+                        setPackage(waPkg)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    val missingHint = if (!phoneResolution.hasContactsPerm) {
+                        "$contactQuery की चैट चुनने के लिए WhatsApp खोलें — मैसेज पहले से भरा है: \"$msg\""
+                    } else {
+                        "\"$contactQuery\" का नंबर नहीं मिला; WhatsApp में कॉन्टैक्ट चुनकर मैसेज भेजें: \"$msg\""
+                    }
+                    ResolvedScheduledIntent(
+                        intent = sendIntent,
+                        buttonLabelHi = "WhatsApp में चुनें",
+                        notificationText = missingHint,
+                        canAutoLaunch = false,
+                    )
+                } else {
+                    val fallback = waPkg?.let { pm.getLaunchIntentForPackage(it) }?.apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    } ?: defaultAppIntent(context)
+                    val note = if (waPkg == null) {
+                        "फ़ोन में WhatsApp इंस्टॉल नहीं है।"
+                    } else {
+                        action.displayLabel
+                    }
+                    ResolvedScheduledIntent(
+                        intent = fallback,
+                        buttonLabelHi = if (waPkg != null) "WhatsApp खोलें" else "Daksh खोलें",
+                        notificationText = note,
+                        canAutoLaunch = false,
+                    )
+                }
             }
-            ScheduledActionType.REMINDER -> defaultAppIntent(context)
+
+            ScheduledActionType.WHATSAPP_VIDEO_CALL -> {
+                val waPkg = findInstalledWhatsAppPackage(pm)
+                val phoneResolution = resolvePhoneForContact(context, contactQuery)
+                val waDigits = phoneResolution.phone?.let { normalizeIndianWhatsAppDigits(it) }.orEmpty()
+                val intent = when {
+                    waPkg != null && waDigits.length >= 7 -> {
+                        Intent(
+                            Intent.ACTION_VIEW,
+                            Uri.parse("https://api.whatsapp.com/send?phone=$waDigits"),
+                        ).apply {
+                            setPackage(waPkg)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                    }
+                    waPkg != null -> pm.getLaunchIntentForPackage(waPkg)?.apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    } ?: defaultAppIntent(context)
+                    else -> defaultAppIntent(context)
+                }
+                ResolvedScheduledIntent(
+                    intent = intent,
+                    buttonLabelHi = if (waPkg != null) "WhatsApp खोलें" else "Daksh खोलें",
+                    notificationText = action.displayLabel,
+                    canAutoLaunch = waPkg != null,
+                )
+            }
+
+            ScheduledActionType.REMINDER -> ResolvedScheduledIntent(
+                intent = defaultAppIntent(context),
+                buttonLabelHi = action.type.buttonLabelHi,
+                notificationText = action.displayLabel,
+                canAutoLaunch = false,
+            )
+        }
+    }
+
+    fun buildTargetIntent(context: Context, action: ScheduledAction): Intent =
+        resolveTargetIntent(context, action).intent
+
+    private data class PhoneResolution(
+        val displayName: String,
+        val phone: String?,
+        val hasContactsPerm: Boolean,
+    )
+
+    private fun resolvePhoneForContact(context: Context, contactQuery: String): PhoneResolution {
+        if (contactQuery.isBlank()) {
+            return PhoneResolution(contactQuery, null, ContactMatcher.hasReadContactsPermission(context))
+        }
+        val directDigits = PendingTaskManager.extractPhoneDigits(contactQuery)
+        val cleanedNum = contactQuery.replace(Regex("[\\s\\-()]"), "")
+        if (directDigits != null) {
+            return PhoneResolution(contactQuery, directDigits, true)
+        }
+        if (cleanedNum.matches(Regex("^\\+?\\d{3,15}$"))) {
+            return PhoneResolution(contactQuery, cleanedNum, true)
+        }
+        val hasPerm = ContactMatcher.hasReadContactsPermission(context)
+        if (!hasPerm) {
+            return PhoneResolution(contactQuery, null, false)
+        }
+        val match = ContactMatcher.findBestMatch(context, contactQuery, forceRefreshIfMiss = true)
+        return if (match != null && match.number.isNotBlank()) {
+            PhoneResolution(match.displayName, match.number, true)
+        } else {
+            PhoneResolution(contactQuery, null, true)
+        }
+    }
+
+    private fun findInstalledWhatsAppPackage(pm: PackageManager): String? {
+        if (pm.getLaunchIntentForPackage(WHATSAPP_PACKAGE) != null) return WHATSAPP_PACKAGE
+        if (pm.getLaunchIntentForPackage(WHATSAPP_BUSINESS_PACKAGE) != null) return WHATSAPP_BUSINESS_PACKAGE
+        return null
+    }
+
+    private fun normalizeIndianWhatsAppDigits(raw: String): String {
+        val digits = raw.filter { it.isDigit() }
+        return when {
+            digits.length == 10 -> "91$digits"
+            digits.length == 11 && digits.startsWith("0") -> "91${digits.drop(1)}"
+            else -> digits
         }
     }
 

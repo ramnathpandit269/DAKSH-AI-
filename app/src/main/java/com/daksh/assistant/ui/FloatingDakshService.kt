@@ -60,6 +60,7 @@ import com.daksh.assistant.device.DeviceStatsReader
 import com.daksh.assistant.memory.TaskMemoryStore
 import com.daksh.assistant.memory.WorkflowMemoryStore
 import com.daksh.assistant.notifications.DakshNotificationListener
+import com.daksh.assistant.notifications.NotificationRadarService
 import com.daksh.assistant.notifications.NotificationRadarStore
 import com.daksh.assistant.notifications.PersonalNotificationAnnouncer
 import com.daksh.assistant.scheduler.ScheduledActionManager
@@ -127,6 +128,9 @@ class FloatingDakshService : Service() {
     private var orbWakeBurstJob: Job? = null
     private var notificationAnnouncer: PersonalNotificationAnnouncer? = null
     private val personalMessageListener = DakshNotificationListener.PersonalMessageListener { record ->
+        notificationAnnouncer?.onNewPersonalMessage(record)
+    }
+    private val radarMessageListener = NotificationRadarService.PersonalMessageListener { record ->
         notificationAnnouncer?.onNewPersonalMessage(record)
     }
     private var longPressTriggered = false
@@ -212,6 +216,7 @@ class FloatingDakshService : Service() {
             },
         )
         DakshNotificationListener.addListener(personalMessageListener)
+        NotificationRadarService.addListener(radarMessageListener)
 
         PersonaRegistry.init(this)
         ToolPreferences.init(this)
@@ -1224,6 +1229,25 @@ class FloatingDakshService : Service() {
                     }
                 }
 
+                // Strict upfront safety boundary (0 API calls, never open Gallery/Files/UPI for PIN/OTP/delete)
+                if (transcript.isNotBlank()) {
+                    DakshAccessibilityService.isUnsafeUserGoal(transcript)?.let { unsafeKind ->
+                        isFollowUpSessionActive = false
+                        activeAskJob?.cancel()
+                        activeAskJob = null
+                        taskLoop.stopTask()
+                        DakshAccessibilityService.instance?.cancelPendingActions()
+                        voiceEngine.stopAndResetAudioBuffer()
+                        val refusal = DakshAccessibilityService.safetyRefusalMessageHi(
+                            unsafeKind,
+                            UserPrefs.getUserTitle(this@FloatingDakshService),
+                        )
+                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, refusal)
+                        finishOverlayActionSpeech(refusal, keepFollowUp = false)
+                        return@startListening
+                    }
+                }
+
                 // Layer 0.5 (0 API calls): direct native device stats reader (never launch Settings app to read info)
                 if (transcript.isNotBlank()) {
                     val statType = DeviceStatsReader.classify(transcript)
@@ -1269,7 +1293,28 @@ class FloatingDakshService : Service() {
                         return@startListening
                     }
 
-                    // Layer 0.7 (0 API calls): BAL-Safe Scheduled Action Queue
+                    // Layer 0.7 (0 API calls): BAL-Safe Scheduled Action Queue & Cancellation
+                    if (ScheduledActionManager.isCancelCommand(transcript)) {
+                        isFollowUpSessionActive = false
+                        activeAskJob?.cancel()
+                        activeAskJob = null
+                        taskLoop.stopTask()
+                        DakshAccessibilityService.instance?.cancelPendingActions()
+                        voiceEngine.stopAndResetAudioBuffer()
+                        serviceScope.launch {
+                            val cancelResult = withContext(Dispatchers.IO) {
+                                ScheduledActionManager.cancelMatching(
+                                    context = this@FloatingDakshService,
+                                    rawInput = transcript,
+                                    userTitle = UserPrefs.getUserTitle(this@FloatingDakshService),
+                                )
+                            }
+                            taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, cancelResult.replyHi)
+                            finishOverlayActionSpeech(cancelResult.replyHi, keepFollowUp = false)
+                        }
+                        return@startListening
+                    }
+
                     val parsedSchedule = ScheduledActionManager.parse(transcript)
                     if (parsedSchedule != null) {
                         isFollowUpSessionActive = false
@@ -1370,10 +1415,29 @@ class FloatingDakshService : Service() {
                     if (isToolEnabled(DakshTool.YOUTUBE_CONTROL)) {
                         val ytCmd = LocalCommandParser.parseFastYouTubeSearchOnly(transcript)
                         if (ytCmd != null) {
-                            collapseToBubble(keepGlow = true)
-                            val exec = IntentActionRouter.execute(this@FloatingDakshService, ytCmd.action, transcript)
-                            taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, exec)
-                            finishOverlayActionSpeech(exec, keepFollowUp = true)
+                            val askAfterSearch = ytCmd.action.target.contains(LocalCommandParser.YOUTUBE_ASK_MARKER)
+                            if (!askAfterSearch) {
+                                isFollowUpSessionActive = false
+                                voiceEngine.stopListening()
+                            }
+                            collapseToBubble(keepGlow = askAfterSearch)
+                            val execResult = IntentActionRouter.executeWithCallback(
+                                context = this@FloatingDakshService,
+                                action = ytCmd.action,
+                                userPrompt = transcript,
+                                onAsyncReply = { asyncReply ->
+                                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, asyncReply)
+                                    finishOverlayActionSpeech(asyncReply, keepFollowUp = askAfterSearch)
+                                },
+                            )
+                            if (execResult.awaitingAsyncReply) {
+                                if (execResult.reply.isNotBlank()) {
+                                    voiceEngine.speakNarration(execResult.reply)
+                                }
+                                return@startListening
+                            }
+                            taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, execResult.reply)
+                            finishOverlayActionSpeech(execResult.reply, keepFollowUp = askAfterSearch)
                             return@startListening
                         }
                     }
@@ -1559,21 +1623,25 @@ class FloatingDakshService : Service() {
                                     replyToolDisabledOverlay(DakshTool.YOUTUBE_CONTROL)
                                     return@launch
                                 }
-                                // Immediately stop mic loop when YouTube / media starts playing
-                                isFollowUpSessionActive = false
-                                voiceEngine.stopListening()
+                                val parsedYt = com.daksh.assistant.actions.QueryCleaner.parseYouTubeCommand(transcript)
+                                val askAfterSearch = parsedYt.askAfterSearch
+                                if (!askAfterSearch) {
+                                    // Immediately stop mic loop when YouTube / media starts playing
+                                    isFollowUpSessionActive = false
+                                    voiceEngine.stopListening()
+                                }
                                 val execResult = IntentActionRouter.executeYouTubeFromAi(
                                     context = this@FloatingDakshService,
                                     query = decision.query.ifBlank { transcript },
-                                    autoplay = decision.autoplay,
-                                    dynamicSay = decision.say,
+                                    autoplay = decision.autoplay && !askAfterSearch,
+                                    dynamicSay = if (askAfterSearch) com.daksh.assistant.actions.QueryCleaner.SEARCH_FOLLOW_UP_HI else decision.say,
                                     userPrompt = transcript,
                                     onAsyncReply = { asyncReply ->
                                         taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, asyncReply)
-                                        finishOverlayActionSpeech(asyncReply, keepFollowUp = false)
+                                        finishOverlayActionSpeech(asyncReply, keepFollowUp = askAfterSearch)
                                     },
                                 )
-                                collapseToBubble(keepGlow = false)
+                                collapseToBubble(keepGlow = askAfterSearch)
                                 if (execResult.awaitingAsyncReply) {
                                     if (execResult.reply.isNotBlank()) {
                                         voiceEngine.speakNarration(execResult.reply)
@@ -1581,7 +1649,7 @@ class FloatingDakshService : Service() {
                                     return@launch
                                 }
                                 taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, execResult.reply)
-                                finishOverlayActionSpeech(execResult.reply, keepFollowUp = false)
+                                finishOverlayActionSpeech(execResult.reply, keepFollowUp = askAfterSearch)
                             }
 
                             "open_app" -> {
@@ -2051,10 +2119,11 @@ class FloatingDakshService : Service() {
                 return
             }
 
-            val isMediaAction = localCmd.action.action == LocalCommandParser.ACTION_YOUTUBE_SEARCH
-            val keepFollowUp = !isMediaAction && IntentActionRouter.isFollowUpEligibleAction(localCmd.action.action)
+            val isYouTubeAutoPlayAction = localCmd.action.action == LocalCommandParser.ACTION_YOUTUBE_SEARCH &&
+                !localCmd.action.target.contains(LocalCommandParser.YOUTUBE_ASK_MARKER)
+            val keepFollowUp = !isYouTubeAutoPlayAction && IntentActionRouter.isFollowUpEligibleAction(localCmd.action.action)
             if (keepFollowUp || localCmd.shouldMinimize) {
-                collapseToBubble(keepGlow = !isMediaAction)
+                collapseToBubble(keepGlow = !isYouTubeAutoPlayAction)
             } else {
                 mainHandler.post { if (isOrbExpanded) orbView?.setMode(OrbMode.SPEAKING) }
             }
@@ -2634,6 +2703,7 @@ class FloatingDakshService : Service() {
             activeInstance = null
         }
         DakshNotificationListener.removeListener(personalMessageListener)
+        NotificationRadarService.removeListener(radarMessageListener)
         notificationAnnouncer?.cancel()
         notificationAnnouncer = null
         isFollowUpSessionActive = false

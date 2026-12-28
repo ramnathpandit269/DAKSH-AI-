@@ -2,17 +2,22 @@ package com.daksh.assistant.device
 
 import android.app.ActivityManager
 import android.app.AppOpsManager
+import android.app.NotificationManager
 import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
 import android.os.StatFs
 import android.provider.Settings
@@ -21,6 +26,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.Calendar
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 enum class StatQueryType {
     SCREEN_TIME,
@@ -31,6 +40,16 @@ enum class StatQueryType {
     VOLUME_RINGER,
     NETWORK,
     BRIGHTNESS,
+    DEVICE_INFO,
+    TORCH_ON,
+    TORCH_OFF,
+    TORCH_TOGGLE,
+    VOLUME_UP,
+    VOLUME_DOWN,
+    VOLUME_MAX,
+    VOLUME_SILENT,
+    VOLUME_PANEL,
+    CONNECTIVITY_PANEL,
 }
 
 data class DeviceStatReply(
@@ -40,24 +59,122 @@ data class DeviceStatReply(
 )
 
 /**
- * Direct native Android device-stats reader (0 API calls, 0 screenshots).
- * NEVER launches com.android.settings to inspect information.
+ * Direct native Android device-stats reader, hardware identity/specs inspector,
+ * and zero-search Quick Settings controller (0 API calls, 0 screenshots).
+ * NEVER launches com.android.settings main app or types in its search bar to read info
+ * or toggle quick settings.
  */
 object DeviceStatsReader {
 
+    private enum class VolumeAction {
+        UP,
+        DOWN,
+        MAX,
+        SILENT,
+    }
+
     private val _usageAccessNeededFlow = MutableStateFlow(false)
     val usageAccessNeededFlow: StateFlow<Boolean> = _usageAccessNeededFlow.asStateFlow()
+
+    private val torchStateMap = ConcurrentHashMap<String, Boolean>()
+    private val torchCallbackRegistered = AtomicBoolean(false)
+    @Volatile
+    private var lastKnownTorchOn = false
 
     fun setUsageAccessNeeded(needed: Boolean) {
         _usageAccessNeededFlow.value = needed
     }
 
     private val ACTION_OVERRIDE_REGEX = Regex(
-        "(बढ़ाओ|बढ़ा दो|बढ़ा|कम करो|कम कर दो|फुल करो|म्यूट करो|बंद करो|चालू करो|ऑन करो|ऑफ करो|खोलो|खोल दो|सेटिंग्स|" +
-            "badhao|badha do|kam karo|full karo|mute karo|band karo|chalu karo|on karo|off karo|kholo|open|turn on|turn off|increase|decrease|set volume|set brightness|brightness up|brightness down|volume up|volume down)",
+        "(बढ़ाओ|बढ़ा दो|बढ़ा|कम करो|कम कर दो|फुल करो|म्यूट करो|साइलेंट करो|बंद करो|चालू करो|ऑन करो|ऑफ करो|खोलो|खोल दो|सेटिंग्स|" +
+            "badhao|badha do|kam karo|full karo|mute karo|silent karo|band karo|chalu karo|on karo|off karo|kholo|open|turn on|turn off|increase|decrease|set volume|set brightness|brightness up|brightness down|volume up|volume down)",
         RegexOption.IGNORE_CASE,
     )
 
+    private val EXTERNAL_SHOPPING_COMPARE_REGEX = Regex(
+        "(कीमत|price|खरीद|buy|तुलना|compare|review|रिव्यू|launch|लॉन्च|iphone|आईफोन|ipad|laptop|लैपटॉप|नया\\s*फोन|new\\s*phone)",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val STATUS_QUESTION_TAIL_REGEX = Regex(
+        "(है\\s*क्या|क्या\\s*है|कितना\\s*है|कितनी\\s*है|स्टेटस|status|hai\\s*kya|kya\\s*hai|kitna|kitni|check|बताओ|batao|क्यों\\s*नहीं|why)",
+        RegexOption.IGNORE_CASE,
+    )
+
+    // --- Quick Settings Controls (Part 2) ---
+    private val TORCH_MENTION_REGEX = Regex(
+        "(टॉर्च|फ्लैशलाइट|फ्लैश\\s*लाइट|torch|flashlight|flash\\s*light)",
+        RegexOption.IGNORE_CASE,
+    )
+    private val TORCH_TOGGLE_REGEX = Regex(
+        "(चालू\\s*(?:या|अथवा|/)\\s*बंद|ऑन\\s*(?:या|अथवा|/)\\s*ऑफ|टॉगल|on\\s*(?:or|/)\\s*off|toggle)",
+        RegexOption.IGNORE_CASE,
+    )
+    private val TORCH_OFF_REGEX = Regex(
+        "(बंद|ऑफ|बुझा|बुझाओ|off|band|bujhao|bujha|stop|disable)",
+        RegexOption.IGNORE_CASE,
+    )
+    private val TORCH_ON_REGEX = Regex(
+        "(चालू|ऑन|जलाओ|जला|लगाओ|खोलो|on|chalu|jalao|jala|start|enable)",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val VOLUME_WORD_REGEX = Regex(
+        "(वॉल्यूम|आवाज़|आवाज|साउंड|volume|sound|awaz)",
+        RegexOption.IGNORE_CASE,
+    )
+    private val VOLUME_PANEL_REGEX = Regex(
+        "((?:वॉल्यूम|आवाज़|आवाज|volume).*(?:पैनल|स्लाइडर|सेटिंग|panel|slider|settings).*(?:खोल|दिखा|open|show)|(?:पैनल|panel).*(?:वॉल्यूम|volume))",
+        RegexOption.IGNORE_CASE,
+    )
+    private val VOLUME_MAX_REGEX = Regex(
+        "(फुल|मैक्स|अधिकतम|पूरी|पूरा|max|full|maximum|100)",
+        RegexOption.IGNORE_CASE,
+    )
+    private val VOLUME_UP_REGEX = Regex(
+        "(बढ़ा|तेज|तेज़|ज्यादा|ज़्यादा|ऊपर|अप|बड़ा|up|badha|badhao|increase|raise|high|tez|zyada)",
+        RegexOption.IGNORE_CASE,
+    )
+    private val VOLUME_DOWN_REGEX = Regex(
+        "(कम|धीमी|धीमा|नीचे|डाउन|घटा|down|kam|decrease|lower|low|dheema|dheemi|ghata)",
+        RegexOption.IGNORE_CASE,
+    )
+    private val SILENT_ACTION_REGEX = Regex(
+        "((?:साइलेंट|म्यूट|silent|silence|mute).*(?:करो|कर\\s*दो|कर\\s*दे|लगा|डाल|बंद|मोड\\s*(?:चालू|ऑन|लगा)|karo|kar\\s*do|kar\\s*de|enable|turn\\s*on|put)|" +
+            "(?:फोन|फ़ोन|मोबाइल|वॉल्यूम|आवाज़|आवाज|रिंगर|phone|mobile|volume|ringer)\\s*(?:को\\s*)?(?:साइलेंट|म्यूट|silent|mute))",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val CONNECTIVITY_TARGET_REGEX = Regex(
+        "(वाईफाई|वाई-फाई|वाइफाइ|वाइफ़ाई|वाई\\s*फाई|wifi|wi-fi|wi\\s*fi|" +
+            "मोबाइल\\s*डेटा|mobile\\s*data|cellular\\s*data|" +
+            "हॉटस्पॉट|hotspot|tether|" +
+            "इंटरनेट\\s*(?:चालू|बंद|ऑन|ऑफ|पैनल|सेटिंग)|internet\\s*(?:on|off|panel|toggle|chalu|band))",
+        RegexOption.IGNORE_CASE,
+    )
+    private val CONNECTIVITY_ACTION_REGEX = Regex(
+        "(चालू|बंद|ऑन|ऑफ|खोल|कनेक्ट|डिस्कनेक्ट|पैनल|on|off|chalu|band|open|toggle|enable|disable|connect|panel)",
+        RegexOption.IGNORE_CASE,
+    )
+
+    // --- Phone Identity & Specs (Part 1) ---
+    private val DEVICE_INFO_REGEX = Regex(
+        "(मेरा\\s*(?:फोन|फ़ोन|मोबाइल|डिवाइस)\\s*कौन\\s*सा\\s*है|" +
+            "कौन\\s*सा\\s*(?:फोन|फ़ोन|मोबाइल|डिवाइस)\\s*है|" +
+            "यह\\s*कौन\\s*सा\\s*(?:फोन|फ़ोन|मोबाइल)\\s*है|" +
+            "(?:फोन|फ़ोन|मोबाइल|डिवाइस|phone|mobile|device)\\s*(?:का|के|की)?\\s*(?:नाम|मॉडल|ब्रांड|वर्ज़न|वर्जन|स्पेक्स|स्पेसिफिकेशन|प्रोसेसर|चिपसेट|जानकारी|डिटेल|model|brand|name|version|specs?|processor|chipset|hardware|details?|info)|" +
+            "मॉडल\\s*(?:नंबर|क्या\\s*है|कौन\\s*सा|बताओ|बता)|" +
+            "ब्रांड\\s*(?:क्या\\s*है|कौन\\s*सा|बताओ|बता)|" +
+            "(?:android|एंड्रॉयड|एंड्रॉइड)\\s*(?:वर्ज़न|वर्जन|version)|" +
+            "(?:प्रोसेसर|चिपसेट|स्पेक्स|स्पेसिफिकेशन|processor|chipset|soc|specs?)\\s*(?:क्या|कौन|बताओ|बता|दिखाओ)|" +
+            "(?:मेरे|इस)\\s*(?:फोन|फ़ोन|मोबाइल)\\s*(?:के|का|की)\\s*(?:स्पेक्स|स्पेसिफिकेशन|प्रोसेसर|मॉडल|ब्रांड|नाम)|" +
+            "mere\\s*(?:phone|mobile)\\s*(?:ka\\s*naam|kaun\\s*sa|model|brand|specs)|" +
+            "mera\\s*(?:phone|mobile)\\s*kaun\\s*sa\\s*hai|" +
+            "phone\\s*ka\\s*naam|model\\s*number|brand\\s*kya\\s*hai|device\\s*name|about\\s*phone)",
+        RegexOption.IGNORE_CASE,
+    )
+
+    // --- Existing Local System Stats ---
     private val TOP_APPS_REGEX = Regex(
         "(top\\s+apps?|most\\s+used\\s+apps?|सबसे\\s*ज़्यादा.*(?:ऐप|एप|यूज़|यूज|इस्तेमाल|चला)|सबसे\\s*ज्यादा.*(?:ऐप|एप|यूज़|यूज|इस्तेमाल|चला)|कौन\\s*सा\\s*(?:ऐप|एप).*(?:ज़्यादा|ज्यादा|चला)|sabse\\s*zyada.*(?:app|use|chala))",
         RegexOption.IGNORE_CASE,
@@ -79,17 +196,17 @@ object DeviceStatsReader {
     )
 
     private val RAM_REGEX = Regex(
-        "(\\bram\\b|रैम|मेमोरी\\s*कितन|memory\\s*usage|free\\s*ram|available\\s*ram|ram\\s*kitni|kitni\\s*ram)",
+        "(\\bram\\b|रैम|रेम|मेमोरी\\s*कितन|memory\\s*usage|free\\s*ram|available\\s*ram|ram\\s*kitn[ia]|rem\\s*kitn[ia]|kitn[ia]\\s*ram)",
         RegexOption.IGNORE_CASE,
     )
 
     private val VOLUME_RINGER_REGEX = Regex(
-        "(वॉल्यूम\\s*कितन|आवाज़\\s*कितन|आवाज\\s*कितन|volume\\s*level|volume\\s*kitna|ringer\\s*mode|रिंगर|साइलेंट\\s*मोड|silent\\s*mode|mute\\s*hai|म्यूट\\s*है|वाइब्रेट\\s*मोड|vibrate\\s*mode)",
+        "(वॉल्यूम\\s*कितन|आवाज़\\s*कितन|आवाज\\s*कितन|volume\\s*level|volume\\s*kitna|ringer\\s*mode|रिंगर|साइलेंट\\s*मोड.*(?:है|क्या)|silent\\s*mode.*(?:status|hai|on)|mute\\s*hai|म्यूट\\s*है|वाइब्रेट\\s*मोड|vibrate\\s*mode)",
         RegexOption.IGNORE_CASE,
     )
 
     private val NETWORK_REGEX = Regex(
-        "(wi[-\\s]?fi\\s*(?:status|connected|on|hai)|वाईफाई\\s*(?:स्टेटस|चालू|कनेक्ट|है)|नेटवर्क\\s*(?:स्टेटस|कैसा|कौन|है)|network\\s*status|internet\\s*(?:status|chal|on|hai|connected)|मोबाइल\\s*डेटा\\s*(?:चालू|ऑन|है)|data\\s*(?:on\\s*hai|status)|online\\s*hai)",
+        "(wi[-\\s]?fi\\s*(?:status|connected|on|hai)|वाईफाई\\s*(?:स्टेटस|कनेक्ट|है\\s*क्या)|नेटवर्क\\s*(?:स्टेटस|कैसा|कौन|है)|network\\s*status|internet\\s*(?:status|chal|connected)|मोबाइल\\s*डेटा\\s*(?:ऑन\\s*है|चालू\\s*है)|data\\s*(?:on\\s*hai|status)|online\\s*hai)",
         RegexOption.IGNORE_CASE,
     )
 
@@ -101,20 +218,73 @@ object DeviceStatsReader {
     fun classify(rawInput: String): StatQueryType? {
         val clean = rawInput.trim()
         if (clean.isEmpty()) return null
-        // Skip action commands like "वॉल्यूम बढ़ाओ", "वाईफाई सेटिंग्स खोलो", "ब्राइटनेस कम करो"
+        val lower = clean.lowercase(Locale.ROOT)
+
+        // 1. Direct Quick Settings Controls (executed natively without Settings app search)
+        classifyQuickSettingControl(clean, lower)?.let { return it }
+
+        // Skip action commands like "ब्राइटनेस कम करो", "ब्लूटूथ सेटिंग्स खोलो"
         if (ACTION_OVERRIDE_REGEX.containsMatchIn(clean)) return null
 
+        val isExternalShoppingOrCompare = EXTERNAL_SHOPPING_COMPARE_REGEX.containsMatchIn(clean)
+
         return when {
+            !isExternalShoppingOrCompare && DEVICE_INFO_REGEX.containsMatchIn(clean) -> StatQueryType.DEVICE_INFO
             TOP_APPS_REGEX.containsMatchIn(clean) -> StatQueryType.TOP_APPS
             SCREEN_TIME_REGEX.containsMatchIn(clean) -> StatQueryType.SCREEN_TIME
             BATTERY_REGEX.containsMatchIn(clean) -> StatQueryType.BATTERY
-            STORAGE_REGEX.containsMatchIn(clean) -> StatQueryType.STORAGE
-            RAM_REGEX.containsMatchIn(clean) -> StatQueryType.RAM
+            !isExternalShoppingOrCompare && STORAGE_REGEX.containsMatchIn(clean) -> StatQueryType.STORAGE
+            !isExternalShoppingOrCompare && RAM_REGEX.containsMatchIn(clean) -> StatQueryType.RAM
             VOLUME_RINGER_REGEX.containsMatchIn(clean) -> StatQueryType.VOLUME_RINGER
             NETWORK_REGEX.containsMatchIn(clean) -> StatQueryType.NETWORK
             BRIGHTNESS_INFO_REGEX.containsMatchIn(clean) -> StatQueryType.BRIGHTNESS
             else -> null
         }
+    }
+
+    private fun classifyQuickSettingControl(clean: String, lower: String): StatQueryType? {
+        val isTroubleshootingOrQuestion = STATUS_QUESTION_TAIL_REGEX.containsMatchIn(clean) &&
+            !Regex("(करो|कर\\s*दो|खोलो|बढ़ाओ|कम\\s*करो|चालू|बंद|karo|open|turn)").containsMatchIn(clean)
+
+        // Flashlight / Torch
+        if (TORCH_MENTION_REGEX.containsMatchIn(clean) && !isTroubleshootingOrQuestion) {
+            return when {
+                TORCH_TOGGLE_REGEX.containsMatchIn(clean) -> StatQueryType.TORCH_TOGGLE
+                TORCH_OFF_REGEX.containsMatchIn(clean) -> StatQueryType.TORCH_OFF
+                TORCH_ON_REGEX.containsMatchIn(clean) -> StatQueryType.TORCH_ON
+                else -> null
+            }
+        }
+
+        // Compact Volume Panel
+        if (VOLUME_PANEL_REGEX.containsMatchIn(clean)) {
+            return StatQueryType.VOLUME_PANEL
+        }
+
+        // Silent / Mute action (ensure questions like "साइलेंट मोड में है क्या" fall through to VOLUME_RINGER)
+        val isExactSilentToken = lower in setOf("साइलेंट", "म्यूट", "silent", "mute", "साइलेंट मोड", "silent mode")
+        if ((SILENT_ACTION_REGEX.containsMatchIn(clean) || isExactSilentToken) && !STATUS_QUESTION_TAIL_REGEX.containsMatchIn(clean)) {
+            return StatQueryType.VOLUME_SILENT
+        }
+
+        // Volume Up / Down / Max
+        if (VOLUME_WORD_REGEX.containsMatchIn(clean) && !Regex("(कितन|kitn|level|क्या\\s*है|kya\\s*hai)").containsMatchIn(clean)) {
+            when {
+                VOLUME_MAX_REGEX.containsMatchIn(clean) -> return StatQueryType.VOLUME_MAX
+                VOLUME_UP_REGEX.containsMatchIn(clean) -> return StatQueryType.VOLUME_UP
+                VOLUME_DOWN_REGEX.containsMatchIn(clean) -> return StatQueryType.VOLUME_DOWN
+            }
+        }
+
+        // Wi-Fi / Mobile Data / Hotspot -> direct Settings.Panel.ACTION_INTERNET_CONNECTIVITY
+        if (CONNECTIVITY_TARGET_REGEX.containsMatchIn(clean) &&
+            CONNECTIVITY_ACTION_REGEX.containsMatchIn(clean) &&
+            !Regex("(स्टेटस|status|कैसा\\s*है|है\\s*क्या|hai\\s*kya|चल\\s*रहा)").containsMatchIn(clean)
+        ) {
+            return StatQueryType.CONNECTIVITY_PANEL
+        }
+
+        return null
     }
 
     fun hasUsageAccess(context: Context): Boolean {
@@ -168,12 +338,302 @@ object DeviceStatsReader {
                 StatQueryType.VOLUME_RINGER -> DeviceStatReply(type, readVolumeRingerHindi(context, safeTitle))
                 StatQueryType.NETWORK -> DeviceStatReply(type, readNetworkHindi(context, safeTitle))
                 StatQueryType.BRIGHTNESS -> DeviceStatReply(type, readBrightnessHindi(context, safeTitle))
+                StatQueryType.DEVICE_INFO -> DeviceStatReply(type, readDeviceInfoHindi(context, safeTitle))
+                StatQueryType.TORCH_ON -> DeviceStatReply(type, setTorchHindi(context, safeTitle, requestedState = true))
+                StatQueryType.TORCH_OFF -> DeviceStatReply(type, setTorchHindi(context, safeTitle, requestedState = false))
+                StatQueryType.TORCH_TOGGLE -> DeviceStatReply(type, setTorchHindi(context, safeTitle, requestedState = null))
+                StatQueryType.VOLUME_UP -> DeviceStatReply(type, adjustVolumeHindi(context, safeTitle, VolumeAction.UP))
+                StatQueryType.VOLUME_DOWN -> DeviceStatReply(type, adjustVolumeHindi(context, safeTitle, VolumeAction.DOWN))
+                StatQueryType.VOLUME_MAX -> DeviceStatReply(type, adjustVolumeHindi(context, safeTitle, VolumeAction.MAX))
+                StatQueryType.VOLUME_SILENT -> DeviceStatReply(type, adjustVolumeHindi(context, safeTitle, VolumeAction.SILENT))
+                StatQueryType.VOLUME_PANEL -> DeviceStatReply(type, openVolumePanelHindi(context, safeTitle))
+                StatQueryType.CONNECTIVITY_PANEL -> DeviceStatReply(type, openConnectivityPanelHindi(context, safeTitle))
             }
         } catch (_: Throwable) {
             DeviceStatReply(
                 type = type,
-                replyHi = "$safeTitle, अभी डिवाइस की जानकारी नहीं पढ़ पाया। कृपया थोड़ी देर में फिर पूछें।",
+                replyHi = "$safeTitle, अभी डिवाइस की जानकारी या कंट्रोल पूरा नहीं हो सका।",
             )
+        }
+    }
+
+    private fun readDeviceInfoHindi(context: Context, title: String): String {
+        val deviceDisplay = resolveDeviceIdentity(context)
+        val androidRelease = Build.VERSION.RELEASE?.trim().orEmpty().ifBlank { "?" }
+        val chipset = resolveChipset()
+        val ramPair = readRamGbPair(context)
+        val storageTriple = readStorageGbTriple()
+
+        val chipsetPhrase = if (chipset.isNotEmpty()) "$chipset प्रोसेसर, " else ""
+        val specsPart = buildString {
+            append("इसमें ")
+            append(chipsetPhrase)
+            if (ramPair != null) {
+                val (totalRam, freeRam) = ramPair
+                append("कुल $totalRam GB RAM ($freeRam GB खाली)")
+            }
+            if (storageTriple != null) {
+                val (totalStorage, _, freeStorage) = storageTriple
+                if (ramPair != null) append(" और ")
+                append("$totalStorage GB स्टोरेज ($freeStorage GB खाली)")
+            }
+            append(" है।")
+        }
+
+        val sentence1 = "आपका फोन $deviceDisplay (Android $androidRelease, API ${Build.VERSION.SDK_INT}) है।"
+        return if (ramPair != null || storageTriple != null || chipset.isNotEmpty()) {
+            "$sentence1 $specsPart"
+        } else {
+            "$sentence1"
+        }.ifBlank { "$title, डिवाइस की जानकारी उपलब्ध नहीं है।" }
+    }
+
+    private fun resolveDeviceIdentity(context: Context): String {
+        val settingsDeviceName = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) {
+                Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)
+            } else {
+                @Suppress("DEPRECATION")
+                Settings.Global.getString(context.contentResolver, "device_name")
+            }?.trim().orEmpty()
+        }.getOrDefault("")
+
+        val rawBrand = Build.BRAND?.trim().orEmpty()
+            .ifBlank { Build.MANUFACTURER?.trim().orEmpty() }
+        val brandDisplay = formatBrandDisplay(rawBrand)
+        val model = Build.MODEL?.trim().orEmpty()
+
+        val brandAndModel = when {
+            brandDisplay.isBlank() && model.isBlank() -> "Android डिवाइस"
+            brandDisplay.isBlank() -> model
+            model.isBlank() -> brandDisplay
+            model.startsWith(brandDisplay, ignoreCase = true) -> model
+            else -> "$brandDisplay $model"
+        }
+
+        if (settingsDeviceName.isBlank() ||
+            settingsDeviceName.equals("Android", ignoreCase = true) ||
+            settingsDeviceName.equals("unknown", ignoreCase = true)
+        ) {
+            return brandAndModel
+        }
+
+        if (brandDisplay.isNotBlank() &&
+            !settingsDeviceName.contains(brandDisplay, ignoreCase = true) &&
+            !settingsDeviceName.contains("'") &&
+            model.isNotBlank() &&
+            settingsDeviceName.equals(model, ignoreCase = true)
+        ) {
+            return "$brandDisplay $settingsDeviceName"
+        }
+
+        return if (settingsDeviceName.equals(brandAndModel, ignoreCase = true) ||
+            settingsDeviceName.contains(brandAndModel, ignoreCase = true) ||
+            (model.isNotBlank() && settingsDeviceName.contains(model, ignoreCase = true))
+        ) {
+            settingsDeviceName
+        } else {
+            "$settingsDeviceName ($brandAndModel)"
+        }
+    }
+
+    private fun formatBrandDisplay(rawBrand: String): String {
+        val cleaned = rawBrand.trim()
+        if (cleaned.isEmpty()) return ""
+        val upper = cleaned.uppercase(Locale.ROOT)
+        if (upper in setOf("OPPO", "IQOO", "ASUS", "LG", "HTC", "TCL", "ZTE")) {
+            return upper
+        }
+        return cleaned.lowercase(Locale.ROOT).replaceFirstChar {
+            it.titlecase(Locale.ROOT)
+        }
+    }
+
+    private fun resolveChipset(): String {
+        val soc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            Build.SOC_MODEL?.trim().orEmpty()
+        } else {
+            ""
+        }
+        if (soc.isNotBlank() && !soc.equals("unknown", ignoreCase = true)) {
+            return soc
+        }
+        val hw = Build.HARDWARE?.trim().orEmpty()
+        return if (hw.isNotBlank() && !hw.equals("unknown", ignoreCase = true)) {
+            hw
+        } else {
+            ""
+        }
+    }
+
+    private fun setTorchHindi(
+        context: Context,
+        title: String,
+        requestedState: Boolean?,
+    ): String {
+        val camManager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+            ?: return "$title, टॉर्च कंट्रोल इस फ़ोन पर उपलब्ध नहीं है।"
+        ensureTorchCallbackRegistered(camManager)
+        return try {
+            val cameraId = camManager.cameraIdList.firstOrNull { id ->
+                val chars = camManager.getCameraCharacteristics(id)
+                val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                val facing = chars.get(CameraCharacteristics.LENS_FACING)
+                hasFlash && facing == CameraCharacteristics.LENS_FACING_BACK
+            } ?: camManager.cameraIdList.firstOrNull { id ->
+                camManager.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            }
+
+            if (cameraId == null) {
+                return "$title, इस फ़ोन में फ्लैशलाइट नहीं मिली।"
+            }
+
+            val currentOn = torchStateMap[cameraId] ?: lastKnownTorchOn
+            val targetOn = requestedState ?: !currentOn
+            camManager.setTorchMode(cameraId, targetOn)
+            torchStateMap[cameraId] = targetOn
+            lastKnownTorchOn = targetOn
+            if (targetOn) {
+                "जी $title, फ्लैशलाइट चालू कर दी।"
+            } else {
+                "जी $title, फ्लैशलाइट बंद कर दी।"
+            }
+        } catch (_: Throwable) {
+            "$title, अभी फ्लैशलाइट बदली नहीं जा सकी।"
+        }
+    }
+
+    private fun ensureTorchCallbackRegistered(camManager: CameraManager) {
+        if (!torchCallbackRegistered.compareAndSet(false, true)) return
+        try {
+            camManager.registerTorchCallback(
+                object : CameraManager.TorchCallback() {
+                    override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
+                        torchStateMap[cameraId] = enabled
+                        lastKnownTorchOn = enabled
+                    }
+
+                    override fun onTorchModeUnavailable(cameraId: String) {
+                        torchStateMap[cameraId] = false
+                    }
+                },
+                Handler(Looper.getMainLooper()),
+            )
+        } catch (_: Throwable) {
+            torchCallbackRegistered.set(false)
+        }
+    }
+
+    private fun adjustVolumeHindi(
+        context: Context,
+        title: String,
+        action: VolumeAction,
+    ): String {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            ?: return "$title, वॉल्यूम कंट्रोल उपलब्ध नहीं है।"
+        return try {
+            val stream = AudioManager.STREAM_MUSIC
+            when (action) {
+                VolumeAction.UP -> {
+                    am.adjustStreamVolume(stream, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                    val cur = am.getStreamVolume(stream)
+                    val max = am.getStreamMaxVolume(stream).coerceAtLeast(1)
+                    val pct = (cur * 100) / max
+                    "जी $title, वॉल्यूम बढ़ाकर $pct% कर दिया।"
+                }
+                VolumeAction.DOWN -> {
+                    am.adjustStreamVolume(stream, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                    val cur = am.getStreamVolume(stream)
+                    val max = am.getStreamMaxVolume(stream).coerceAtLeast(1)
+                    val pct = (cur * 100) / max
+                    "जी $title, वॉल्यूम कम करके $pct% कर दिया।"
+                }
+                VolumeAction.MAX -> {
+                    val maxVol = am.getStreamMaxVolume(stream)
+                    am.setStreamVolume(stream, maxVol, AudioManager.FLAG_SHOW_UI)
+                    "जी $title, वॉल्यूम फुल कर दिया।"
+                }
+                VolumeAction.SILENT -> setSilentModeHindi(context, am, title)
+            }
+        } catch (_: SecurityException) {
+            openVolumePanelHindi(context, title)
+        } catch (_: Throwable) {
+            "$title, वॉल्यूम बदला नहीं जा सका।"
+        }
+    }
+
+    private fun setSilentModeHindi(
+        context: Context,
+        am: AudioManager,
+        title: String,
+    ): String {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        val hasDndPolicy = nm?.isNotificationPolicyAccessGranted == true
+        if (hasDndPolicy) {
+            am.ringerMode = AudioManager.RINGER_MODE_SILENT
+            return "जी $title, फ़ोन साइलेंट मोड में कर दिया।"
+        }
+        val switchedToVibrate = runCatching {
+            am.ringerMode = AudioManager.RINGER_MODE_VIBRATE
+            am.ringerMode == AudioManager.RINGER_MODE_VIBRATE
+        }.getOrDefault(false)
+        if (switchedToVibrate) {
+            return "जी $title, रिंगर वाइब्रेट पर कर दिया (साइलेंट के लिए DND अनुमति जरूरी होती है)।"
+        }
+        return openVolumePanelHindi(context, title)
+    }
+
+    private fun openVolumePanelHindi(context: Context, title: String): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val panelIntent = Intent(Settings.Panel.ACTION_VOLUME).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (tryStartActivity(context, panelIntent)) {
+                return "जी $title, वॉल्यूम पैनल खोल दिया है।"
+            }
+        }
+        val soundIntent = Intent(Settings.ACTION_SOUND_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return if (tryStartActivity(context, soundIntent)) {
+            "जी $title, साउंड सेटिंग्स खोल दी।"
+        } else {
+            "$title, वॉल्यूम पैनल नहीं खुल सका।"
+        }
+    }
+
+    private fun openConnectivityPanelHindi(context: Context, title: String): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val panelIntent = Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (tryStartActivity(context, panelIntent)) {
+                return "जी $title, इंटरनेट और Wi-Fi/डेटा पैनल खोल दिया है।"
+            }
+        }
+        val wirelessFallback = Intent(Settings.ACTION_WIRELESS_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (tryStartActivity(context, wirelessFallback)) {
+            return "जी $title, नेटवर्क कनेक्टिविटी सेटिंग्स खोल दी।"
+        }
+        val wifiFallback = Intent(Settings.ACTION_WIFI_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return if (tryStartActivity(context, wifiFallback)) {
+            "जी $title, Wi-Fi सेटिंग्स खोल दी।"
+        } else {
+            "$title, कनेक्टिविटी पैनल नहीं खुल सका।"
+        }
+    }
+
+    private fun tryStartActivity(context: Context, intent: Intent): Boolean {
+        return try {
+            context.startActivity(intent)
+            true
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -283,25 +743,65 @@ object DeviceStatsReader {
     }
 
     private fun readStorageHindi(title: String): String {
+        val triple = readStorageGbTriple()
+            ?: return "$title, स्टोरेज जानकारी उपलब्ध नहीं है।"
+        val (totalGb, usedGb, freeGb) = triple
+        return "फ़ोन में $freeGb GB स्टोरेज खाली है ($usedGb GB उपयोग में, कुल $totalGb GB में से)।"
+    }
+
+    private fun readRamHindi(context: Context, title: String): String {
+        val pair = readRamGbPair(context)
+            ?: return "$title, RAM जानकारी उपलब्ध नहीं है।"
+        val (totalGb, freeGb) = pair
+        val deviceDisplay = resolveDeviceIdentity(context)
+        return "आपके $deviceDisplay में कुल $totalGb GB RAM है, जिसमें से अभी $freeGb GB खाली है।"
+    }
+
+    private fun readRamGbPair(context: Context): Pair<String, String>? {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return null
+        val memInfo = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(memInfo)
+        val totalGiB = memInfo.totalMem / BYTES_PER_GIB
+        val freeGiB = memInfo.availMem / BYTES_PER_GIB
+        val totalRounded = snapToMarketingRamTierIfClose(totalGiB)
+        val freeFormatted = formatGbClean(freeGiB)
+        return totalRounded to freeFormatted
+    }
+
+    private fun snapToMarketingRamTierIfClose(rawGiB: Double): String {
+        val standardTiers = listOf(1, 2, 3, 4, 6, 8, 12, 16, 24, 32)
+        for (tier in standardTiers) {
+            if (rawGiB in (tier * 0.82)..(tier * 1.05)) {
+                return tier.toString()
+            }
+        }
+        return formatGbClean(rawGiB)
+    }
+
+    private fun readStorageGbTriple(): Triple<String, String, String>? {
         val stat = StatFs(Environment.getDataDirectory().path)
         val blockSize = stat.blockSizeLong
         val totalBytes = stat.blockCountLong * blockSize
         val freeBytes = stat.availableBlocksLong * blockSize
-        val totalGb = totalBytes / (1024.0 * 1024.0 * 1024.0)
-        val freeGb = freeBytes / (1024.0 * 1024.0 * 1024.0)
-        return "फ़ोन में ${String.format(Locale.US, "%.1f", freeGb)} GB स्टोरेज खाली है, कुल ${String.format(Locale.US, "%.1f", totalGb)} GB में से।"
-            .ifBlank { "$title, स्टोरेज जानकारी उपलब्ध नहीं है।" }
+        if (totalBytes <= 0L) return null
+        val usedBytes = (totalBytes - freeBytes).coerceAtLeast(0L)
+        val totalGiB = totalBytes / BYTES_PER_GIB
+        val usedGiB = usedBytes / BYTES_PER_GIB
+        val freeGiB = freeBytes / BYTES_PER_GIB
+        return Triple(
+            formatGbClean(totalGiB),
+            formatGbClean(usedGiB),
+            formatGbClean(freeGiB),
+        )
     }
 
-    private fun readRamHindi(context: Context, title: String): String {
-        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-            ?: return "$title, RAM जानकारी उपलब्ध नहीं है।"
-        val memInfo = ActivityManager.MemoryInfo()
-        am.getMemoryInfo(memInfo)
-        val totalGb = memInfo.totalMem / (1024.0 * 1024.0 * 1024.0)
-        val freeGb = memInfo.availMem / (1024.0 * 1024.0 * 1024.0)
-        val usedGb = (totalGb - freeGb).coerceAtLeast(0.0)
-        return "अभी ${String.format(Locale.US, "%.1f", freeGb)} GB RAM खाली है (${String.format(Locale.US, "%.1f", usedGb)}/${String.format(Locale.US, "%.1f", totalGb)} GB उपयोग में)।"
+    private fun formatGbClean(gb: Double): String {
+        val rounded = (gb * 10.0).roundToInt() / 10.0
+        return if (abs(rounded - rounded.roundToInt()) < 0.05) {
+            rounded.roundToInt().toString()
+        } else {
+            String.format(Locale.US, "%.1f", rounded)
+        }
     }
 
     private fun readVolumeRingerHindi(context: Context, title: String): String {
@@ -372,4 +872,6 @@ object DeviceStatsReader {
 
     private fun shortPkgName(pkg: String): String =
         pkg.substringAfterLast('.').replaceFirstChar { it.uppercase() }
+
+    private const val BYTES_PER_GIB = 1024.0 * 1024.0 * 1024.0
 }

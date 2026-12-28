@@ -17,6 +17,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 class PersonalNotificationAnnouncer(
     private val context: Context,
@@ -36,21 +38,31 @@ class PersonalNotificationAnnouncer(
         private set
 
     private var activeJob: Job? = null
+    private var listenTimeoutJob: Job? = null
+    private val recentAnnouncementSignatures = ConcurrentHashMap<String, Long>()
 
     fun onNewPersonalMessage(record: PersonalMessageRecord) {
         mainHandler.post {
-            if (!NotificationPrefs.isAutoReadEnabled(appContext)) return@post
+            val isWhatsApp = record.packageName == NotificationRadarStore.PKG_WHATSAPP ||
+                record.packageName == NotificationRadarStore.PKG_WHATSAPP_BUSINESS
+            val shouldSpeak = NotificationPrefs.isAutoReadEnabled(appContext) ||
+                (isWhatsApp && NotificationPrefs.isWhatsAppAutoReplyEnabled(appContext))
+            if (!shouldSpeak) return@post
             if (NotificationReplyHelper.isInPhoneCall(appContext)) return@post
+            if (isDuplicateAnnouncement(record)) return@post
             if (isActive || isHostBusy()) return@post
             if (voiceEngine.isListening.value || voiceEngine.isSpeaking.value) return@post
 
             isActive = true
             activeJob?.cancel()
+            listenTimeoutJob?.cancel()
             activeJob = scope.launch(Dispatchers.Main) {
                 try {
                     delay(ANNOUNCE_DELAY_MS)
+                    val stillShouldSpeak = NotificationPrefs.isAutoReadEnabled(appContext) ||
+                        (isWhatsApp && NotificationPrefs.isWhatsAppAutoReplyEnabled(appContext))
                     if (!isActive ||
-                        !NotificationPrefs.isAutoReadEnabled(appContext) ||
+                        !stillShouldSpeak ||
                         NotificationReplyHelper.isInPhoneCall(appContext) ||
                         isHostBusy() ||
                         voiceEngine.isListening.value ||
@@ -71,11 +83,17 @@ class PersonalNotificationAnnouncer(
                             appContext,
                             Manifest.permission.RECORD_AUDIO,
                         ) == PackageManager.PERMISSION_GRANTED
-                        if (!hasMicPerm ||
-                            !NotificationPrefs.isAutoReadEnabled(appContext) ||
-                            NotificationReplyHelper.isInPhoneCall(appContext)
-                        ) {
+                        val autoReplyOn = isWhatsApp && NotificationPrefs.isWhatsAppAutoReplyEnabled(appContext)
+                        if (NotificationReplyHelper.isInPhoneCall(appContext)) {
                             finishFlow(keepGlow = false)
+                            return@speakFinal
+                        }
+                        if (!hasMicPerm) {
+                            if (autoReplyOn) {
+                                scheduleNoMicAutoReplyFallback(record)
+                            } else {
+                                finishFlow(keepGlow = false)
+                            }
                             return@speakFinal
                         }
                         listenForSingleReply(record)
@@ -89,20 +107,60 @@ class PersonalNotificationAnnouncer(
         }
     }
 
+    private fun scheduleNoMicAutoReplyFallback(record: PersonalMessageRecord) {
+        listenTimeoutJob?.cancel()
+        listenTimeoutJob = scope.launch(Dispatchers.Main) {
+            delay(AUTO_REPLY_LISTEN_TIMEOUT_MS)
+            if (!isActive) return@launch
+            attemptSilentAutoReplyOnTimeout(record)
+        }
+    }
+
     private fun listenForSingleReply(record: PersonalMessageRecord) {
         if (!isActive) return
+        val isWhatsApp = record.packageName == NotificationRadarStore.PKG_WHATSAPP ||
+            record.packageName == NotificationRadarStore.PKG_WHATSAPP_BUSINESS
+        val autoReplyOn = isWhatsApp && NotificationPrefs.isWhatsAppAutoReplyEnabled(appContext)
+        val handledOrCancelled = AtomicBoolean(false)
+        val speechStarted = AtomicBoolean(false)
+
         onGlowChanged(true, 0.16f)
+
+        listenTimeoutJob?.cancel()
+        listenTimeoutJob = scope.launch(Dispatchers.Main) {
+            delay(AUTO_REPLY_LISTEN_TIMEOUT_MS)
+            if (!isActive || speechStarted.get()) return@launch
+            if (!handledOrCancelled.compareAndSet(false, true)) return@launch
+            voiceEngine.stopListening()
+            if (autoReplyOn) {
+                attemptSilentAutoReplyOnTimeout(record)
+            } else {
+                finishFlow(keepGlow = false)
+            }
+        }
+
         voiceEngine.startListening(
             onTranscript = { transcript ->
+                listenTimeoutJob?.cancel()
+                listenTimeoutJob = null
+                if (!handledOrCancelled.compareAndSet(false, true)) return@startListening
                 voiceEngine.stopListening()
                 if (!isActive) return@startListening
+
                 val cleaned = transcript.trim()
-                if (cleaned.isNotEmpty()) {
-                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_USER, cleaned)
+                if (cleaned.isEmpty()) {
+                    if (autoReplyOn) {
+                        attemptSilentAutoReplyOnTimeout(record)
+                    } else {
+                        finishFlow(keepGlow = false)
+                    }
+                    return@startListening
                 }
+
+                taskMemoryStore.logChat(TaskMemoryStore.ROLE_USER, cleaned)
                 when (val decision = NotificationReplyHelper.classifyFollowUpReply(cleaned)) {
                     FollowUpReplyDecision.Stop -> {
-                        // Stop words close mic silently (0 API).
+                        // Explicit stop words ("रहने दो", "मत भेजो", "बंद करो") cancel without auto-reply.
                         finishFlow(keepGlow = false)
                     }
 
@@ -116,15 +174,68 @@ class PersonalNotificationAnnouncer(
                 }
             },
             onError = {
+                listenTimeoutJob?.cancel()
+                listenTimeoutJob = null
+                if (!handledOrCancelled.compareAndSet(false, true)) return@startListening
                 voiceEngine.stopListening()
-                finishFlow(keepGlow = false)
+                if (!isActive) return@startListening
+                if (autoReplyOn && !speechStarted.get()) {
+                    attemptSilentAutoReplyOnTimeout(record)
+                } else {
+                    finishFlow(keepGlow = false)
+                }
             },
             onAmplitude = { amp ->
                 if (isActive) {
                     onGlowChanged(true, amp)
                 }
             },
+            onPartialResult = { partial ->
+                if (partial.isNotBlank() && speechStarted.compareAndSet(false, true)) {
+                    listenTimeoutJob?.cancel()
+                    listenTimeoutJob = null
+                }
+            },
         )
+    }
+
+    /**
+     * Silent RemoteInput auto-reply when user gave no response within ~4 seconds.
+     * Enforces: toggle ON, 1:1 WhatsApp only, never groups/promos/OTP, 20-min cooldown per sender,
+     * and NEVER opens WhatsApp screen.
+     */
+    private fun attemptSilentAutoReplyOnTimeout(record: PersonalMessageRecord) {
+        if (!isActive) return
+        val isWhatsApp = record.packageName == NotificationRadarStore.PKG_WHATSAPP ||
+            record.packageName == NotificationRadarStore.PKG_WHATSAPP_BUSINESS
+        if (!isWhatsApp || !NotificationPrefs.isWhatsAppAutoReplyEnabled(appContext)) {
+            finishFlow(keepGlow = false)
+            return
+        }
+        if (NotificationReplyHelper.isAutomatedOrBusinessPromo(record.senderName, record.messageText)) {
+            finishFlow(keepGlow = false)
+            return
+        }
+        if (!NotificationPrefs.canAutoReplyToSender(appContext, record.packageName, record.senderName)) {
+            finishFlow(keepGlow = false)
+            return
+        }
+
+        val autoReplyText = NotificationPrefs.getWhatsAppAutoReplyText(appContext)
+        val sent = NotificationRadarService.sendAutoReply(
+            notifKey = record.notifKey,
+            packageName = record.packageName,
+            senderName = record.senderName,
+            replyText = autoReplyText,
+        ) || DakshNotificationListener.replyDirect(record.notifKey, autoReplyText)
+
+        if (sent) {
+            NotificationPrefs.recordAutoReplySent(appContext, record.packageName, record.senderName)
+            speakAndFinish("${record.senderName} को ऑटो-रिप्लाई भेज दिया।")
+        } else {
+            // Do NOT open screen if notification is already gone / RemoteInput unavailable.
+            finishFlow(keepGlow = false)
+        }
     }
 
     private fun handleAutoAiReply(record: PersonalMessageRecord) {
@@ -149,7 +260,12 @@ class PersonalNotificationAnnouncer(
                     aiDraft = drafted,
                 )
                 val spokenConfirm = "भेज दिया ${UserPrefs.getUserTitle(appContext)} — $safeReply"
-                val sent = DakshNotificationListener.replyDirect(record.notifKey, safeReply)
+                val sent = NotificationRadarService.sendAutoReply(
+                    notifKey = record.notifKey,
+                    packageName = record.packageName,
+                    senderName = record.senderName,
+                    replyText = safeReply,
+                ) || DakshNotificationListener.replyDirect(record.notifKey, safeReply)
                 if (sent) {
                     speakAndFinish(spokenConfirm)
                 } else {
@@ -170,7 +286,12 @@ class PersonalNotificationAnnouncer(
     private fun handleManualReply(record: PersonalMessageRecord, manualReply: String) {
         if (!isActive) return
         val spokenConfirm = "भेज दिया ${UserPrefs.getUserTitle(appContext)}।"
-        val sent = DakshNotificationListener.replyDirect(record.notifKey, manualReply)
+        val sent = NotificationRadarService.sendAutoReply(
+            notifKey = record.notifKey,
+            packageName = record.packageName,
+            senderName = record.senderName,
+            replyText = manualReply,
+        ) || DakshNotificationListener.replyDirect(record.notifKey, manualReply)
         if (sent) {
             speakAndFinish(spokenConfirm)
         } else {
@@ -212,7 +333,20 @@ class PersonalNotificationAnnouncer(
         }
     }
 
+    private fun isDuplicateAnnouncement(record: PersonalMessageRecord): Boolean {
+        val now = System.currentTimeMillis()
+        val sig = "${record.packageName.lowercase()}|${record.senderName.trim().lowercase()}|${record.messageText.trim().lowercase()}"
+        val prev = recentAnnouncementSignatures[sig]
+        recentAnnouncementSignatures[sig] = now
+        if (recentAnnouncementSignatures.size > 60) {
+            recentAnnouncementSignatures.entries.removeIf { (now - it.value) >= DEDUPE_ANNOUNCEMENT_WINDOW_MS }
+        }
+        return prev != null && (now - prev) < DEDUPE_ANNOUNCEMENT_WINDOW_MS
+    }
+
     fun cancel() {
+        listenTimeoutJob?.cancel()
+        listenTimeoutJob = null
         activeJob?.cancel()
         activeJob = null
         if (isActive) {
@@ -222,6 +356,8 @@ class PersonalNotificationAnnouncer(
     }
 
     private fun finishFlow(keepGlow: Boolean) {
+        listenTimeoutJob?.cancel()
+        listenTimeoutJob = null
         activeJob = null
         isActive = false
         if (!keepGlow) {
@@ -231,5 +367,7 @@ class PersonalNotificationAnnouncer(
 
     companion object {
         private const val ANNOUNCE_DELAY_MS = 600L
+        private const val AUTO_REPLY_LISTEN_TIMEOUT_MS = 4_000L
+        private const val DEDUPE_ANNOUNCEMENT_WINDOW_MS = 12_000L
     }
 }

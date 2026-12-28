@@ -48,6 +48,19 @@ object LocalCommandParser {
     const val WHATSAPP_TARGET_SEPARATOR = "||"
     const val YOUTUBE_AUTOPLAY_MARKER = "||AUTOPLAY"
     const val YOUTUBE_CHANNEL_LATEST_MARKER = "||CHANNEL_LATEST"
+    const val YOUTUBE_ASK_MARKER = "||ASK_AFTER_SEARCH"
+    private val YOUTUBE_INDEX_MARKER_REGEX = Regex("""__YT_IDX_(\d+)__""")
+
+    fun buildYouTubeTargetWithMarkers(parsed: QueryCleaner.ParsedYouTubeCommand): String = buildString {
+        append(parsed.searchQuery)
+        if (parsed.autoPlay) append(YOUTUBE_AUTOPLAY_MARKER)
+        if (parsed.preferChannelLatest) append(YOUTUBE_CHANNEL_LATEST_MARKER)
+        if (parsed.askAfterSearch) append(YOUTUBE_ASK_MARKER)
+        if (parsed.targetIndex > 1) append(" __YT_IDX_${parsed.targetIndex}__")
+    }
+
+    fun extractYouTubeIndexFromTarget(rawTarget: String): Int? =
+        YOUTUBE_INDEX_MARKER_REGEX.find(rawTarget)?.groupValues?.getOrNull(1)?.toIntOrNull()
 
     private const val PURPOSE_REPLY_HI =
         "अक्षय कुमार ने मेरे को कोडिंग, पढ़ाई में मदद और आपके मोबाइल के स्मार्ट काम तेज़ी से पूरा करने के लिए बनाया है।"
@@ -84,6 +97,18 @@ object LocalCommandParser {
         val lower = normalizedInput.lowercase()
         val latin = transliterateDevanagariToLatin(lower)
         val title = UserPrefs.getUserTitle()
+
+        com.daksh.assistant.automation.DakshAccessibilityService.isUnsafeUserGoal(input)?.let { kind ->
+            return LocalCommand(
+                action = DakshAction(
+                    replyHi = com.daksh.assistant.automation.DakshAccessibilityService.safetyRefusalMessageHi(kind, title),
+                    action = GeminiBrainClient.ACTION_REPLY_ONLY,
+                    target = "",
+                    needsConfirm = false,
+                ),
+                shouldMinimize = false,
+            )
+        }
 
         if (matchesTorchOff(lower, latin)) {
             return LocalCommand(
@@ -166,12 +191,18 @@ object LocalCommandParser {
                 shouldMinimize = false,
             )
         }
-        if (isInAppClickFirst(lower, latin)) {
+        parseInAppClickOrdinal(lower, latin)?.let { ordinal ->
+            val ordLabel = when (ordinal) {
+                2 -> "दूसरा"
+                3 -> "तीसरा"
+                4 -> "चौथा"
+                else -> "पहला"
+            }
             return LocalCommand(
                 action = DakshAction(
-                    replyHi = "जी $title, पहला चला रहा हूँ।",
+                    replyHi = "जी $title, $ordLabel चला रहा हूँ।",
                     action = ACTION_IN_APP_CLICK_FIRST,
-                    target = "",
+                    target = ordinal.toString(),
                     needsConfirm = false,
                 ),
                 shouldMinimize = false,
@@ -295,17 +326,13 @@ object LocalCommandParser {
         val latin = transliterateDevanagariToLatin(lower)
         val mentionsYouTube = hasAny(lower, "यूट्यूब") || hasAny(latin, "youtube")
         if (!mentionsYouTube) return null
-        val ytResult = parseYouTubeSearch(normalizedInput, lower, latin) ?: return null
-        val (rawQuery, autoPlay, channelLatest) = ytResult
-        val query = QueryCleaner.clean(rawQuery).ifBlank { rawQuery }
-        val targetWithMarkers = buildString {
-            append(query)
-            if (autoPlay) append(YOUTUBE_AUTOPLAY_MARKER)
-            if (channelLatest) append(YOUTUBE_CHANNEL_LATEST_MARKER)
-        }
+        val parsed = parseYouTubeSearchParsed(normalizedInput, lower, latin) ?: return null
+        val query = parsed.searchQuery
+        val targetWithMarkers = buildYouTubeTargetWithMarkers(parsed)
         val reply = when {
-            channelLatest -> "YouTube पर $query का लेटेस्ट वीडियो खोल रहा हूँ।"
-            autoPlay -> "YouTube पर $query चला रहा हूँ।"
+            parsed.askAfterSearch -> QueryCleaner.SEARCH_FOLLOW_UP_HI
+            parsed.preferChannelLatest -> "YouTube पर $query का लेटेस्ट वीडियो खोल रहा हूँ।"
+            parsed.autoPlay -> "YouTube पर $query खोल रहा हूँ।"
             else -> QueryCleaner.SEARCH_FOLLOW_UP_HI
         }
         return LocalCommand(
@@ -328,6 +355,19 @@ object LocalCommandParser {
         val latin = transliterateDevanagariToLatin(lower)
         val norm = normalizeName(normalizedInput)
         val title = UserPrefs.getUserTitle()
+
+        // Strict upfront safety boundary: refuse UPI PIN / OTP / bank password entry & photo/video/file deletion
+        com.daksh.assistant.automation.DakshAccessibilityService.isUnsafeUserGoal(input)?.let { kind ->
+            return LocalCommand(
+                action = DakshAction(
+                    replyHi = com.daksh.assistant.automation.DakshAccessibilityService.safetyRefusalMessageHi(kind, title),
+                    action = GeminiBrainClient.ACTION_REPLY_ONLY,
+                    target = "",
+                    needsConfirm = false,
+                ),
+                shouldMinimize = false,
+            )
+        }
 
         // 0. Identity, Creator & Purpose (0-API instant replies when offline)
         parseOfflineIdentityFallback(normalizedInput, title)?.let { action ->
@@ -614,13 +654,19 @@ object LocalCommandParser {
             )
         }
 
-        // 6.8 In-App First Video / Result / Product Click
-        if (isInAppClickFirst(lower, latin)) {
+        // 6.8 In-App Video / Result / Product Click (1st/2nd/3rd/4th)
+        parseInAppClickOrdinal(lower, latin)?.let { ordinal ->
+            val ordLabel = when (ordinal) {
+                2 -> "दूसरा"
+                3 -> "तीसरा"
+                4 -> "चौथा"
+                else -> "पहला"
+            }
             return LocalCommand(
                 action = DakshAction(
-                    replyHi = "जी $title, पहला आइटम खोल रहा हूँ।",
+                    replyHi = "जी $title, $ordLabel आइटम खोल रहा हूँ।",
                     action = ACTION_IN_APP_CLICK_FIRST,
-                    target = "",
+                    target = ordinal.toString(),
                     needsConfirm = false,
                 ),
                 shouldMinimize = false,
@@ -628,19 +674,16 @@ object LocalCommandParser {
         }
 
         // 6.9 YouTube Search / Song / Movie / Channel Latest Video Play
-        parseYouTubeSearch(normalizedInput, lower, latin)?.let { ytResult ->
-            val (query, autoPlay, channelLatest) = ytResult
-            val targetWithMarkers = buildString {
-                append(query)
-                if (autoPlay) append(YOUTUBE_AUTOPLAY_MARKER)
-                if (channelLatest) append(YOUTUBE_CHANNEL_LATEST_MARKER)
-            }
+        parseYouTubeSearchParsed(normalizedInput, lower, latin)?.let { parsed ->
+            val query = parsed.searchQuery
+            val targetWithMarkers = buildYouTubeTargetWithMarkers(parsed)
             return LocalCommand(
                 action = DakshAction(
                     replyHi = when {
-                        channelLatest -> "YouTube पर $query का लेटेस्ट वीडियो खोल रहा हूँ।"
-                        autoPlay -> "YouTube पर $query चला रहा हूँ।"
-                        else -> "YouTube पर $query सर्च कर रहा हूँ।"
+                        parsed.askAfterSearch -> QueryCleaner.SEARCH_FOLLOW_UP_HI
+                        parsed.preferChannelLatest -> "YouTube पर $query का लेटेस्ट वीडियो खोल रहा हूँ।"
+                        parsed.autoPlay -> "YouTube पर $query खोल रहा हूँ।"
+                        else -> QueryCleaner.SEARCH_FOLLOW_UP_HI
                     },
                     action = ACTION_YOUTUBE_SEARCH,
                     target = targetWithMarkers,
@@ -1155,6 +1198,9 @@ object LocalCommandParser {
     }
 
     private fun parseReminder(raw: String, lower: String, latin: String): Pair<String, Long>? {
+        val hasCancelCue = hasAny(lower, "हटा", "कैंसल", "रद्द", "डिलीट", "मिटा", "बंद", "रोक") ||
+            hasAny(latin, "cancel", "delete", "remove", "clear", "dismiss", "hatado", "hatao", "band")
+        if (hasCancelCue) return null
         val mentionsReminder = hasAny(lower, "रिमाइंडर", "याद दिला", "शेड्यूल", "कैलेंडर में", "मीटिंग सेट") ||
             hasAny(latin, "reminder", "remind me", "schedule", "calendar event", "yaad dila")
         if (!mentionsReminder) return null
@@ -1474,59 +1520,10 @@ object LocalCommandParser {
         return hiMatch || enMatch
     }
 
-    fun cleanYouTubeQuery(raw: String): String {
-        val noisyHindi = listOf(
-            "youtube खोलो", "यूट्यूब खोलो", "यूट्यूब पर", "youtube पर",
-            "को चालू कर देना", "चालू कर देना", "चालू कर दो", "चालू करो",
-            "लेटेस्ट वीडियो", "ताज़ा वीडियो", "ताजा वीडियो", "नया वीडियो", "नई वीडियो", "नए वीडियो",
-            "चैनल का", "चैनल की", "चैनल के", "चैनल पे", "चैनल पर",
-            "सर्च करको", "सर्च करके", "सर्च कर दो", "सर्च करो",
-            "प्ले कर दो", "प्ले करो", "चला दो", "बजा दो", "सुना दो",
-            "खोल दो", "खोलिए", "खोलो", "कर देना", "कर दो", "करके", "करो",
-            "पहला वीडियो", "पहला वाला", "पहला रिजल्ट", "पहली वीडियो",
-            "मेरे लिए", "मेरे को", "हे दक्ष", "यूट्यूब", "यूट्यूब पे",
-            "दक्ष", "ओपन", "चलाओ", "बजाओ", "प्ले", "पहला", "पहली",
-            "फर्स्ट", "क्लिक", "दिखाओ", "लगाओ", "ढूंढो", "सुनाओ",
-            "चैनल", "लेटेस्ट", "ताज़ा", "ताजा", "नया", "नई", "नए", "रीसेंट",
-            "ओके", "भाई", "प्लीज", "गाना", "गाने", "गाण", "सॉन्ग",
-            "वीडियो", "विडियो", "सर्च", "और", "पर", "पे", "में",
-        ).sortedByDescending { it.length }
+    fun cleanYouTubeQuery(raw: String): String = QueryCleaner.cleanYouTubeQuery(raw)
 
-        var cleaned = normalizeHindiSttTypos(raw)
-        for (phrase in noisyHindi) {
-            val pattern = Regex(
-                """(?<![\p{L}\p{M}])${Regex.escape(phrase)}(?![\p{L}\p{M}])""",
-                setOf(RegexOption.IGNORE_CASE),
-            )
-            cleaned = pattern.replace(cleaned, " ")
-        }
-        cleaned = cleaned
-            .replace(
-                Regex(
-                    "\\b(hey daksh|daksh|for me|mere ko|mere liye|youtube|open|kholo|khol do|khol|" +
-                        "search|karke|karko|chalu kar dena|chalu kar do|chalu karo|kar dena|" +
-                        "and|aur|then|play|first|click|show|find|song|songs|video|videos|" +
-                        "channel|latest|newest|recent|recently|new|upload|uploads|" +
-                        "gana|gane|on|in|par|pe|mein|chalao|chala do|bajao|baja do|sunao|" +
-                        "karo|kar do|pehla|pahla|pehli|wala|ok|okay|bhai|please|plz)\\b",
-                    RegexOption.IGNORE_CASE,
-                ),
-                " ",
-            )
-            .replace(Regex("[.,!?;:'\"|।]+"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-
-        // Strip trailing connector words ("का", "की", "के", "को") while preserving title words
-        val trailingConnector = Regex(
-            """(?<![\p{L}\p{M}])(का|की|के|को|ka|ki|ke|ko)$""",
-            RegexOption.IGNORE_CASE,
-        )
-        while (trailingConnector.containsMatchIn(cleaned)) {
-            cleaned = trailingConnector.replace(cleaned, "").trim()
-        }
-        return cleaned
-    }
+    fun extractRequestedResultOrdinal(raw: String): Int =
+        QueryCleaner.extractTargetOrdinalOrNull(raw) ?: 1
 
     fun wantsYouTubeChannelLatest(raw: String): Boolean {
         val lower = raw.lowercase()
@@ -1537,27 +1534,31 @@ object LocalCommandParser {
         return hasLatest || (hasChannel && wantsYouTubeAutoPlay(lower, latin))
     }
 
-    fun wantsYouTubeAutoPlay(lower: String, latin: String): Boolean =
-        hasAny(lower, "प्ले", "चलाओ", "चलाव", "चलावा", "चला दो", "लगा दो", "लगाओ", "बजाओ", "बजा दो", "पहला", "पहली", "सुनाओ", "सुना दो", "लेटेस्ट", "ताज़ा", "ताजा") ||
-            hasAny(latin, "play", "chalao", "chalaw", "chalaaw", "chala de", "chalade", "chala do", "lagao", "laga do", "bajao", "baja de", "baja do", "pehla", "pahla", "first", "sunao", "latest", "newest")
+    fun wantsYouTubeAutoPlay(lower: String, latin: String): Boolean {
+        if (QueryCleaner.hasAskAfterSearchCue(lower)) return false
+        return hasAny(lower, "प्ले", "चलाओ", "चलाव", "चलावा", "चला दो", "चला देना", "लगा दो", "लगाओ", "बजाओ", "बजा दो", "पहला", "पहली", "दूसरा", "दूसरी", "तीसरा", "तीसरी", "चौथा", "चौथी", "सुनाओ", "सुना दो", "लेटेस्ट", "ताज़ा", "ताजा") ||
+            hasAny(latin, "play", "chalao", "chalaw", "chalaaw", "chala de", "chalade", "chala do", "chala dena", "lagao", "laga do", "bajao", "baja de", "baja do", "pehla", "pahla", "first", "second", "2nd", "third", "3rd", "fourth", "4th", "doosra", "dusra", "teesra", "chautha", "sunao", "latest", "newest")
+    }
 
-    private fun parseYouTubeSearch(raw: String, lower: String, latin: String): Triple<String, Boolean, Boolean>? {
+    private fun parseYouTubeSearchParsed(
+        raw: String,
+        lower: String,
+        latin: String,
+    ): QueryCleaner.ParsedYouTubeCommand? {
         if (!isYouTubeOrMediaCommand(lower, latin)) return null
 
         val mentionsYouTube = hasAny(lower, "यूट्यूब") || hasAny(latin, "youtube")
         val hasMediaWord = hasAny(lower, "गाना", "गाण", "गाने", "सॉन्ग", "वीडियो", "विडियो", "चैनल", "फिल्म", "मूवी", "सिनेमा", "भजन", "भोजपुरी") ||
             hasAny(latin, "song", "songs", "video", "videos", "gana", "gane", "channel", "film", "movie", "filam", "cinema", "bhajan", "bhojpuri")
-        val hasSearchIntent = hasAny(lower, "सर्च", "ढूंढो", "बजाओ", "बजा दो", "चलाओ", "चलाव", "चलावा", "चला दो", "दिखाओ", "लगाओ", "लगा दो", "सुनना", "सुनाओ", "प्ले", "पहला", "लेटेस्ट", "ताज़ा") ||
-            hasAny(latin, "search", "play", "find", "dikhao", "chalao", "chalaw", "chalaaw", "chala de", "chalade", "bajao", "baja de", "lagao", "laga do", "sunao", "first", "latest")
+        val hasSearchIntent = hasAny(lower, "सर्च", "ढूंढो", "खोजो", "बजाओ", "बजा दो", "चलाओ", "चलाव", "चलावा", "चला दो", "दिखाओ", "लगाओ", "लगा दो", "सुनना", "सुनाओ", "प्ले", "पहला", "दूसरा", "तीसरा", "चौथा", "लेटेस्ट", "ताज़ा") ||
+            hasAny(latin, "search", "play", "find", "dikhao", "chalao", "chalaw", "chalaaw", "chala de", "chalade", "bajao", "baja de", "lagao", "laga do", "sunao", "first", "second", "third", "latest")
 
         if (!hasSearchIntent && !hasMediaWord) return null
         if (!mentionsYouTube && !hasMediaWord) return null
 
-        val cleanQuery = cleanYouTubeQuery(raw)
-        if (cleanQuery.isBlank()) return null
-        val channelLatest = wantsYouTubeChannelLatest(raw)
-        val autoPlay = wantsYouTubeAutoPlay(lower, latin) || channelLatest
-        return Triple(cleanQuery, autoPlay, channelLatest)
+        val parsed = QueryCleaner.parseYouTubeCommand(raw)
+        if (parsed.searchQuery.isBlank() && !mentionsYouTube) return null
+        return parsed
     }
 
     private fun parseMapsQuery(raw: String, lower: String, latin: String): String? {
@@ -1657,34 +1658,30 @@ object LocalCommandParser {
         return null
     }
 
-    private fun isInAppClickFirst(lower: String, latin: String): Boolean {
-        val hiMatch = hasAny(
+    private fun parseInAppClickOrdinal(lower: String, latin: String): Int? {
+        val hasClickIntent = hasAny(
             lower,
-            "पहला वीडियो चलाओ",
-            "पहला वीडियो खोलो",
-            "पहला वीडियो",
-            "पहला वाला चलाओ",
-            "पहला वाला खोलो",
-            "पहला रिजल्ट खोलो",
-            "पहला रिजल्ट दिखाओ",
-            "पहला प्रोडक्ट देखो",
-            "पहला प्रोडक्ट खोलो",
-            "पहला खोलो",
-            "पहला चलाओ",
-        )
-        val enMatch = hasAny(
+            "चलाओ", "चला दो", "चला", "खोलो", "खोल दो", "दिखाओ", "देखो", "प्ले", "क्लिक",
+            "वीडियो", "गाना", "वाला", "नंबर", "रिजल्ट", "प्रोडक्ट",
+        ) || hasAny(
             latin,
-            "play first video",
-            "open first",
-            "first video",
-            "first result",
-            "first product",
-            "pahla video",
-            "pehla video",
-            "pehla wala",
-            "pahla wala",
+            "play", "open", "click", "video", "song", "result", "product", "wala", "number", "chalao", "kholo",
         )
-        return hiMatch || enMatch
+        if (!hasClickIntent && lower.split(Regex("\\s+")).size > 3) return null
+        // Avoid hijacking a full YouTube search command like "YouTube खोलो और खेसारी लाल..."
+        if (hasAny(lower, "यूट्यूब", "सर्च") || hasAny(latin, "youtube", "search")) return null
+
+        return when {
+            hasAny(lower, "दूसरा", "दूसरी", "दूसरे", "2nd", "second") ||
+                hasAny(latin, "doosra", "dusra", "doosri", "dusri", "second", "2nd") -> 2
+            hasAny(lower, "तीसरा", "तीसरी", "तीसरे", "3rd", "third") ||
+                hasAny(latin, "teesra", "teesri", "third", "3rd") -> 3
+            hasAny(lower, "चौथा", "चौथी", "चौथे", "4th", "fourth") ||
+                hasAny(latin, "chautha", "chauthi", "fourth", "4th") -> 4
+            hasAny(lower, "पहला", "पहली", "पहले", "1st", "first") ||
+                hasAny(latin, "pehla", "pahla", "pehli", "pahli", "first", "1st") -> 1
+            else -> null
+        }
     }
 
     private fun parseInAppSearch(raw: String, lower: String, latin: String): String? {
@@ -1733,11 +1730,26 @@ object LocalCommandParser {
     fun normalizeHindiSttTypos(input: String): String {
         if (input.isBlank()) return input
         var text = input
+        val lower = text.lowercase()
+        if ((lower.contains("म्यूजिक एप्लिकेशन") || lower.contains("म्यूजिक ऐप्लिकेशन") ||
+                lower.contains("music application")) &&
+            SHOPPING_CONTEXT_REGEX.containsMatchIn(lower)
+        ) {
+            text = text
+                .replace("म्यूजिक एप्लिकेशन", "meesho")
+                .replace("म्यूजिक ऐप्लिकेशन", "meesho")
+                .replace(Regex("(?i)music\\s+application"), "meesho")
+        }
         for ((pattern, replacement) in HINDI_STT_TYPO_RULES) {
             text = pattern.replace(text, replacement)
         }
         return text
     }
+
+    private val SHOPPING_CONTEXT_REGEX = Regex(
+        "(शर्ट|टी-शर्ट|टीशर्ट|हुडी|कुर्ती|साड़ी|सूट|जूते|चप्पल|ऑर्डर|खरीद|कार्ट|साइज|साइज़|रुपये|रुपए|कपड़े|प्रोडक्ट|डिलीवरी|order|shirt|t-shirt|tshirt|hoodie|kurti|saree|shoes|buy|cart|size|price|product)",
+        RegexOption.IGNORE_CASE,
+    )
 
     fun normalizeName(input: String): String {
         val typoNormalized = normalizeHindiSttTypos(input.lowercase())

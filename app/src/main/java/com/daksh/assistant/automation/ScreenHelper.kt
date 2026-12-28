@@ -21,6 +21,67 @@ object ScreenHelper {
     const val SCREEN_CHANGE_POLL_MS = 300L
     const val LOOP_STOP_MESSAGE_HI = "स्क्रीन आगे नहीं बढ़ रही है, टास्क रोक दिया गया है।"
 
+    fun isLauncherPackage(packageName: String): Boolean {
+        val pkg = packageName.trim().lowercase()
+        if (pkg.isEmpty()) return false
+        return pkg.contains("launcher") ||
+            pkg.contains("trebuchet") ||
+            pkg.contains("quickstep") ||
+            pkg == "com.miui.home" ||
+            pkg == "com.sec.android.app.launcher" ||
+            pkg == "com.oppo.launcher" ||
+            pkg == "com.bbk.launcher2" ||
+            pkg == "com.realme.launcher"
+    }
+
+    fun friendlyScreenNameHi(packageName: String): String {
+        val pkg = packageName.trim().lowercase()
+        return when {
+            pkg.isEmpty() || pkg == "unknown" -> "अज्ञात स्क्रीन"
+            isLauncherPackage(pkg) -> "Home Screen"
+            pkg.contains("youtube") -> "YouTube"
+            pkg.contains("whatsapp") -> "WhatsApp"
+            pkg.contains("meesho") -> "Meesho"
+            pkg.contains("chrome") -> "Chrome"
+            pkg.contains("flipkart") -> "Flipkart"
+            pkg.contains("amazon") -> "Amazon"
+            pkg.contains("instagram") -> "Instagram"
+            pkg.contains("settings") -> "Settings"
+            pkg.contains("vending") -> "Play Store"
+            else -> pkg.substringAfterLast('.').replaceFirstChar { it.uppercase() }
+        }
+    }
+
+    fun buildExactStopMessageHi(
+        userTitle: String,
+        currentPackage: String,
+        expectedApp: String = "",
+        lastFailedAction: String = "",
+        lastErrorNote: String = "",
+        isMaxSteps: Boolean = false,
+    ): String {
+        val safeTitle = userTitle.trim().ifBlank { "दोस्त" }
+        val screenLabel = friendlyScreenNameHi(currentPackage)
+        val cleanExpected = expectedApp.trim()
+        val cleanFailed = lastFailedAction.trim().take(48)
+
+        if (isLauncherPackage(currentPackage) && cleanExpected.isNotEmpty()) {
+            return "जी $safeTitle, अभी फ़ोन की Home Screen खुली है — $cleanExpected ऐप खुल नहीं पाया।"
+        }
+        if (cleanFailed.isNotEmpty()) {
+            return "जी $safeTitle, अभी $screenLabel खुला है, लेकिन '$cleanFailed' पर क्लिक या टाइप आगे नहीं बढ़ सका।"
+        }
+        if (lastErrorNote.contains("not found", ignoreCase = true) ||
+            lastErrorNote.contains("मिला नहीं", ignoreCase = true)
+        ) {
+            return "जी $safeTitle, अभी $screenLabel खुला है, लेकिन ज़रूरी बटन या सर्च बॉक्स स्क्रीन पर नहीं मिला।"
+        }
+        if (isMaxSteps) {
+            return "जी $safeTitle, अभी $screenLabel खुला है — तय स्टेप्स में यह काम पूरा नहीं हो पाया।"
+        }
+        return "जी $safeTitle, अभी $screenLabel खुला है, लेकिन स्क्रीन पर अगला स्टेप आगे नहीं बढ़ सका।"
+    }
+
     data class UiElement(
         val id: Int,
         val label: String,

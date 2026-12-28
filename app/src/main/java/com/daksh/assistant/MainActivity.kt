@@ -37,6 +37,7 @@ import com.daksh.assistant.data.UserPrefs
 import com.daksh.assistant.memory.TaskMemoryStore
 import com.daksh.assistant.notifications.DakshNotificationListener
 import com.daksh.assistant.notifications.NotificationPrefs
+import com.daksh.assistant.notifications.NotificationRadarService
 import com.daksh.assistant.ui.DakshScreen
 import com.daksh.assistant.ui.DakshViewModel
 import com.daksh.assistant.ui.FloatingDakshService
@@ -90,7 +91,10 @@ class MainActivity : ComponentActivity() {
                     mutableStateOf(DakshAccessibilityService.isEnabledInSettings(this))
                 }
                 var isNotificationListenerEnabled by remember {
-                    mutableStateOf(DakshNotificationListener.isEnabledInSettings(this))
+                    mutableStateOf(
+                        NotificationRadarService.isEnabledInSettings(this) ||
+                            DakshNotificationListener.isEnabledInSettings(this),
+                    )
                 }
                 var autoReadNotifications by remember {
                     mutableStateOf(NotificationPrefs.isAutoReadEnabled(this))
@@ -147,7 +151,8 @@ class MainActivity : ComponentActivity() {
                                 hasPhoneContactsPermission = checkPhoneContactsPermission()
                                 hasCameraPermission = checkCameraPermission()
                                 isAccessibilityEnabled = DakshAccessibilityService.isEnabledInSettings(this@MainActivity)
-                                isNotificationListenerEnabled = DakshNotificationListener.isEnabledInSettings(this@MainActivity)
+                                isNotificationListenerEnabled = NotificationRadarService.isEnabledInSettings(this@MainActivity) ||
+                                    DakshNotificationListener.isEnabledInSettings(this@MainActivity)
                                 autoReadNotifications = NotificationPrefs.isAutoReadEnabled(this@MainActivity)
                                 lifecycleScope.launch(Dispatchers.IO) {
                                     val updatedList = runCatching { taskMemoryStore.getRecentTasks(limit = 20) }.getOrDefault(emptyList())

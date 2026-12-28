@@ -609,12 +609,17 @@ class GeminiBrainClient(
                     if (!isPairCooledDown(keyEntry.id, model)) add(keyEntry to model)
                 }
             }
-        }.ifEmpty {
-            buildList {
-                for (model in fullModels) {
-                    for (keyEntry in keyPool) add(keyEntry to model)
-                }
-            }
+        }
+        if (pairsToTry.isEmpty()) {
+            recordError(
+                contextLabel = "TASK",
+                model = fullModels.firstOrNull() ?: "Gemini",
+                httpCode = HTTP_TOO_MANY_REQUESTS,
+                detail = "All saved keys rate-limited (cooldown active)",
+                latencyMs = 0L,
+            )
+            emitRawResult(onResult, null)
+            return
         }
 
         for ((pairIdx, pair) in pairsToTry.withIndex()) {
@@ -836,10 +841,10 @@ class GeminiBrainClient(
         val trimmed = rawSpeech.trim()
         if (trimmed.isEmpty()) return null
         val systemPrompt =
-            "Extract ONLY the clean YouTube search keywords (song/movie/video/artist/topic name) " +
-                "from the user's Hindi/Hinglish/English voice command. " +
-                "Strip filler phrases like 'youtube kholo', 'aur search karo', 'pehla play kar do', 'chalao', 'bajao', 'batao', 'please'. " +
-                "Set autoplay=true if the user asks to play/chalao/bajao/sunao or open the first result. " +
+            "Extract ONLY the clean YouTube search keywords (artist/song/movie/video/topic) " +
+                "from the user's Hindi/Hinglish/English voice command. Keep core topic words like 'गाना'/'भजन'/'फिल्म' when part of the subject (e.g. 'खेसारी लाल का गाना' -> 'खेसारी लाल गाना'). " +
+                "Strip command/control phrases: 'youtube kholo', 'aur', 'search karo', 'dusra number', 'pehla number', 'play kar dena', 'chalao', 'mujhse puch lena', 'please'. " +
+                "Set autoplay=false if the user says 'पूछ लेना'/'ask me' or only asks to search without playing or picking a result number; otherwise true if they ask to play or pick a result number. " +
                 "Respond ONLY with raw JSON and no markdown fences: {\"query\":\"clean keywords only\",\"autoplay\":true}"
         val raw = callGemma4JsonHelper(
             systemPrompt = systemPrompt,
@@ -851,7 +856,7 @@ class GeminiBrainClient(
         return parseJsonObjectFromText(raw)?.let { obj ->
             val query = obj.optString("query", "").trim()
             if (query.isBlank()) return@let null
-            val autoplay = obj.optBoolean("autoplay", true)
+            val autoplay = obj.optBoolean("autoplay", false)
             query to autoplay
         }
     }
@@ -1050,9 +1055,16 @@ class GeminiBrainClient(
             )
         }
 
+        var sawRateLimit = false
+        var attemptedAny = false
         outer@ for ((keyIdx, keyEntry) in keyPool.withIndex()) {
             val hasNextKey = keyIdx < keyPool.lastIndex
             for ((index, model) in models.withIndex()) {
+                if (isPairCooledDown(keyEntry.id, model)) {
+                    sawRateLimit = true
+                    continue
+                }
+                attemptedAny = true
                 val hasNext = index < models.lastIndex || hasNextKey
                 val modelBasePayload = if (model.startsWith("gemma", ignoreCase = true)) {
                     overrideMaxOutputTokens(basePayload, 256)
@@ -1074,6 +1086,11 @@ class GeminiBrainClient(
                 if (attempt.code in 200..299) {
                     val embeddedErr = extractApiError(attempt.body)
                     if (embeddedErr.isNotBlank()) {
+                        if (isRateLimitError(attempt.code, embeddedErr)) {
+                            sawRateLimit = true
+                            recordQuota429()
+                            markPairCooledDown(keyEntry.id, model)
+                        }
                         recordError("ROUTER", model, attempt.code, embeddedErr, attempt.latencyMs)
                         if (hasNext && index < models.lastIndex) {
                             ConnectionLogStore.append("ROUTER switch $model -> ${models[index + 1]} (embedded error)")
@@ -1083,6 +1100,7 @@ class GeminiBrainClient(
                     val rawText = extractCandidateText(attempt.body).trim()
                     val parsed = parseOnlineCommandDecision(rawText)
                     if (parsed != null) {
+                        recordQuotaOk()
                         if (keyEntry.id != "legacy_single_key") {
                             ApiKeyManager.markKeySuccess(keyEntry.id, attempt.latencyMs)
                         }
@@ -1104,9 +1122,16 @@ class GeminiBrainClient(
                     val errDetail = extractApiError(attempt.body)
                         .ifBlank { attempt.body.take(180) }
                         .ifBlank { "HTTP ${attempt.code} failure" }
+                    val is429 = isRateLimitError(attempt.code, errDetail)
                     recordError("ROUTER", model, attempt.code.takeIf { it > 0 }, errDetail, attempt.latencyMs)
-                    if (attempt.code == HTTP_TOO_MANY_REQUESTS || attempt.code <= 0 ||
-                        attempt.code == HTTP_UNAUTHORIZED || attempt.code == HTTP_FORBIDDEN
+                    if (is429) {
+                        sawRateLimit = true
+                        recordQuota429()
+                        markPairCooledDown(keyEntry.id, model)
+                        if (hasNextKey) continue@outer
+                    } else if (attempt.code <= 0 ||
+                        attempt.code == HTTP_UNAUTHORIZED ||
+                        attempt.code == HTTP_FORBIDDEN
                     ) {
                         if (keyEntry.id != "legacy_single_key") {
                             ApiKeyManager.markKeyFailed(keyEntry.id, attempt.code.takeIf { it > 0 }, errDetail)
@@ -1122,6 +1147,12 @@ class GeminiBrainClient(
                     ConnectionLogStore.append("ROUTER switch $model -> ${models[index + 1]} ($reason)")
                 }
             }
+        }
+        if (sawRateLimit && (!attemptedAny || lastErrorHttpCode == HTTP_TOO_MANY_REQUESTS)) {
+            if (lastErrorSummary.isNullOrBlank()) {
+                recordError("ROUTER", models.firstOrNull() ?: "Gemini", HTTP_TOO_MANY_REQUESTS, "All saved keys rate-limited", 0L)
+            }
+            lastErrorSpokenHi = ALL_KEYS_QUOTA_EXHAUSTED_HI
         }
         null
     }
@@ -1380,13 +1411,25 @@ class GeminiBrainClient(
                     }
                 }
             }
-        }.ifEmpty {
-            // If every pair is cooled down in-session, still try the full unified chain cleanly once
-            buildList {
-                for (model in fullModels) {
-                    for (keyEntry in keyPool) add(keyEntry to model)
-                }
-            }
+        }
+        if (pairsToTry.isEmpty()) {
+            recordError(
+                contextLabel = "SSE",
+                model = fullModels.firstOrNull() ?: "Gemini",
+                httpCode = HTTP_TOO_MANY_REQUESTS,
+                detail = "All saved keys rate-limited (cooldown active)",
+                latencyMs = 0L,
+            )
+            emitResult(
+                onResult,
+                DakshAction(
+                    replyHi = ALL_KEYS_QUOTA_EXHAUSTED_HI,
+                    action = ACTION_REPLY_ONLY,
+                    target = "",
+                    needsConfirm = false,
+                ),
+            )
+            return
         }
 
         var finalAction: DakshAction? = null
@@ -2730,7 +2773,7 @@ class GeminiBrainClient(
         private const val PAIR_COOLDOWN_MS = 60_000L
         private const val QUOTA_BADGE_WINDOW_MS = 90_000L
         const val ALL_KEYS_QUOTA_EXHAUSTED_HI =
-            "अभी सभी सेव API की और फ़ॉलबैक मॉडल की लिमिट (429) पूरी हो गई है। कृपया थोड़ी देर बाद दोबारा कोशिश करें।"
+            "अभी सभी सेव API की और मॉडल की सीमा पूरी हो गई है। कृपया थोड़ी देर बाद दोबारा कोशिश करें।"
 
         @Volatile
         private var lastQuota429AtMs: Long = 0L
@@ -2943,9 +2986,9 @@ class GeminiBrainClient(
 
         fun buildSpokenErrorHi(httpCode: Int?, switchingModel: Boolean): String = when (httpCode) {
             HTTP_TOO_MANY_REQUESTS -> if (switchingModel) {
-                "API लिमिट पूरी हो गई है (429), दूसरा मॉडल ट्राय कर रहा हूँ।"
+                "API सीमा पूरी हो गई है, दूसरा मॉडल आज़मा रहा हूँ।"
             } else {
-                "API लिमिट पूरी हो गई है (429), कृपया थोड़ी देर बाद ट्राय करें।"
+                "अभी API सीमा पूरी हो गई है। कृपया थोड़ी देर बाद दोबारा कोशिश करें।"
             }
             HTTP_UNAUTHORIZED, HTTP_FORBIDDEN ->
                 "API की गलत या ब्लॉक है ($httpCode), सेटिंग्स में जाँचिए।"

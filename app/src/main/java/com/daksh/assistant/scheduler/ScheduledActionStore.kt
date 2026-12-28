@@ -12,7 +12,7 @@ enum class ScheduledActionType(val labelHi: String, val buttonLabelHi: String) {
     YOUTUBE_PLAY("YouTube प्ले", "YouTube पर चलाएं"),
     CALL_CONTACT("कॉल", "कॉल करें"),
     WHATSAPP_VIDEO_CALL("WhatsApp वीडियो कॉल", "WhatsApp खोलें"),
-    WHATSAPP_MESSAGE_REMINDER("मैसेज रिमाइंडर", "WhatsApp खोलें"),
+    WHATSAPP_MESSAGE_REMINDER("WhatsApp मैसेज", "WhatsApp में खोलें"),
     REMINDER("रिमाइंडर", "Daksh खोलें"),
 }
 
@@ -25,6 +25,8 @@ data class ScheduledAction(
     val originalCommand: String,
     val status: String,
     val createdAtMillis: Long,
+    val contactName: String = "",
+    val messageBody: String = "",
 )
 
 /**
@@ -35,7 +37,7 @@ data class ScheduledAction(
 object ScheduledActionStore {
 
     private const val DB_NAME = "daksh_scheduled_actions.db"
-    private const val DB_VERSION = 1
+    private const val DB_VERSION = 2
     private const val TABLE = "scheduled_actions"
 
     private const val COL_ID = "id"
@@ -46,6 +48,8 @@ object ScheduledActionStore {
     private const val COL_COMMAND = "original_command"
     private const val COL_STATUS = "status"
     private const val COL_CREATED_AT = "created_at_ms"
+    private const val COL_CONTACT_NAME = "contact_name"
+    private const val COL_MESSAGE_BODY = "message_body"
 
     const val STATUS_PENDING = "PENDING"
     const val STATUS_FIRED = "FIRED"
@@ -76,7 +80,9 @@ object ScheduledActionStore {
                     $COL_TRIGGER_AT INTEGER NOT NULL,
                     $COL_COMMAND TEXT NOT NULL,
                     $COL_STATUS TEXT NOT NULL,
-                    $COL_CREATED_AT INTEGER NOT NULL
+                    $COL_CREATED_AT INTEGER NOT NULL,
+                    $COL_CONTACT_NAME TEXT NOT NULL DEFAULT '',
+                    $COL_MESSAGE_BODY TEXT NOT NULL DEFAULT ''
                 )
                 """.trimIndent(),
             )
@@ -84,7 +90,15 @@ object ScheduledActionStore {
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-            // Preserve existing scheduled tasks on upgrade.
+            // Preserve existing scheduled tasks across schema upgrades.
+            if (oldVersion < 2) {
+                runCatching {
+                    db.execSQL("ALTER TABLE $TABLE ADD COLUMN $COL_CONTACT_NAME TEXT NOT NULL DEFAULT ''")
+                }
+                runCatching {
+                    db.execSQL("ALTER TABLE $TABLE ADD COLUMN $COL_MESSAGE_BODY TEXT NOT NULL DEFAULT ''")
+                }
+            }
         }
     }
 
@@ -95,6 +109,8 @@ object ScheduledActionStore {
         displayLabel: String,
         triggerAtMillis: Long,
         originalCommand: String,
+        contactName: String = "",
+        messageBody: String = "",
     ): ScheduledAction {
         val now = System.currentTimeMillis()
         val db = helper(context).writableDatabase
@@ -106,6 +122,8 @@ object ScheduledActionStore {
             put(COL_COMMAND, originalCommand)
             put(COL_STATUS, STATUS_PENDING)
             put(COL_CREATED_AT, now)
+            put(COL_CONTACT_NAME, contactName)
+            put(COL_MESSAGE_BODY, messageBody)
         }
         val id = db.insert(TABLE, null, cv)
         val created = ScheduledAction(
@@ -117,6 +135,8 @@ object ScheduledActionStore {
             originalCommand = originalCommand,
             status = STATUS_PENDING,
             createdAtMillis = now,
+            contactName = contactName,
+            messageBody = messageBody,
         )
         refreshPendingFlowInternal(db)
         return created
@@ -129,6 +149,33 @@ object ScheduledActionStore {
             db.update(TABLE, cv, "$COL_ID = ?", arrayOf(id.toString()))
             refreshPendingFlowInternal(db)
         }
+    }
+
+    fun deleteById(context: Context, id: Long) {
+        runCatching {
+            val db = helper(context).writableDatabase
+            db.delete(TABLE, "$COL_ID = ?", arrayOf(id.toString()))
+            refreshPendingFlowInternal(db)
+        }
+    }
+
+    fun deleteByIds(context: Context, ids: List<Long>): Int {
+        if (ids.isEmpty()) return 0
+        return runCatching {
+            val db = helper(context).writableDatabase
+            var deleted = 0
+            db.beginTransaction()
+            try {
+                for (id in ids) {
+                    deleted += db.delete(TABLE, "$COL_ID = ?", arrayOf(id.toString()))
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+            refreshPendingFlowInternal(db)
+            deleted
+        }.getOrDefault(0)
     }
 
     fun getById(context: Context, id: Long): ScheduledAction? {
@@ -183,15 +230,30 @@ object ScheduledActionStore {
         val rawType = c.getString(c.getColumnIndexOrThrow(COL_TYPE))
         val parsedType = runCatching { ScheduledActionType.valueOf(rawType) }
             .getOrDefault(ScheduledActionType.REMINDER)
+        val contactIdx = c.getColumnIndex(COL_CONTACT_NAME)
+        val messageIdx = c.getColumnIndex(COL_MESSAGE_BODY)
+        val target = c.getString(c.getColumnIndexOrThrow(COL_TARGET))
+        val contactName = if (contactIdx >= 0) c.getString(contactIdx).orEmpty() else ""
+        val messageBody = if (messageIdx >= 0) c.getString(messageIdx).orEmpty() else ""
         return ScheduledAction(
             id = c.getLong(c.getColumnIndexOrThrow(COL_ID)),
             type = parsedType,
-            target = c.getString(c.getColumnIndexOrThrow(COL_TARGET)),
+            target = target,
             displayLabel = c.getString(c.getColumnIndexOrThrow(COL_LABEL)),
             triggerAtMillis = c.getLong(c.getColumnIndexOrThrow(COL_TRIGGER_AT)),
             originalCommand = c.getString(c.getColumnIndexOrThrow(COL_COMMAND)),
             status = c.getString(c.getColumnIndexOrThrow(COL_STATUS)),
             createdAtMillis = c.getLong(c.getColumnIndexOrThrow(COL_CREATED_AT)),
+            contactName = contactName.ifBlank {
+                if (parsedType == ScheduledActionType.CALL_CONTACT ||
+                    parsedType == ScheduledActionType.WHATSAPP_VIDEO_CALL
+                ) {
+                    target
+                } else {
+                    ""
+                }
+            },
+            messageBody = messageBody,
         )
     }
 }

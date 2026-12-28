@@ -29,6 +29,7 @@ data class PersonalMessageRecord(
     val messageText: String,
     val timestamp: Long,
     val hasDirectReply: Boolean,
+    val mediaKind: PersonalMediaKind = PersonalMediaKind.TEXT,
 )
 
 class DakshNotificationListener : NotificationListenerService() {
@@ -80,6 +81,9 @@ class DakshNotificationListener : NotificationListenerService() {
         val statusBarNotif = sbn ?: return
         val pkg = statusBarNotif.packageName?.trim()?.lowercase().orEmpty()
         if (pkg !in ALLOWED_PACKAGES) return
+        if (pkg == PKG_WHATSAPP || pkg == PKG_WHATSAPP_BUSINESS) {
+            if (NotificationRadarService.isBlockedWhatsAppNotification(statusBarNotif)) return
+        }
 
         val notification = statusBarNotif.notification ?: return
         if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return

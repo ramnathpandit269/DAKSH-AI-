@@ -266,6 +266,8 @@ object IntentActionRouter {
             LocalCommandParser.ACTION_IN_APP_SCROLL -> handleInAppScroll(target)
             LocalCommandParser.ACTION_IN_APP_CLICK_FIRST -> return handleInAppClickFirst(
                 userPrompt = userPrompt,
+                ordinalTarget = target,
+                onAsyncReply = onAsyncReply,
                 onFallbackToTaskLoop = onFallbackToTaskLoop,
             )
             LocalCommandParser.ACTION_IN_APP_SEARCH -> return handleInAppSearch(
@@ -482,26 +484,42 @@ object IntentActionRouter {
         userPrompt: String = "",
         onAsyncReply: ((String) -> Unit)? = null,
     ): ExecutionResult {
-        val preferChannelLatest = LocalCommandParser.wantsYouTubeChannelLatest(userPrompt.ifBlank { query })
-        val cleanQuery = LocalCommandParser.cleanYouTubeQuery(query.trim())
-            .ifBlank { LocalCommandParser.cleanYouTubeQuery(userPrompt.trim()) }
-            .ifBlank { query.trim() }
-        val wantsAuto = autoplay || preferChannelLatest
+        val rawForParse = userPrompt.ifBlank { query }
+        val parsed = QueryCleaner.parseYouTubeCommand(rawForParse)
+        val cleanFromAi = QueryCleaner.cleanYouTubeQuery(query.trim())
+        val cleanQuery = when {
+            cleanFromAi.isNotBlank() && cleanFromAi.split(Regex("\\s+")).size <= 7 -> cleanFromAi
+            parsed.searchQuery.isNotBlank() -> parsed.searchQuery
+            else -> cleanFromAi.ifBlank { query.trim() }
+        }
+        val preferChannelLatest = parsed.preferChannelLatest
+        val resultOrdinal = parsed.targetIndex
+        // Respect explicit askAfterSearch ("पूछ लेना" / search-only) even if AI guessed autoplay=true
+        val wantsAuto = if (parsed.askAfterSearch) {
+            false
+        } else {
+            autoplay || parsed.autoPlay || preferChannelLatest
+        }
         return launchYouTubeUriAndOptionallyPlay(
             context = context,
             cleanQuery = cleanQuery,
             wantsAutoPlay = wantsAuto,
             preferChannelLatest = preferChannelLatest,
-            defaultReply = dynamicSay.ifBlank {
-                when {
-                    preferChannelLatest && cleanQuery.isNotEmpty() -> "YouTube पर $cleanQuery का लेटेस्ट वीडियो खोल रहा हूँ।"
-                    cleanQuery.isNotEmpty() -> "YouTube पर $cleanQuery खोल रहा हूँ।"
-                    else -> "YouTube खोल रहा हूँ।"
+            resultOrdinal = resultOrdinal,
+            defaultReply = if (!wantsAuto) {
+                QueryCleaner.SEARCH_FOLLOW_UP_HI
+            } else {
+                dynamicSay.ifBlank {
+                    when {
+                        preferChannelLatest && cleanQuery.isNotEmpty() -> "YouTube पर $cleanQuery का लेटेस्ट वीडियो खोल रहा हूँ।"
+                        cleanQuery.isNotEmpty() -> "YouTube पर $cleanQuery खोल रहा हूँ।"
+                        else -> "YouTube खोल रहा हूँ।"
+                    }
                 }
             },
             onAsyncReply = onAsyncReply,
             invokeAsyncCallback = false,
-            initialAsyncSay = dynamicSay,
+            initialAsyncSay = if (wantsAuto) dynamicSay else "",
         )
     }
 
@@ -770,10 +788,64 @@ object IntentActionRouter {
         }
     }
 
+    private val KNOWN_APP_PACKAGES = mapOf(
+        "meesho" to listOf("com.meesho.supply"),
+        "youtube" to listOf("com.google.android.youtube"),
+        "whatsapp" to listOf("com.whatsapp", "com.whatsapp.w4b"),
+        "whatsappbusiness" to listOf("com.whatsapp.w4b"),
+        "chrome" to listOf("com.android.chrome"),
+        "flipkart" to listOf("com.flipkart.android"),
+        "amazon" to listOf("in.amazon.mShop.android.shopping", "com.amazon.mShop.android.shopping"),
+        "myntra" to listOf("com.myntra.android"),
+        "ajio" to listOf("com.ril.ajio"),
+        "nykaa" to listOf("com.fsn.nds"),
+        "snapdeal" to listOf("com.snapdeal.main"),
+        "jiomart" to listOf("com.jpl.jiomart"),
+        "instagram" to listOf("com.instagram.android"),
+        "facebook" to listOf("com.facebook.katana"),
+        "telegram" to listOf("org.telegram.messenger", "org.telegram.messenger.web"),
+        "spotify" to listOf("com.spotify.music"),
+        "netflix" to listOf("com.netflix.mediaclient"),
+        "hotstar" to listOf("in.startv.hotstar"),
+        "zomato" to listOf("com.application.zomato"),
+        "swiggy" to listOf("in.swiggy.android"),
+        "zepto" to listOf("com.zeptoconsumerapp"),
+        "blinkit" to listOf("com.grofers.customerapp"),
+        "maps" to listOf("com.google.android.apps.maps"),
+        "gmail" to listOf("com.google.android.gm"),
+        "drive" to listOf("com.google.android.apps.docs"),
+        "ola" to listOf("com.olacabs.customer"),
+        "uber" to listOf("com.ubercab"),
+        "rapido" to listOf("com.rapido.passenger"),
+        "gemini" to listOf("com.google.android.apps.bard"),
+        "aistudio" to listOf("com.google.aistudio"),
+        "settings" to listOf("com.android.settings"),
+    )
+
     private fun findInstalledApp(pm: PackageManager, rawQuery: String): ResolvedApp? {
         val normalizedQuery = LocalCommandParser.normalizeHindiSttTypos(rawQuery)
         val targetNorm = LocalCommandParser.normalizeName(normalizedQuery)
         if (targetNorm.isEmpty()) return null
+
+        // 0. Direct explicit PackageManager launch-intent resolution for known apps
+        KNOWN_APP_PACKAGES[targetNorm]?.forEach { pkg ->
+            val launch = try { pm.getLaunchIntentForPackage(pkg) } catch (_: Exception) { null }
+            if (launch != null) {
+                val appLabel = try {
+                    pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString().trim()
+                } catch (_: Exception) {
+                    ""
+                }.ifBlank {
+                    LocalCommandParser.getDisplayNameForApp(targetNorm).ifBlank { targetNorm }
+                }
+                return ResolvedApp(
+                    label = appLabel,
+                    packageName = pkg,
+                    labelNorm = LocalCommandParser.normalizeName(appLabel),
+                    pkgTailNorm = LocalCommandParser.normalizeName(pkg.substringAfterLast('.')),
+                )
+            }
+        }
 
         val queryIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val activities = try {
@@ -1414,14 +1486,41 @@ object IntentActionRouter {
 
     private fun handleInAppClickFirst(
         userPrompt: String,
+        ordinalTarget: String = "",
+        onAsyncReply: ((String) -> Unit)? = null,
         onFallbackToTaskLoop: ((String) -> Unit)?,
     ): ExecutionResult {
         val title = UserPrefs.getUserTitle()
         val service = DakshAccessibilityService.instance
             ?: return ExecutionResult("$title, स्क्रीन पर क्लिक करने के लिए Settings में Accessibility Service चालू करें।")
-        return when (service.clickFirstContentItem()) {
+        val ordinal = ordinalTarget.toIntOrNull()?.coerceIn(1, 4)
+            ?: LocalCommandParser.extractRequestedResultOrdinal(userPrompt)
+        val fgPkg = service.getForegroundPackage().lowercase()
+        val ordLabel = ordinalHindiLabel(ordinal)
+        val clickRes = service.clickContentItemAtIndex(ordinal)
+        if (clickRes == DakshAccessibilityService.RESULT_CLICKED && fgPkg.contains("youtube")) {
+            if (onAsyncReply != null) {
+                mainHandler.postDelayed(
+                    {
+                        val live = DakshAccessibilityService.instance
+                        if (live != null && live.isYouTubePlayerOpen()) {
+                            onAsyncReply("$title, $ordLabel वीडियो/गाना चला दिया है।")
+                        } else {
+                            onAsyncReply("$title, YouTube पर सर्च रिजल्ट खुले हैं, लेकिन वीडियो प्लेयर अपने आप नहीं खुला — ${QueryCleaner.SEARCH_FOLLOW_UP_HI}")
+                        }
+                    },
+                    650L,
+                )
+                return ExecutionResult(
+                    reply = "$title, $ordLabel वीडियो खोल रहा हूँ।",
+                    awaitingAsyncReply = true,
+                )
+            }
+            return ExecutionResult("$title, $ordLabel रिजल्ट पर क्लिक किया है।")
+        }
+        return when (clickRes) {
             DakshAccessibilityService.RESULT_CLICKED ->
-                ExecutionResult("पहला आइटम खोल दिया $title।")
+                ExecutionResult("$ordLabel आइटम खोल दिया $title।")
             DakshAccessibilityService.RESULT_BLOCKED_SENSITIVE ->
                 ExecutionResult("$title, सुरक्षा के लिए यह काम (पैसा / पासवर्ड / डिलीट) आप खुद कन्फ़र्म कर दें।")
             else -> {
@@ -1432,7 +1531,7 @@ object IntentActionRouter {
                         awaitingAsyncReply = true,
                     )
                 } else {
-                    ExecutionResult("$title, स्क्रीन पर कोई आइटम नहीं मिला।")
+                    ExecutionResult("$title, स्क्रीन पर $ordLabel आइटम नहीं मिला।")
                 }
             }
         }
@@ -1447,12 +1546,18 @@ object IntentActionRouter {
         onFallbackToTaskLoop: ((String) -> Unit)?,
     ): ExecutionResult {
         val title = UserPrefs.getUserTitle(context)
-        val cleanedQuery = query.trim()
+        val service = DakshAccessibilityService.instance
+        val fgPkg = service?.getForegroundPackage().orEmpty()
+        val isYouTubeFg = fgPkg.contains("youtube", ignoreCase = true)
+        val parsedYt = if (isYouTubeFg) QueryCleaner.parseYouTubeCommand(userPrompt.ifBlank { query }) else null
+        val cleanedQuery = if (isYouTubeFg) {
+            QueryCleaner.cleanYouTubeQuery(query).ifBlank { parsedYt?.searchQuery.orEmpty() }
+        } else {
+            QueryCleaner.clean(query)
+        }.trim()
         if (cleanedQuery.isEmpty()) {
             return ExecutionResult("$title, क्या सर्च करना है? कृपया फिर से बोलें।")
         }
-        val service = DakshAccessibilityService.instance
-        val fgPkg = service?.getForegroundPackage().orEmpty()
         val inExternalApp = service != null &&
             fgPkg.isNotBlank() &&
             !isSelfOrLauncherPackage(context, fgPkg)
@@ -1463,7 +1568,21 @@ object IntentActionRouter {
 
         service!!.searchInCurrentApp(cleanedQuery) { ok ->
             if (ok) {
-                onAsyncReply?.invoke("$cleanedQuery सर्च कर दिया $title।")
+                if (isYouTubeFg && parsedYt != null && parsedYt.autoPlay && !parsedYt.askAfterSearch && onAsyncReply != null) {
+                    scheduleYouTubeAutoPlay(
+                        channelQuery = cleanedQuery,
+                        preferChannelLatest = parsedYt.preferChannelLatest,
+                        resultOrdinal = parsedYt.targetIndex,
+                        attempt = 1,
+                        maxAttempts = YOUTUBE_PLAY_MAX_ATTEMPTS,
+                        delayMs = 1350L,
+                        onAsyncReply = onAsyncReply,
+                    )
+                } else if (isYouTubeFg) {
+                    onAsyncReply?.invoke(QueryCleaner.SEARCH_FOLLOW_UP_HI)
+                } else {
+                    onAsyncReply?.invoke("$cleanedQuery सर्च कर दिया $title।")
+                }
             } else if (onFallbackToTaskLoop != null) {
                 onFallbackToTaskLoop(userPrompt.ifBlank { cleanedQuery })
             } else {
@@ -1720,24 +1839,31 @@ object IntentActionRouter {
         userPrompt: String = "",
         onAsyncReply: ((String) -> Unit)? = null,
     ): ExecutionResult {
-        val localWantsChannelLatest = rawTarget.contains(LocalCommandParser.YOUTUBE_CHANNEL_LATEST_MARKER) ||
-            LocalCommandParser.wantsYouTubeChannelLatest(userPrompt)
-        val localWantsAutoPlay = localWantsChannelLatest ||
-            rawTarget.contains(LocalCommandParser.YOUTUBE_AUTOPLAY_MARKER) ||
-            run {
-                val lowerPrompt = userPrompt.lowercase()
-                val latinPrompt = LocalCommandParser.transliterateDevanagariToLatin(lowerPrompt)
-                LocalCommandParser.wantsYouTubeAutoPlay(lowerPrompt, latinPrompt)
-            }
         val strippedTarget = rawTarget
             .replace(LocalCommandParser.YOUTUBE_AUTOPLAY_MARKER, "")
             .replace(LocalCommandParser.YOUTUBE_CHANNEL_LATEST_MARKER, "")
+            .replace(LocalCommandParser.YOUTUBE_ASK_MARKER, "")
+            .replace(Regex("""__YT_IDX_\d+__"""), "")
             .trim()
-        val localCleanQuery = QueryCleaner.clean(
-            LocalCommandParser.cleanYouTubeQuery(strippedTarget).ifBlank { strippedTarget },
-        ).ifBlank { strippedTarget }
-        val appContext = context.applicationContext
         val rawSpeechForCleaner = userPrompt.trim().ifBlank { strippedTarget }
+        val parsedPrompt = QueryCleaner.parseYouTubeCommand(rawSpeechForCleaner)
+
+        val explicitAskMarker = rawTarget.contains(LocalCommandParser.YOUTUBE_ASK_MARKER)
+        val askAfterSearch = explicitAskMarker || parsedPrompt.askAfterSearch
+
+        val localWantsChannelLatest = rawTarget.contains(LocalCommandParser.YOUTUBE_CHANNEL_LATEST_MARKER) ||
+            parsedPrompt.preferChannelLatest
+        val localWantsAutoPlay = !askAfterSearch && (
+            localWantsChannelLatest ||
+                rawTarget.contains(LocalCommandParser.YOUTUBE_AUTOPLAY_MARKER) ||
+                parsedPrompt.autoPlay
+            )
+        val localCleanQuery = QueryCleaner.cleanYouTubeQuery(strippedTarget)
+            .ifBlank { parsedPrompt.searchQuery }
+            .ifBlank { strippedTarget }
+        val appContext = context.applicationContext
+        val resultOrdinal = LocalCommandParser.extractYouTubeIndexFromTarget(rawTarget)
+            ?: parsedPrompt.targetIndex
 
         val localWordCount = localCleanQuery.split(Regex("\\s+")).count { it.isNotBlank() }
         val prefs = try {
@@ -1745,7 +1871,8 @@ object IntentActionRouter {
         } catch (_: Exception) {
             null
         }
-        val canUseGemmaCleaner = localWantsAutoPlay &&
+        val canUseGemmaCleaner = !askAfterSearch &&
+            localWantsAutoPlay &&
             localWordCount > 5 &&
             onAsyncReply != null &&
             prefs != null &&
@@ -1759,16 +1886,18 @@ object IntentActionRouter {
                 }
                 val gemmaCleaned = gemmaResult?.first?.trim()
                     ?.takeIf { it.isNotBlank() }
-                    ?.let { QueryCleaner.clean(LocalCommandParser.cleanYouTubeQuery(it).ifBlank { it }).ifBlank { it } }
+                    ?.let { QueryCleaner.cleanYouTubeQuery(it).ifBlank { it } }
                 val finalQuery = gemmaCleaned ?: localCleanQuery
-                val finalAutoPlay = (gemmaResult?.second ?: localWantsAutoPlay) || localWantsChannelLatest
+                val finalAutoPlay = !askAfterSearch &&
+                    ((gemmaResult?.second ?: localWantsAutoPlay) || localWantsChannelLatest)
                 mainHandler.post {
                     launchYouTubeUriAndOptionallyPlay(
                         context = appContext,
                         cleanQuery = finalQuery,
                         wantsAutoPlay = finalAutoPlay,
                         preferChannelLatest = localWantsChannelLatest,
-                        defaultReply = defaultReply,
+                        resultOrdinal = resultOrdinal,
+                        defaultReply = if (!finalAutoPlay) QueryCleaner.SEARCH_FOLLOW_UP_HI else defaultReply,
                         onAsyncReply = onAsyncReply,
                         invokeAsyncCallback = true,
                     )
@@ -1785,7 +1914,8 @@ object IntentActionRouter {
             cleanQuery = localCleanQuery,
             wantsAutoPlay = localWantsAutoPlay,
             preferChannelLatest = localWantsChannelLatest,
-            defaultReply = defaultReply,
+            resultOrdinal = resultOrdinal,
+            defaultReply = if (!localWantsAutoPlay) QueryCleaner.SEARCH_FOLLOW_UP_HI else defaultReply,
             onAsyncReply = onAsyncReply,
             invokeAsyncCallback = false,
         )
@@ -1796,6 +1926,7 @@ object IntentActionRouter {
         cleanQuery: String,
         wantsAutoPlay: Boolean,
         preferChannelLatest: Boolean = false,
+        resultOrdinal: Int = 1,
         defaultReply: String,
         onAsyncReply: ((String) -> Unit)?,
         invokeAsyncCallback: Boolean,
@@ -1830,7 +1961,7 @@ object IntentActionRouter {
 
         if ((wantsAutoPlay || preferChannelLatest) && cleanQuery.isNotEmpty()) {
             if (DakshAccessibilityService.instance == null) {
-                val msg = "$title, YouTube खोल दिया है। पहला वीडियो ऑटो-प्ले करने के लिए Settings में Accessibility Service चालू करें।"
+                val msg = "$title, YouTube सर्च खोल दिया है। वीडियो ऑटो-प्ले करने के लिए Settings में Accessibility Service चालू करें।"
                 if (invokeAsyncCallback) onAsyncReply?.invoke(msg)
                 return ExecutionResult(msg)
             }
@@ -1838,6 +1969,7 @@ object IntentActionRouter {
                 scheduleYouTubeAutoPlay(
                     channelQuery = cleanQuery,
                     preferChannelLatest = preferChannelLatest,
+                    resultOrdinal = resultOrdinal,
                     attempt = 1,
                     maxAttempts = if (preferChannelLatest) YOUTUBE_PLAY_MAX_ATTEMPTS + 4 else YOUTUBE_PLAY_MAX_ATTEMPTS,
                     delayMs = YOUTUBE_PLAY_INITIAL_DELAY_MS,
@@ -1851,16 +1983,14 @@ object IntentActionRouter {
             scheduleYouTubeAutoPlay(
                 channelQuery = cleanQuery,
                 preferChannelLatest = preferChannelLatest,
+                resultOrdinal = resultOrdinal,
                 attempt = 1,
                 maxAttempts = if (preferChannelLatest) YOUTUBE_PLAY_MAX_ATTEMPTS + 4 else YOUTUBE_PLAY_MAX_ATTEMPTS,
                 delayMs = YOUTUBE_PLAY_INITIAL_DELAY_MS,
                 onAsyncReply = {},
             )
-            return ExecutionResult(
-                defaultReply.ifBlank {
-                    if (preferChannelLatest) "$title, लेटेस्ट वीडियो चला रहा हूँ।" else "$title, पहला वीडियो प्ले कर दिया।"
-                },
-            )
+            // Never claim playback already succeeded before verification
+            return ExecutionResult("YouTube पर $cleanQuery खोज दिया है $title, वीडियो खोलने की कोशिश कर रहा हूँ।")
         }
 
         val msg = defaultReply.ifBlank {
@@ -1870,9 +2000,55 @@ object IntentActionRouter {
         return ExecutionResult(msg)
     }
 
+    private fun ordinalHindiLabel(ordinal: Int): String = when (ordinal) {
+        2 -> "दूसरा"
+        3 -> "तीसरा"
+        4 -> "चौथा"
+        else -> "पहला"
+    }
+
+    private fun verifyYouTubePlaybackAfterClick(
+        channelQuery: String,
+        preferChannelLatest: Boolean,
+        resultOrdinal: Int,
+        attempt: Int,
+        maxAttempts: Int,
+        onAsyncReply: (String) -> Unit,
+    ) {
+        mainHandler.postDelayed(
+            {
+                val service = DakshAccessibilityService.instance
+                val title = if (service != null) UserPrefs.getUserTitle(service) else UserPrefs.getUserTitle()
+                if (service != null && service.isYouTubePlayerOpen()) {
+                    val msg = if (preferChannelLatest) {
+                        "$title, लेटेस्ट वीडियो/गाना चला दिया है।"
+                    } else {
+                        "$title, ${ordinalHindiLabel(resultOrdinal)} वीडियो/गाना चला दिया है।"
+                    }
+                    onAsyncReply(msg)
+                } else if (service != null && attempt < maxAttempts) {
+                    scheduleYouTubeAutoPlay(
+                        channelQuery = channelQuery,
+                        preferChannelLatest = preferChannelLatest,
+                        resultOrdinal = resultOrdinal,
+                        channelNavigated = true,
+                        attempt = attempt + 1,
+                        maxAttempts = maxAttempts,
+                        delayMs = YOUTUBE_PLAY_RETRY_DELAY_MS,
+                        onAsyncReply = onAsyncReply,
+                    )
+                } else {
+                    onAsyncReply("$title, YouTube पर \"$channelQuery\" के सर्च रिजल्ट खुले हैं, लेकिन वीडियो प्लेयर अपने आप नहीं खुला — ${QueryCleaner.SEARCH_FOLLOW_UP_HI}")
+                }
+            },
+            700L,
+        )
+    }
+
     private fun scheduleYouTubeAutoPlay(
         channelQuery: String = "",
         preferChannelLatest: Boolean = false,
+        resultOrdinal: Int = 1,
         channelNavigated: Boolean = false,
         attempt: Int,
         maxAttempts: Int = YOUTUBE_PLAY_MAX_ATTEMPTS,
@@ -1891,12 +2067,14 @@ object IntentActionRouter {
                 val clickRes = service.clickYouTubeChannelOrFirstVideo(
                     channelQuery = channelQuery,
                     preferChannelLatest = preferChannelLatest && !channelNavigated,
+                    resultOrdinal = resultOrdinal,
                 )
                 when (clickRes) {
                     DakshAccessibilityService.RESULT_CHANNEL_OPENED -> {
                         scheduleYouTubeAutoPlay(
                             channelQuery = channelQuery,
                             preferChannelLatest = true,
+                            resultOrdinal = resultOrdinal,
                             channelNavigated = true,
                             attempt = attempt + 1,
                             maxAttempts = maxAttempts,
@@ -1908,6 +2086,7 @@ object IntentActionRouter {
                         scheduleYouTubeAutoPlay(
                             channelQuery = channelQuery,
                             preferChannelLatest = false,
+                            resultOrdinal = resultOrdinal,
                             channelNavigated = true,
                             attempt = attempt + 1,
                             maxAttempts = maxAttempts,
@@ -1916,16 +2095,32 @@ object IntentActionRouter {
                         )
                     }
                     DakshAccessibilityService.RESULT_CLICKED ->
-                        onAsyncReply(
-                            if (preferChannelLatest) {
-                                "$title, लेटेस्ट वीडियो प्ले कर दिया।"
-                            } else {
-                                "$title, पहला वीडियो प्ले कर दिया।"
-                            },
+                        verifyYouTubePlaybackAfterClick(
+                            channelQuery = channelQuery,
+                            preferChannelLatest = preferChannelLatest,
+                            resultOrdinal = resultOrdinal,
+                            attempt = attempt,
+                            maxAttempts = maxAttempts,
+                            onAsyncReply = onAsyncReply,
                         )
                     DakshAccessibilityService.RESULT_BLOCKED_SENSITIVE ->
                         onAsyncReply("$title, सुरक्षा के लिए यह काम (पैसा / पासवर्ड / डिलीट) आप खुद कन्फ़र्म कर दें।")
                     else -> {
+                        // Scroll slightly down on early attempts so 2nd/3rd regular video below Shorts/header comes into view
+                        if (attempt == 2 || attempt == 4) {
+                            service.scroll("DOWN")
+                            scheduleYouTubeAutoPlay(
+                                channelQuery = channelQuery,
+                                preferChannelLatest = preferChannelLatest,
+                                resultOrdinal = resultOrdinal,
+                                channelNavigated = channelNavigated,
+                                attempt = attempt + 1,
+                                maxAttempts = maxAttempts,
+                                delayMs = 700L,
+                                onAsyncReply = onAsyncReply,
+                            )
+                            return@postDelayed
+                        }
                         if (attempt == 3 || attempt == 5) {
                             val (compactNodes, nodeList) = service.dumpClickableNodesCompact(maxNodes = 32)
                             if (compactNodes.isNotBlank() && nodeList.isNotEmpty()) {
@@ -1933,9 +2128,10 @@ object IntentActionRouter {
                                 val brain = GeminiBrainClient(SecurePrefsManager(appCtx))
                                 if (brain.hasApiKey()) {
                                     helperScope.launch {
+                                        val ordHint = if (resultOrdinal > 1) "regular (non-Shorts, non-Ad) video result #$resultOrdinal" else "the first regular (non-Shorts, non-Ad) video"
                                         val pickedIdx = withTimeoutOrNull(4500L) {
                                             brain.pickClickableNodeIndex(
-                                                goal = "Play the first matching YouTube video result for '$channelQuery' (skip nav/home/shorts/filter/ad buttons).",
+                                                goal = "Play $ordHint matching YouTube video result for '$channelQuery' (skip nav/home/shorts/filter/ad buttons).",
                                                 compactNodes = compactNodes,
                                                 escalationLevel = 0,
                                                 strictHighQuota = false,
@@ -1946,7 +2142,14 @@ object IntentActionRouter {
                                             if (liveService != null && pickedIdx != null && pickedIdx in nodeList.indices) {
                                                 val aiClickRes = liveService.clickNodeDirect(nodeList[pickedIdx])
                                                 if (aiClickRes == DakshAccessibilityService.RESULT_CLICKED) {
-                                                    onAsyncReply("$title, पहला वीडियो प्ले कर दिया।")
+                                                    verifyYouTubePlaybackAfterClick(
+                                                        channelQuery = channelQuery,
+                                                        preferChannelLatest = preferChannelLatest,
+                                                        resultOrdinal = resultOrdinal,
+                                                        attempt = attempt,
+                                                        maxAttempts = maxAttempts,
+                                                        onAsyncReply = onAsyncReply,
+                                                    )
                                                     return@post
                                                 }
                                                 if (aiClickRes == DakshAccessibilityService.RESULT_BLOCKED_SENSITIVE) {
@@ -1958,6 +2161,7 @@ object IntentActionRouter {
                                                 scheduleYouTubeAutoPlay(
                                                     channelQuery = channelQuery,
                                                     preferChannelLatest = preferChannelLatest,
+                                                    resultOrdinal = resultOrdinal,
                                                     channelNavigated = channelNavigated,
                                                     attempt = attempt + 1,
                                                     maxAttempts = maxAttempts,
@@ -1965,7 +2169,7 @@ object IntentActionRouter {
                                                     onAsyncReply = onAsyncReply,
                                                 )
                                             } else {
-                                                onAsyncReply("$title, YouTube सर्च खुल गया है।")
+                                                onAsyncReply("$title, YouTube पर \"$channelQuery\" के सर्च रिजल्ट खुले हैं, लेकिन ${ordinalHindiLabel(resultOrdinal)} वीडियो प्लेयर अपने आप नहीं खुला — ${QueryCleaner.SEARCH_FOLLOW_UP_HI}")
                                             }
                                         }
                                     }
@@ -1977,6 +2181,7 @@ object IntentActionRouter {
                             scheduleYouTubeAutoPlay(
                                 channelQuery = channelQuery,
                                 preferChannelLatest = preferChannelLatest,
+                                resultOrdinal = resultOrdinal,
                                 channelNavigated = channelNavigated,
                                 attempt = attempt + 1,
                                 maxAttempts = maxAttempts,
@@ -1984,7 +2189,7 @@ object IntentActionRouter {
                                 onAsyncReply = onAsyncReply,
                             )
                         } else {
-                            onAsyncReply("$title, YouTube सर्च खुल गया है।")
+                            onAsyncReply("$title, YouTube पर \"$channelQuery\" के सर्च रिजल्ट खुले हैं, लेकिन ${ordinalHindiLabel(resultOrdinal)} वीडियो प्लेयर अपने आप नहीं खुला — ${QueryCleaner.SEARCH_FOLLOW_UP_HI}")
                         }
                     }
                 }

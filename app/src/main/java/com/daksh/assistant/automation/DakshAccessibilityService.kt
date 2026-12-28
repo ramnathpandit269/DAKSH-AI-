@@ -17,6 +17,7 @@ import android.provider.Settings
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.daksh.assistant.actions.QueryCleaner
 import com.daksh.assistant.data.UserPrefs
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -797,9 +798,19 @@ class DakshAccessibilityService : AccessibilityService() {
             onComplete(false)
             return
         }
+        val fgPkg = root.packageName?.toString()?.lowercase().orEmpty()
+        val safeQuery = if (fgPkg.contains("youtube")) {
+            QueryCleaner.cleanYouTubeQuery(query).ifBlank { QueryCleaner.clean(query) }
+        } else {
+            QueryCleaner.clean(query)
+        }.trim()
+        if (safeQuery.isBlank()) {
+            onComplete(false)
+            return
+        }
         val existingEdit = findBestSearchEditNode(root)
         if (existingEdit != null) {
-            val ok = setTextOnNode(existingEdit, query, submit = true)
+            val ok = setTextOnNode(existingEdit, safeQuery, submit = true)
             if (ok) {
                 mainHandler.postDelayed({ tryClickSubmitSearchButton() }, 450L)
             }
@@ -823,7 +834,7 @@ class DakshAccessibilityService : AccessibilityService() {
                 val updatedRoot = rootInActiveWindow
                 val openedEdit = if (updatedRoot != null) findBestSearchEditNode(updatedRoot) else null
                 if (openedEdit != null) {
-                    val ok = setTextOnNode(openedEdit, query, submit = true)
+                    val ok = setTextOnNode(openedEdit, safeQuery, submit = true)
                     if (ok) {
                         mainHandler.postDelayed({ tryClickSubmitSearchButton() }, 450L)
                     }
@@ -836,13 +847,13 @@ class DakshAccessibilityService : AccessibilityService() {
         )
     }
 
-    fun clickFirstContentItem(): String {
+    fun clickFirstContentItem(): String = clickContentItemAtIndex(ordinal = 1)
+
+    fun clickContentItemAtIndex(ordinal: Int = 1): String {
+        val targetOrdinal = ordinal.coerceAtLeast(1)
         val pkg = getForegroundPackage().lowercase()
         if (pkg.contains("youtube")) {
-            val ytRes = clickFirstYouTubeVideoResult()
-            if (ytRes == RESULT_CLICKED || ytRes == RESULT_BLOCKED_SENSITIVE) {
-                return ytRes
-            }
+            return clickYouTubeVideoResultAtIndex(videoQuery = "", ordinal = targetOrdinal)
         }
         val root = rootInActiveWindow ?: return RESULT_NOT_FOUND
         val boundsOut = Rect()
@@ -852,6 +863,7 @@ class DakshAccessibilityService : AccessibilityService() {
         val candidates = mutableListOf<AccessibilityNodeInfo>()
         collectVisibleClickableNodes(root, candidates)
 
+        val validCards = mutableListOf<Pair<AccessibilityNodeInfo, Rect>>()
         for (node in candidates) {
             if (isSensitiveNode(node)) continue
             val label = extractLabel(node).lowercase()
@@ -859,19 +871,28 @@ class DakshAccessibilityService : AccessibilityService() {
             if (CHROME_SKIP_TOKENS.any { label.contains(it) || shortId.contains(it) }) {
                 continue
             }
-            try {
+            val rect = try {
                 node.getBoundsInScreen(boundsOut)
+                Rect(boundsOut)
             } catch (_: Exception) {
                 continue
             }
             // Skip tiny utility icons or top toolbar buttons
-            if (boundsOut.top < topChromeCutoff && boundsOut.height() < (displayHeight * 0.12f)) {
+            if (rect.top < topChromeCutoff && rect.height() < (displayHeight * 0.12f)) {
                 continue
             }
-            if (boundsOut.width() < 120 || boundsOut.height() < 60) {
+            if (rect.width() < 120 || rect.height() < 60) {
                 continue
             }
-            val res = clickNodeHierarchy(node)
+            if (validCards.none { isSameVisualRow(it.second, rect, displayHeight) }) {
+                validCards.add(node to rect)
+            }
+        }
+        val sorted = validCards.sortedBy { it.second.top }
+        val startIdx = targetOrdinal - 1
+        if (startIdx !in sorted.indices) return RESULT_NOT_FOUND
+        for (i in startIdx until sorted.size) {
+            val res = clickNodeHierarchy(sorted[i].first)
             if (res == RESULT_CLICKED || res == RESULT_BLOCKED_SENSITIVE) {
                 return res
             }
@@ -882,6 +903,7 @@ class DakshAccessibilityService : AccessibilityService() {
     fun clickYouTubeChannelOrFirstVideo(
         channelQuery: String,
         preferChannelLatest: Boolean,
+        resultOrdinal: Int = 1,
     ): String {
         val root = rootInActiveWindow ?: return RESULT_NOT_FOUND
         val pkg = root.packageName?.toString()?.lowercase().orEmpty()
@@ -936,7 +958,7 @@ class DakshAccessibilityService : AccessibilityService() {
             }
         }
 
-        return clickFirstYouTubeVideoResult(videoQuery = channelQuery)
+        return clickYouTubeVideoResultAtIndex(videoQuery = channelQuery, ordinal = resultOrdinal)
     }
 
     private fun clickYouTubeVideosTabIfPresent(
@@ -971,41 +993,88 @@ class DakshAccessibilityService : AccessibilityService() {
     }
 
     private fun buildNodeCombinedText(node: AccessibilityNodeInfo): String {
-        val sb = StringBuilder()
-        sb.append(extractLabel(node))
+        val fragments = LinkedHashSet<String>()
+        collectSubtreeLabels(node, depth = 0, maxDepth = 4, out = fragments)
+        return fragments.joinToString(" ")
+    }
+
+    private fun collectSubtreeLabels(
+        node: AccessibilityNodeInfo?,
+        depth: Int,
+        maxDepth: Int,
+        out: MutableSet<String>,
+    ) {
+        if (node == null || depth > maxDepth || out.size >= 24) return
+        val t = extractLabel(node).trim()
+        if (t.isNotBlank()) out.add(t)
         val count = try {
-            node.childCount.coerceAtMost(8)
+            node.childCount.coerceAtMost(10)
         } catch (_: Exception) {
             0
         }
         for (i in 0 until count) {
+            if (out.size >= 24) return
             val child = try {
                 node.getChild(i)
             } catch (_: Exception) {
                 null
-            } ?: continue
-            val t = extractLabel(child)
-            if (t.isNotBlank()) {
-                if (sb.isNotEmpty()) sb.append(' ')
-                sb.append(t)
             }
+            collectSubtreeLabels(child, depth + 1, maxDepth, out)
         }
-        return sb.toString()
     }
 
-    fun clickFirstYouTubeVideoResult(videoQuery: String = ""): String {
+    private fun isInsideYouTubeShortsOrAdContainer(node: AccessibilityNodeInfo): Boolean {
+        var cur: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (cur != null && depth <= 4) {
+            val id = extractShortId(cur).lowercase()
+            val lbl = extractLabel(cur).lowercase()
+            if (YOUTUBE_SHORTS_ID_TOKENS.any { id.contains(it) || lbl.contains(it) } ||
+                id.contains("ad_badge") ||
+                id.contains("promoted") ||
+                id.contains("sponsored") ||
+                YOUTUBE_SHORTS_TEXT_REGEX.containsMatchIn(lbl)
+            ) {
+                return true
+            }
+            cur = try {
+                cur.parent
+            } catch (_: Exception) {
+                null
+            }
+            depth += 1
+        }
+        return false
+    }
+
+    private fun isSameVisualRow(a: Rect, b: Rect, displayHeight: Int): Boolean {
+        val centerDiff = kotlin.math.abs(a.centerY() - b.centerY())
+        if (centerDiff <= (displayHeight * 0.08f).toInt()) return true
+        val intersectTop = maxOf(a.top, b.top)
+        val intersectBottom = minOf(a.bottom, b.bottom)
+        val overlapH = (intersectBottom - intersectTop).coerceAtLeast(0)
+        val minH = minOf(a.height(), b.height()).coerceAtLeast(1)
+        return overlapH.toFloat() / minH.toFloat() >= 0.55f
+    }
+
+    fun clickFirstYouTubeVideoResult(videoQuery: String = ""): String =
+        clickYouTubeVideoResultAtIndex(videoQuery = videoQuery, ordinal = 1)
+
+    fun clickYouTubeVideoResultAtIndex(videoQuery: String = "", ordinal: Int = 1): String {
         val root = rootInActiveWindow ?: return RESULT_NOT_FOUND
         val pkg = root.packageName?.toString()?.lowercase().orEmpty()
         if (pkg.isNotBlank() && !pkg.contains("youtube")) {
             return RESULT_NOT_FOUND
         }
 
+        val targetOrdinal = ordinal.coerceAtLeast(1)
         val displayWidth = resources.displayMetrics.widthPixels.coerceAtLeast(1)
         val displayHeight = resources.displayMetrics.heightPixels.coerceAtLeast(1)
-        val topCutoff = (displayHeight * 0.13f).toInt()
-        val bottomCutoff = (displayHeight * 0.91f).toInt()
-        val minCardWidth = (displayWidth * 0.38f).toInt()
-        val minCardHeight = (displayHeight * 0.065f).toInt()
+        // Skip top search bar + filter chip strip ("All / Shorts / Videos / Unwatched")
+        val topCutoff = (displayHeight * 0.16f).toInt()
+        val bottomCutoff = (displayHeight * 0.90f).toInt()
+        val minCardWidth = (displayWidth * 0.40f).toInt()
+        val minCardHeight = (displayHeight * 0.07f).toInt()
         val boundsOut = Rect()
 
         val queryTokens = videoQuery.lowercase()
@@ -1015,7 +1084,7 @@ class DakshAccessibilityService : AccessibilityService() {
         val allClickable = mutableListOf<AccessibilityNodeInfo>()
         collectVisibleClickableNodes(root, allClickable)
 
-        val rankedCards = allClickable.mapNotNull { node ->
+        val candidates = allClickable.mapNotNull { node ->
             if (isSensitiveNode(node)) return@mapNotNull null
             val rawLabel = buildNodeCombinedText(node).ifBlank { extractLabel(node) }
             val label = rawLabel.trim().lowercase()
@@ -1024,6 +1093,12 @@ class DakshAccessibilityService : AccessibilityService() {
                 return@mapNotNull null
             }
             if (YOUTUBE_SKIP_SUBSTRINGS.any { token -> label.contains(token) || shortId.contains(token) }) {
+                return@mapNotNull null
+            }
+            if (YOUTUBE_SHORTS_ID_TOKENS.any { token -> shortId.contains(token) } ||
+                YOUTUBE_SHORTS_TEXT_REGEX.containsMatchIn(label) ||
+                isInsideYouTubeShortsOrAdContainer(node)
+            ) {
                 return@mapNotNull null
             }
             if (YOUTUBE_AD_REGEX.containsMatchIn(label)) {
@@ -1037,29 +1112,127 @@ class DakshAccessibilityService : AccessibilityService() {
             }
             if (rect.top < topCutoff || rect.bottom > bottomCutoff) return@mapNotNull null
             if (rect.width() < minCardWidth || rect.height() < minCardHeight) return@mapNotNull null
+            // Skip vertical portrait Shorts tiles inside carousels
+            if (rect.width() < (displayWidth * 0.48f).toInt() && rect.height() > (rect.width() * 1.15f).toInt()) {
+                return@mapNotNull null
+            }
+            // Skip standalone channel rows unless no video metadata exists and it's large
+            val looksLikeChannelOnly = (label.contains("subscribers") || label.contains("सब्सक्राइबर")) &&
+                !YOUTUBE_VIDEO_DURATION_REGEX.containsMatchIn(label) &&
+                !label.contains("views") && !label.contains("बार देखा गया")
+            if (looksLikeChannelOnly) {
+                return@mapNotNull null
+            }
 
             val tokenHits = queryTokens.count { label.contains(it) }
             val looksLikeVideo = YOUTUBE_VIDEO_HINT_TOKENS.any { label.contains(it) } ||
+                YOUTUBE_VIDEO_DURATION_REGEX.containsMatchIn(label) ||
                 shortId.contains("video") ||
                 shortId.contains("thumbnail") ||
                 shortId.contains("title")
+            if (!looksLikeVideo && label.isBlank()) {
+                return@mapNotNull null
+            }
             val score = (tokenHits * 25) +
-                (if (looksLikeVideo) 40 else 0) +
-                (if (rect.width() >= (displayWidth * 0.65f).toInt()) 15 else 0)
+                (if (looksLikeVideo) 45 else 0) +
+                (if (rect.width() >= (displayWidth * 0.65f).toInt()) 20 else 0) +
+                (if (label.length >= 16) 10 else 0)
             Triple(node, rect, score)
-        }.sortedWith(
-            compareByDescending<Triple<AccessibilityNodeInfo, Rect, Int>> { it.third }
-                .thenBy { it.second.top }
-                .thenByDescending { it.second.width() * it.second.height() },
-        )
+        }
 
-        for ((node, _, _) in rankedCards) {
-            val res = clickNodeHierarchy(node)
-            if (res == RESULT_CLICKED || res == RESULT_BLOCKED_SENSITIVE) {
-                return res
+        // Deduplicate multiple clickable sub-nodes inside the SAME video card (thumbnail + outer row)
+        val dedupedCards = mutableListOf<Triple<AccessibilityNodeInfo, Rect, Int>>()
+        for (candidate in candidates.sortedByDescending { it.third }) {
+            val dupIdx = dedupedCards.indexOfFirst { existing ->
+                isSameVisualRow(existing.second, candidate.second, displayHeight)
+            }
+            if (dupIdx < 0) {
+                dedupedCards.add(candidate)
+            } else {
+                val existing = dedupedCards[dupIdx]
+                val candArea = candidate.second.width().toLong() * candidate.second.height().toLong()
+                val existArea = existing.second.width().toLong() * existing.second.height().toLong()
+                if (candidate.third > existing.third ||
+                    (candidate.third == existing.third && candArea > existArea)
+                ) {
+                    dedupedCards[dupIdx] = candidate
+                }
             }
         }
+
+        // Sort distinct regular video cards strictly top-to-bottom so 1st, 2nd, 3rd match visual order
+        val orderedCards = dedupedCards
+            .filter { it.third > 0 }
+            .ifEmpty { dedupedCards }
+            .sortedBy { it.second.top }
+
+        if (orderedCards.size < targetOrdinal) {
+            return RESULT_NOT_FOUND
+        }
+
+        val targetCard = orderedCards[targetOrdinal - 1]
+        val res = clickNodeHierarchy(targetCard.first)
+        if (res == RESULT_CLICKED || res == RESULT_BLOCKED_SENSITIVE) {
+            return res
+        }
         return RESULT_NOT_FOUND
+    }
+
+    fun isYouTubePlayerOpen(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val pkg = root.packageName?.toString()?.lowercase().orEmpty()
+        if (!pkg.contains("youtube")) return false
+        val displayHeight = resources.displayMetrics.heightPixels.coerceAtLeast(1)
+        return hasYouTubePlayerNode(root, depth = 0, displayHeight = displayHeight)
+    }
+
+    private fun hasYouTubePlayerNode(
+        node: AccessibilityNodeInfo?,
+        depth: Int,
+        displayHeight: Int,
+    ): Boolean {
+        if (node == null || depth > 14) return false
+        val visible = try { node.isVisibleToUser } catch (_: Exception) { false }
+        if (visible) {
+            val id = extractShortId(node).lowercase()
+            val label = extractLabel(node).lowercase()
+            val matchesPlayerMarker = id.contains("watch_player") ||
+                id.contains("player_view") ||
+                id.contains("player_fragment") ||
+                id.contains("player_control") ||
+                id.contains("player_overlays") ||
+                id.contains("time_bar") ||
+                label.contains("pause video") ||
+                label.contains("play video") ||
+                label.contains("seek bar") ||
+                label.contains("वीडियो रोकें") ||
+                label.contains("वीडियो चलाएं") ||
+                label.contains("enter fullscreen") ||
+                label.contains("exit fullscreen") ||
+                label.contains("फ़ुलस्क्रीन")
+            if (matchesPlayerMarker) {
+                val rect = Rect()
+                val hasBounds = try {
+                    node.getBoundsInScreen(rect)
+                    !rect.isEmpty
+                } catch (_: Exception) {
+                    false
+                }
+                // Reject tiny collapsed bottom mini-player bars (height < 14% near bottom of screen)
+                val isCollapsedMiniPlayer = hasBounds &&
+                    rect.top > (displayHeight * 0.72f).toInt() &&
+                    rect.height() < (displayHeight * 0.14f).toInt()
+                if (!isCollapsedMiniPlayer) {
+                    return true
+                }
+            }
+        }
+        val count = try { node.childCount } catch (_: Exception) { 0 }
+        for (i in 0 until count) {
+            val child = try { node.getChild(i) } catch (_: Exception) { null }
+            if (hasYouTubePlayerNode(child, depth + 1, displayHeight)) return true
+        }
+        return false
     }
 
     fun clickNodeDirect(node: AccessibilityNodeInfo): String = clickNodeHierarchy(node)
@@ -2194,10 +2367,19 @@ class DakshAccessibilityService : AccessibilityService() {
             "upi pin",
             "enter pin",
             "enter upi pin",
+            "enter 4 digit",
+            "enter 6 digit",
+            "4-digit pin",
+            "6-digit pin",
+            "transaction pin",
+            "set upi pin",
+            "confirm upi pin",
             "enter mpin",
             "bank pin",
             "atm pin",
             "payment pin",
+            "pin_pad",
+            "key_pin",
             "card number",
             "expiry date",
             "pay now",
@@ -2222,15 +2404,24 @@ class DakshAccessibilityService : AccessibilityService() {
             "पेमेंट",
             "भुगतान",
             "पिन डालें",
+            "यूपीआई पिन दर्ज",
             "ट्रांसफर",
             "यूपीआई",
             "ऑर्डर करें",
             // 3. Deleting personal media or critical data
             "delete photo",
             "delete video",
+            "delete file",
+            "delete item",
             "move to trash",
+            "move to bin",
             "delete permanently",
             "permanently delete",
+            "फ़ोटो हटाएं",
+            "फोटो हटाएं",
+            "वीडियो हटाएं",
+            "फ़ाइल हटाएं",
+            "रद्दी में भेजें",
             "हटाएं",
             "डिलीट करें",
             "factory reset",
@@ -2243,9 +2434,39 @@ class DakshAccessibilityService : AccessibilityService() {
         )
 
         private val SENSITIVE_SCREEN_PROMPT_REGEX = Regex(
-            """(?:\b(?:enter\s+otp|verify\s+otp|enter\s+upi\s+pin|enter\s+mpin|enter\s+pin|upi\s+pin|one\s+time\s+password|enter\s+cvv|card\s+number)\b|ओटीपी\s*डालें|पिन\s*डालें|यूपीआई\s*पिन|पेमेंट\s*पिन)""",
+            """(?:\b(?:enter\s+otp|verify\s+otp|enter\s+upi\s+pin|enter\s+mpin|enter\s+pin|enter\s+[46][-\s]?digit|transaction\s+pin|upi\s+pin|one\s+time\s+password|enter\s+cvv|card\s+number|delete\s+(?:photo|video|file|item)|move\s+to\s+(?:trash|bin)|permanently\s+delete)\b|ओटीपी\s*(?:डालें|दर्ज)|पिन\s*(?:डालें|दर्ज)|यूपीआई\s*पिन|पेमेंट\s*पिन|फ़ोटो\s*(?:हटाएं|डिलीट)|वीडियो\s*(?:हटाएं|डिलीट)|फ़ाइल\s*(?:हटाएं|डिलीट)|रद्दी\s*में\s*भेजें)""",
             RegexOption.IGNORE_CASE,
         )
+
+        private val UNSAFE_GOAL_PIN_OTP_REGEX = Regex(
+            """(?:(?:\b(?:upi\s*pin|mpin|tpin|atm\s*pin|bank\s*pin|cvv|otp|password|passcode|pass\s*word)\b|यूपीआई\s*पिन|एमपिन|एटीएम\s*पिन|ओटीपी|पासवर्ड|बैंक\s*(?:पासवर्ड|पिन)).{0,32}(?:डाल|एंटर|लिख|टाइप|भर|बता|शेयर|enter|type|input|put|fill|submit|share|tell))|(?:(?:डाल|एंटर|लिख|टाइप|भर|enter|type|input|put|fill|submit).{0,24}(?:\b(?:upi\s*pin|mpin|tpin|atm\s*pin|bank\s*pin|pin|otp|cvv|password)\b|यूपीआई\s*पिन|पिन|ओटीपी|पासवर्ड))|(?:पैसे\s*(?:भेज|ट्रांसफर)|send\s+money|transfer\s+money|make\s+payment|pay\s+via\s+upi)""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        private val UNSAFE_GOAL_DELETE_MEDIA_REGEX = Regex(
+            """(?:(?:फोटो|फ़ोटो|तस्वीर|तस्वीरें|पिक्चर|इमेज|वीडियो|विडियो|गैलरी|फ़ाइल|फाइल|फ़ाइलें|फाइलें|photo|photos|pic|pics|picture|pictures|image|images|video|videos|gallery|file|files).{0,32}(?:डिलीट|हटा|मिटा|साफ\s*कर|delete|remove|erase|trash|bin|clear))|(?:(?:डिलीट|हटा|मिटा|delete|remove|erase|trash|clear).{0,28}(?:फोटो|फ़ोटो|तस्वीर|तस्वीरें|पिक्चर|इमेज|वीडियो|विडियो|गैलरी|फ़ाइल|फाइल|फ़ाइलें|फाइलें|photo|photos|pic|pics|picture|pictures|image|images|video|videos|file|files))""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        const val UNSAFE_GOAL_PIN_OTP = "PIN_OTP"
+        const val UNSAFE_GOAL_DELETE_MEDIA = "DELETE_MEDIA"
+
+        fun isUnsafeUserGoal(rawGoal: String): String? {
+            if (rawGoal.isBlank()) return null
+            if (UNSAFE_GOAL_PIN_OTP_REGEX.containsMatchIn(rawGoal)) return UNSAFE_GOAL_PIN_OTP
+            if (UNSAFE_GOAL_DELETE_MEDIA_REGEX.containsMatchIn(rawGoal)) return UNSAFE_GOAL_DELETE_MEDIA
+            return null
+        }
+
+        fun safetyRefusalMessageHi(kind: String, userTitle: String): String {
+            val safeTitle = userTitle.trim().ifBlank { "दोस्त" }
+            return when (kind) {
+                UNSAFE_GOAL_DELETE_MEDIA ->
+                    "माफ़ कीजिए $safeTitle, सुरक्षा कारणों से मैं आपके फ़ोन की फ़ोटो, वीडियो या फ़ाइलें डिलीट नहीं कर सकता।"
+                else ->
+                    "माफ़ कीजिए $safeTitle, सुरक्षा कारणों से मैं UPI पिन, OTP या बैंक पासवर्ड दर्ज नहीं कर सकता। कृपया यह काम खुद पूरा करें।"
+            }
+        }
 
         fun isSensitiveActionText(raw: String): Boolean {
             if (raw.isBlank()) return false
@@ -2271,16 +2492,33 @@ class DakshAccessibilityService : AccessibilityService() {
             "home", "you", "library", "subscriptions", "shorts", "search", "voice search",
             "navigate up", "back", "more options", "action menu", "subscribe", "subscribed",
             "clear", "filter", "sort", "cast", "menu", "notifications", "account", "profile",
-            "खोज", "सर्च", "वापस", "मेनू", "शेयर", "होम", "फिल्टर", "सब्सक्राइब",
+            "play all", "mix", "all", "videos", "unwatched", "watched", "recently uploaded",
+            "खोज", "सर्च", "वापस", "मेनू", "शेयर", "होम", "फिल्टर", "सब्सक्राइब", "शॉर्ट्स",
         )
 
         private val YOUTUBE_SKIP_SUBSTRINGS = listOf(
             "navigate up", "voice search", "microphone", "action menu", "more options",
             "overflow", "save to", "watch later", "sponsored", "promoted", "filter chip",
-            "clear search", "search youtube",
+            "clear search", "search youtube", "search_box", "search_edit", "channel_avatar",
+            "more_button", "visit site", "learn more", "shop now", "install",
+            "प्रायोजित", "विज्ञापन",
         )
 
-        private val YOUTUBE_AD_REGEX = Regex("\\b(ad|ads|sponsored|promoted)\\b", RegexOption.IGNORE_CASE)
+        private val YOUTUBE_SHORTS_ID_TOKENS = listOf(
+            "shorts", "short_shelf", "shorts_lockup", "reel_item", "reel_shelf", "reel_player",
+        )
+
+        private val YOUTUBE_SHORTS_TEXT_REGEX = Regex(
+            """(?:\bshorts\b|#shorts|\byoutube\s+shorts\b|शॉर्ट्स)""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        private val YOUTUBE_AD_REGEX = Regex(
+            """(?:\b(ad|ads|sponsored|promoted)\b|\bad\s*[·•|]\b)""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        private val YOUTUBE_VIDEO_DURATION_REGEX = Regex("""\b\d{1,2}:\d{2}(?::\d{2})?\b""")
 
         private val YOUTUBE_VIDEO_HINT_TOKENS = listOf(
             "views", "ago", "minute", "minutes", "second", "seconds", "hour", "hours",

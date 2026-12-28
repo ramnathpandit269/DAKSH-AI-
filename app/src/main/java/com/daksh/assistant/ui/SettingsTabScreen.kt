@@ -542,6 +542,10 @@ fun SettingsTabScreen(
                             onToggleAutoReadNotifications = onToggleAutoReadNotifications,
                         )
 
+                        WhatsAppAutoReplySettingsCard(
+                            accentColor = Color(activePersona.primaryColorHex),
+                        )
+
                         OverlayServicePanel(
                             hasOverlayPermission = hasOverlayPermission,
                             hasNotificationPermission = hasNotificationPermission,

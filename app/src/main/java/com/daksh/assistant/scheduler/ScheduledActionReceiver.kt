@@ -52,13 +52,17 @@ class ScheduledActionReceiver : BroadcastReceiver() {
                 ensureNotificationChannel(appCtx, nm)
 
                 val title = UserPrefs.getUserTitle(appCtx).ifBlank { "दोस्त" }
-                val spokenAlert = "$title, समय हो गया है: ${scheduled.displayLabel}।"
+                val resolved = ScheduledActionManager.resolveTargetIntent(appCtx, scheduled)
+                val spokenAlert = if (!resolved.canAutoLaunch && scheduled.type != ScheduledActionType.REMINDER) {
+                    "$title, ${resolved.notificationText}"
+                } else {
+                    "$title, समय हो गया है: ${scheduled.displayLabel}।"
+                }
 
-                val targetIntent = ScheduledActionManager.buildTargetIntent(appCtx, scheduled)
                 val actionPendingIntent = PendingIntent.getActivity(
                     appCtx,
                     (actionId.toInt() * 10) + 1,
-                    targetIntent,
+                    resolved.intent,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                 )
 
@@ -86,13 +90,13 @@ class ScheduledActionReceiver : BroadcastReceiver() {
                 val notification = NotificationCompat.Builder(appCtx, CHANNEL_ID)
                     .setSmallIcon(R.mipmap.ic_launcher)
                     .setContentTitle("समय हो गया: ${scheduled.type.labelHi}")
-                    .setContentText(scheduled.displayLabel)
+                    .setContentText(resolved.notificationText)
                     .setStyle(NotificationCompat.BigTextStyle().bigText(spokenAlert))
                     .setPriority(NotificationCompat.PRIORITY_HIGH)
                     .setCategory(NotificationCompat.CATEGORY_ALARM)
                     .setAutoCancel(true)
                     .setContentIntent(openAppPendingIntent)
-                    .addAction(0, scheduled.type.buttonLabelHi, actionPendingIntent)
+                    .addAction(0, resolved.buttonLabelHi, actionPendingIntent)
                     .addAction(0, "Dismiss", dismissPendingIntent)
                     .build()
 
@@ -102,8 +106,8 @@ class ScheduledActionReceiver : BroadcastReceiver() {
 
                 // Android 14/15 BAL-safe rule: auto-launch ONLY when Daksh foreground UI or visible overlay is active
                 val canAutoLaunch = ScheduledActionManager.isAppForeground || FloatingDakshService.isRunning.value
-                if (canAutoLaunch && scheduled.type != ScheduledActionType.REMINDER) {
-                    runCatching { appCtx.startActivity(targetIntent) }
+                if (canAutoLaunch && resolved.canAutoLaunch && scheduled.type != ScheduledActionType.REMINDER) {
+                    runCatching { appCtx.startActivity(resolved.intent) }
                 }
 
                 speakShortAlertSafe(appCtx, spokenAlert)

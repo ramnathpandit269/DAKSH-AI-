@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -62,6 +63,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -72,6 +75,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.daksh.assistant.device.DeviceStatsReader
+import com.daksh.assistant.notifications.NotificationPrefs
 import com.daksh.assistant.notifications.NotificationRadarService
 import com.daksh.assistant.plugins.PluginConnectorState
 import com.daksh.assistant.plugins.PluginManager
@@ -407,6 +411,16 @@ fun PluginsConnectorPanel(
                         ),
                     )
                 }
+                if (tool == DakshTool.WHATSAPP_TOOLS) {
+                    WhatsAppAutoReplySettingsCard(accentColor = accentColor)
+                }
+            }
+            val q = searchQuery.trim().lowercase()
+            val showAutoReplyForQuery = q.isNotEmpty() &&
+                DakshTool.WHATSAPP_TOOLS !in filteredAppTools &&
+                (q.contains("auto") || q.contains("reply") || q.contains("ऑटो") || q.contains("रिप्लाई") || q.contains("whatsapp"))
+            if (showAutoReplyForQuery) {
+                WhatsAppAutoReplySettingsCard(accentColor = accentColor)
             }
         }
     }
@@ -722,4 +736,170 @@ private fun AddCustomWebhookDialog(
             }
         },
     )
+}
+
+@Composable
+fun WhatsAppAutoReplySettingsCard(
+    accentColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val autoReplyEnabled by NotificationPrefs.autoReplyEnabledFlow.collectAsStateWithLifecycle()
+    val savedReplyText by NotificationPrefs.autoReplyTextFlow.collectAsStateWithLifecycle()
+    var draftText by remember { mutableStateOf(savedReplyText) }
+
+    LaunchedEffect(Unit) {
+        NotificationPrefs.isWhatsAppAutoReplyEnabled(context)
+        draftText = NotificationPrefs.getWhatsAppAutoReplyText(context)
+    }
+
+    LaunchedEffect(savedReplyText) {
+        if (draftText != savedReplyText) {
+            draftText = savedReplyText
+        }
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(PanelElevated.copy(alpha = 0.65f))
+            .border(
+                width = 1.dp,
+                color = if (autoReplyEnabled) accentColor.copy(alpha = 0.45f) else EmeraldSubtleBorder,
+                shape = RoundedCornerShape(12.dp),
+            )
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+            .testTag("whatsapp_auto_reply_card"),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = "जवाब न मिलने पर ऑटो-रिप्लाई",
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontFamily = NotoSansDevanagariFontFamily,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    color = if (autoReplyEnabled) TextPrimary else TextSecondary,
+                )
+                Text(
+                    text = "1:1 WhatsApp पर 4 सेकंड में जवाब न देने पर बिना स्क्रीन खोले रिप्लाई (ग्रुप/प्रोमो ब्लॉक, 20 मिनट कूलडाउन)",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = NotoSansDevanagariFontFamily,
+                        fontSize = 10.5.sp,
+                        lineHeight = 15.sp,
+                    ),
+                    color = TextMuted,
+                )
+            }
+            Switch(
+                checked = autoReplyEnabled,
+                onCheckedChange = { enabled ->
+                    NotificationPrefs.setWhatsAppAutoReplyEnabled(context, enabled)
+                },
+                modifier = Modifier
+                    .semantics { contentDescription = "जवाब न मिलने पर ऑटो-रिप्लाई टॉगल" }
+                    .testTag("whatsapp_auto_reply_switch"),
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = VoidBlack,
+                    checkedTrackColor = accentColor,
+                    uncheckedThumbColor = TextSecondary,
+                    uncheckedTrackColor = PanelElevated,
+                    uncheckedBorderColor = EmeraldSubtleBorder,
+                ),
+            )
+        }
+
+        OutlinedTextField(
+            value = draftText,
+            onValueChange = { draftText = it },
+            label = {
+                Text(
+                    text = "ऑटो-रिप्लाई संदेश",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = NotoSansDevanagariFontFamily,
+                    ),
+                )
+            },
+            minLines = 2,
+            maxLines = 4,
+            shape = RoundedCornerShape(10.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = accentColor,
+                unfocusedBorderColor = EmeraldSubtleBorder,
+                focusedTextColor = TextPrimary,
+                unfocusedTextColor = TextPrimary,
+                cursorColor = accentColor,
+                focusedContainerColor = VoidBlack.copy(alpha = 0.45f),
+                unfocusedContainerColor = VoidBlack.copy(alpha = 0.3f),
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("whatsapp_auto_reply_text_input"),
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Button(
+                onClick = {
+                    val toSave = draftText.trim().ifBlank { NotificationPrefs.DEFAULT_WHATSAPP_AUTO_REPLY_TEXT }
+                    NotificationPrefs.setWhatsAppAutoReplyText(context, toSave)
+                    draftText = toSave
+                    Toast.makeText(context, "ऑटो-रिप्लाई संदेश सेव हो गया ✅", Toast.LENGTH_SHORT).show()
+                },
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = accentColor,
+                    contentColor = VoidBlack,
+                ),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("save_whatsapp_auto_reply_button"),
+            ) {
+                Text(
+                    text = "सेव करें",
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontFamily = NotoSansDevanagariFontFamily,
+                        fontWeight = FontWeight.Bold,
+                    ),
+                )
+            }
+            TextButton(
+                onClick = {
+                    NotificationPrefs.setWhatsAppAutoReplyText(
+                        context,
+                        NotificationPrefs.DEFAULT_WHATSAPP_AUTO_REPLY_TEXT,
+                    )
+                    draftText = NotificationPrefs.DEFAULT_WHATSAPP_AUTO_REPLY_TEXT
+                    Toast.makeText(context, "डिफ़ॉल्ट संदेश रीसेट हुआ", Toast.LENGTH_SHORT).show()
+                },
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("reset_whatsapp_auto_reply_button"),
+            ) {
+                Text(
+                    text = "डिफ़ॉल्ट",
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontFamily = NotoSansDevanagariFontFamily,
+                    ),
+                    color = TextSecondary,
+                )
+            }
+        }
+    }
 }
