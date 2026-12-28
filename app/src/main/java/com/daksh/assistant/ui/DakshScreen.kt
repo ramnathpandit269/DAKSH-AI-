@@ -162,6 +162,7 @@ fun DakshScreen(
     onSaveUserTitleClicked: () -> Unit = {},
     onToggleWhatsAppConfirmBeforeSend: (Boolean) -> Unit = {},
     onToggleVoiceBoost: (Boolean) -> Unit = {},
+    onToggleHighAccuracyAudio: (Boolean) -> Unit = {},
     agentTimelineState: AgentTimelineUiState = AgentTimelineUiState(),
     agentInlineReplyInput: String = "",
     isAgentPromptListening: Boolean = false,
@@ -358,6 +359,7 @@ fun DakshScreen(
                             onSaveUserTitleClicked = onSaveUserTitleClicked,
                             onToggleWhatsAppConfirmBeforeSend = onToggleWhatsAppConfirmBeforeSend,
                             onToggleVoiceBoost = onToggleVoiceBoost,
+                            onToggleHighAccuracyAudio = onToggleHighAccuracyAudio,
                             onToggleTool = onToggleTool,
                         )
                     }

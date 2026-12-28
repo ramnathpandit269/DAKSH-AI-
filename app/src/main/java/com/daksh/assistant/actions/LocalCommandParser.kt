@@ -4,6 +4,7 @@ import com.daksh.assistant.brain.DakshAction
 import com.daksh.assistant.brain.GeminiBrainClient
 import com.daksh.assistant.data.PersonaRegistry
 import com.daksh.assistant.data.UserPrefs
+import com.daksh.assistant.media.DownloadsShareHelper
 import com.daksh.assistant.memory.WorkflowMemoryStore
 
 data class LocalCommand(
@@ -35,6 +36,7 @@ object LocalCommandParser {
     const val ACTION_YOUTUBE_SEARCH = "YOUTUBE_SEARCH"
     const val ACTION_WHATSAPP_MESSAGE = "WHATSAPP_MESSAGE"
     const val ACTION_WHATSAPP_TYPE_SEND = "WHATSAPP_TYPE_SEND"
+    const val ACTION_WHATSAPP_SHARE_DOWNLOAD = "WHATSAPP_SHARE_DOWNLOAD"
     const val ACTION_DISMISS_FOLLOW_UP = "DISMISS_FOLLOW_UP"
     const val ACTION_IN_APP_SCROLL = "IN_APP_SCROLL"
     const val ACTION_IN_APP_SEARCH = "IN_APP_SEARCH"
@@ -164,6 +166,17 @@ object LocalCommandParser {
                 shouldMinimize = false,
             )
         }
+        if (isInAppClickFirst(lower, latin)) {
+            return LocalCommand(
+                action = DakshAction(
+                    replyHi = "जी $title, पहला चला रहा हूँ।",
+                    action = ACTION_IN_APP_CLICK_FIRST,
+                    target = "",
+                    needsConfirm = false,
+                ),
+                shouldMinimize = false,
+            )
+        }
         detectGlobalAction(lower, latin)?.let { globalKey ->
             return LocalCommand(
                 action = DakshAction("जी $title, कर दिया।", ACTION_GLOBAL_ACTION, globalKey, false),
@@ -283,7 +296,8 @@ object LocalCommandParser {
         val mentionsYouTube = hasAny(lower, "यूट्यूब") || hasAny(latin, "youtube")
         if (!mentionsYouTube) return null
         val ytResult = parseYouTubeSearch(normalizedInput, lower, latin) ?: return null
-        val (query, autoPlay, channelLatest) = ytResult
+        val (rawQuery, autoPlay, channelLatest) = ytResult
+        val query = QueryCleaner.clean(rawQuery).ifBlank { rawQuery }
         val targetWithMarkers = buildString {
             append(query)
             if (autoPlay) append(YOUTUBE_AUTOPLAY_MARKER)
@@ -292,7 +306,7 @@ object LocalCommandParser {
         val reply = when {
             channelLatest -> "YouTube पर $query का लेटेस्ट वीडियो खोल रहा हूँ।"
             autoPlay -> "YouTube पर $query चला रहा हूँ।"
-            else -> "YouTube पर $query सर्च कर दिया, आगे क्या करना है?"
+            else -> QueryCleaner.SEARCH_FOLLOW_UP_HI
         }
         return LocalCommand(
             action = DakshAction(
@@ -547,6 +561,9 @@ object LocalCommandParser {
                 shouldMinimize = true,
             )
         }
+
+        // 6.4 Direct Downloaded File Share via WhatsApp ACTION_SEND (0 API calls)
+        parseWhatsAppShareDownloadOnly(normalizedInput)?.let { return it }
 
         // 6.5 WhatsApp Auto-Message (handle BEFORE multi-step guard so it runs 0-API)
         parseWhatsAppMessage(normalizedInput, lower, latin)?.let { (recipient, message) ->
@@ -2103,5 +2120,24 @@ object LocalCommandParser {
             lower.contains("snap") || latin.contains("khich") ||
             latin.contains("kheech") || latin.contains("le lo")
         return hasPhotoWord && hasCaptureVerb
+    }
+
+    fun parseWhatsAppShareDownloadOnly(rawInput: String): LocalCommand? {
+        val parsed = DownloadsShareHelper.parseShareRequest(rawInput) ?: return null
+        val title = UserPrefs.getUserTitle()
+        val reply = if (parsed.recipientHint.isNotBlank()) {
+            "जी $title, डाउनलोड फ़ाइल निकालकर ${parsed.recipientHint} के लिए WhatsApp पर तैयार कर रहा हूँ।"
+        } else {
+            "जी $title, डाउनलोड फ़ाइल निकालकर WhatsApp में शेयर कर रहा हूँ।"
+        }
+        return LocalCommand(
+            action = DakshAction(
+                replyHi = reply,
+                action = ACTION_WHATSAPP_SHARE_DOWNLOAD,
+                target = parsed.recipientHint,
+                needsConfirm = false,
+            ),
+            shouldMinimize = true,
+        )
     }
 }

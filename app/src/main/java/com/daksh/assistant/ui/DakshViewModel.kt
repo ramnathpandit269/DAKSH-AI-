@@ -40,6 +40,8 @@ import com.daksh.assistant.data.db.ChatRepository
 import com.daksh.assistant.data.db.ChatSession
 import com.daksh.assistant.data.db.DakshDatabase
 import com.daksh.assistant.device.DeviceStatsReader
+import com.daksh.assistant.media.PhotoPromptFlow
+import com.daksh.assistant.media.ReferencePhotoManager
 import com.daksh.assistant.memory.TaskMemoryStore
 import com.daksh.assistant.memory.WorkflowMemoryStore
 import com.daksh.assistant.notifications.DakshNotificationListener
@@ -102,6 +104,7 @@ data class DakshUiState(
     val savedUserTitle: String = UserPrefs.DEFAULT_USER_TITLE,
     val whatsappConfirmBeforeSend: Boolean = UserPrefs.DEFAULT_WHATSAPP_CONFIRM,
     val voiceBoostEnabled: Boolean = UserPrefs.DEFAULT_VOICE_BOOST,
+    val highAccuracyAudioMode: Boolean = UserPrefs.DEFAULT_HIGH_ACCURACY_AUDIO,
     val chatInput: String = "",
     val isChatListening: Boolean = false,
     val toolsConfig: ToolsConfig = ToolsConfig(),
@@ -155,6 +158,10 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
     private var agentRunnerJob: Job? = null
     private var consecutiveLiveErrors = 0
     private var keepTtsOnStopUntilMs = 0L
+    @Volatile
+    private var awaitingPhotoPromptDetails = false
+    @Volatile
+    private var awaitingPhotoPromptSinceMs = 0L
 
     @Volatile
     private var isAppInForeground = false
@@ -274,6 +281,11 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(voiceBoostEnabled = enabled) }
             }
         }
+        viewModelScope.launch {
+            UserPrefs.highAccuracyAudioFlow.collect { enabled ->
+                _uiState.update { it.copy(highAccuracyAudioMode = enabled) }
+            }
+        }
         ToolPreferences.init(application)
         viewModelScope.launch {
             ToolPreferences.configFlow.collect { cfg ->
@@ -373,6 +385,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             savedUserTitle = UserPrefs.getUserTitle(getApplication()),
             whatsappConfirmBeforeSend = UserPrefs.isWhatsAppConfirmBeforeSend(getApplication()),
             voiceBoostEnabled = UserPrefs.isVoiceBoostEnabled(getApplication()),
+            highAccuracyAudioMode = UserPrefs.isHighAccuracyAudioMode(getApplication()),
             toolsConfig = ToolPreferences.getConfig(getApplication()),
         )
     }
@@ -564,6 +577,9 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun startLiveListeningTurn() {
         if (!_uiState.value.isLiveMode) return
+        if (voiceEngine.cancelMicIfMediaPlaying()) {
+            return
+        }
         _uiState.update { it.copy(brainInput = "") }
         FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.18f)
         voiceEngine.startListening(
@@ -612,6 +628,14 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             stopLiveMode()
             return
         }
+        if (voiceEngine.isRecordingHighAccuracy()) {
+            val recorded = voiceEngine.stopHighAccuracyRecording()
+            FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+            if (recorded != null) {
+                transcribeAndAskBrain(recorded, directChatMode = false)
+            }
+            return
+        }
         if (_uiState.value.isListening) {
             voiceEngine.stopAll()
             FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
@@ -625,6 +649,31 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         }
         _uiState.update { it.copy(brainInput = "", voiceError = null) }
         FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.16f)
+        if (shouldUseHighAccuracyAudioMode()) {
+            val started = voiceEngine.startHighAccuracyRecording(
+                maxDurationMs = 8000L,
+                onAutoStop = { file ->
+                    FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                    transcribeAndAskBrain(file, directChatMode = false)
+                },
+                onError = { _ ->
+                    // Seamless fallback to tuned local SpeechRecognizer
+                    startTunedRecognizerForHome()
+                },
+                onAmplitude = { amp ->
+                    FloatingDakshService.updateExternalGlowAmplitude(amp)
+                    _uiState.update { it.copy(orbAmplitude = amp) }
+                },
+            )
+            if (started) {
+                _uiState.update { it.copy(brainInput = "सुन रहा हूँ (Gemini ऑडियो)... रोकने के लिए टैप करें") }
+                return
+            }
+        }
+        startTunedRecognizerForHome()
+    }
+
+    private fun startTunedRecognizerForHome() {
         voiceEngine.startListening(
             onTranscript = { transcript ->
                 _uiState.update { it.copy(brainInput = transcript, voiceError = null) }
@@ -642,6 +691,51 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(brainInput = partial) }
             },
         )
+    }
+
+    private fun shouldUseHighAccuracyAudioMode(): Boolean {
+        val app = getApplication<Application>()
+        return UserPrefs.isHighAccuracyAudioMode(app) &&
+            NetworkUtils.isOnline(app) &&
+            brainClient.hasApiKey()
+    }
+
+    private fun transcribeAndAskBrain(audioFile: java.io.File, directChatMode: Boolean) {
+        _uiState.update {
+            it.copy(
+                isChatListening = false,
+                brainStatus = "ऑडियो समझा जा रहा है...",
+                voiceError = null,
+            )
+        }
+        viewModelScope.launch {
+            val transcript = withContext(Dispatchers.IO) {
+                brainClient.transcribeAudioWithGemini(audioFile)
+            }
+            if (!transcript.isNullOrBlank()) {
+                _uiState.update {
+                    it.copy(
+                        brainInput = if (directChatMode) it.brainInput else transcript,
+                        chatInput = if (directChatMode) "" else it.chatInput,
+                        brainStatus = null,
+                        voiceError = null,
+                    )
+                }
+                askBrain(
+                    userText = transcript,
+                    speakResponses = true,
+                    fromLiveLoop = false,
+                    directChatMode = directChatMode,
+                )
+            } else {
+                _uiState.update {
+                    it.copy(
+                        brainStatus = null,
+                        voiceError = "ऑडियो साफ़ नहीं समझा गया। कृपया दोबारा बोलें।",
+                    )
+                }
+            }
+        }
     }
 
     fun onMicPermissionDenied() {
@@ -848,6 +942,52 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             AgentTimelineStore.finishSession(completedCleanly = true)
             keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
             voiceEngine.speakFinal(execReply) {
+                FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+            }
+            return
+        }
+
+        val shareDownloadCmd = LocalCommandParser.parseWhatsAppShareDownloadOnly(prompt)
+        if (shareDownloadCmd != null) {
+            if (!isToolEnabled(DakshTool.WHATSAPP_TOOLS)) {
+                val msg = ToolPreferences.disabledMessageHi(DakshTool.WHATSAPP_TOOLS, UserPrefs.getUserTitle(getApplication()))
+                taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, msg)
+                AgentTimelineStore.upsertStep(1, AgentStepStatus.BLOCKED, "Tool Off", msg)
+                AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = msg, modelBadge = "Tool Off")
+                keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                voiceEngine.speakFinal(msg) { FloatingDakshService.forceHideEdgeGlow() }
+                return
+            }
+            FloatingDakshService.showStatusPill("फ़ाइल तैयार कर रहा हूँ...")
+            val execResult = IntentActionRouter.executeWithCallback(
+                context = getApplication(),
+                action = shareDownloadCmd.action,
+                userPrompt = prompt,
+                onAsyncReply = { asyncReply ->
+                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, asyncReply)
+                    AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, "Direct Share", asyncReply)
+                    AgentTimelineStore.finishSession(completedCleanly = true)
+                    keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                    voiceEngine.speakFinal(asyncReply) {
+                        FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                    }
+                },
+            )
+            ensureCompactFloatingOrbIfPossible()
+            _externalAppLaunchEvents.tryEmit(Unit)
+            if (execResult.awaitingAsyncReply) {
+                AgentTimelineStore.upsertStep(1, AgentStepStatus.RUNNING, "Direct Share", execResult.reply)
+                if (execResult.reply.isNotBlank()) {
+                    keepTtsOnStopUntilMs = System.currentTimeMillis() + 6000L
+                    voiceEngine.speakNarration(execResult.reply)
+                }
+                return
+            }
+            taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, execResult.reply)
+            AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, "Direct Share", execResult.reply)
+            AgentTimelineStore.finishSession(completedCleanly = true)
+            keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+            voiceEngine.speakFinal(execResult.reply) {
                 FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
             }
             return
@@ -1132,6 +1272,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                             userText = prompt,
                             screenContextHint = screenHint,
                             forceDetailedChat = true,
+                            enableGoogleSearch = GeminiBrainClient.isLiveInfoQuery(prompt) && isToolEnabled(DakshTool.GOOGLE_LIVE_SEARCH),
                             onStatus = {},
                             onStreamReply = { partial ->
                                 if (partial.isNotBlank()) {
@@ -1446,6 +1587,11 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(voiceBoostEnabled = enabled) }
     }
 
+    fun onToggleHighAccuracyAudio(enabled: Boolean) {
+        UserPrefs.setHighAccuracyAudioMode(getApplication(), enabled)
+        _uiState.update { it.copy(highAccuracyAudioMode = enabled) }
+    }
+
     fun onToggleTool(tool: DakshTool, enabled: Boolean) {
         ToolPreferences.setEnabled(getApplication(), tool, enabled)
     }
@@ -1593,6 +1739,15 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onChatMicClicked() {
+        if (voiceEngine.isRecordingHighAccuracy()) {
+            val recorded = voiceEngine.stopHighAccuracyRecording()
+            _uiState.update { it.copy(isChatListening = false) }
+            FloatingDakshService.forceHideEdgeGlow()
+            if (recorded != null) {
+                transcribeAndAskBrain(recorded, directChatMode = true)
+            }
+            return
+        }
         if (_uiState.value.isChatListening) {
             _uiState.update { it.copy(isChatListening = false) }
             voiceEngine.stopListening()
@@ -1607,6 +1762,27 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         voiceEngine.stopAll()
         _uiState.update { it.copy(isChatListening = true, voiceError = null) }
         FloatingDakshService.setExternalEdgeGlow(active = true, amplitude = 0.16f)
+        if (shouldUseHighAccuracyAudioMode()) {
+            val started = voiceEngine.startHighAccuracyRecording(
+                maxDurationMs = 8000L,
+                onAutoStop = { file ->
+                    FloatingDakshService.forceHideEdgeGlow()
+                    transcribeAndAskBrain(file, directChatMode = true)
+                },
+                onError = { _ ->
+                    startTunedRecognizerForChat()
+                },
+                onAmplitude = { amp ->
+                    FloatingDakshService.updateExternalGlowAmplitude(amp)
+                    _uiState.update { it.copy(orbAmplitude = amp) }
+                },
+            )
+            if (started) return
+        }
+        startTunedRecognizerForChat()
+    }
+
+    private fun startTunedRecognizerForChat() {
         voiceEngine.startListening(
             onTranscript = { transcript ->
                 _uiState.update { it.copy(isChatListening = false) }
@@ -1663,6 +1839,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
 
         LocalCommandParser.ACTION_WHATSAPP_MESSAGE,
         LocalCommandParser.ACTION_WHATSAPP_TYPE_SEND,
+        LocalCommandParser.ACTION_WHATSAPP_SHARE_DOWNLOAD,
         -> DakshTool.WHATSAPP_TOOLS
 
         LocalCommandParser.ACTION_YOUTUBE_SEARCH,
@@ -1843,6 +2020,74 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 return
             }
+
+            // Layer 0.8 (0 API calls for step 1; resilient copy-ready prompt card for step 2)
+            val awaitingFresh = awaitingPhotoPromptDetails &&
+                (System.currentTimeMillis() - awaitingPhotoPromptSinceMs) <= 3 * 60_000L
+            if (awaitingFresh) {
+                awaitingPhotoPromptDetails = false
+                if (PhotoPromptFlow.isCancelReply(prompt)) {
+                    finishSimpleViewModelReply(
+                        action = DakshAction("ठीक है, फोटो प्रॉम्प्ट रद्द कर दिया।", "photo_prompt_cancelled", "", false),
+                        speakResponses = speakResponses,
+                        fromLiveLoop = fromLiveLoop,
+                        handOffToFloatingBubble = false,
+                    )
+                    return
+                }
+                if (taskLoop.isRunning()) taskLoop.stopTask()
+                DakshAccessibilityService.instance?.cancelPendingActions()
+                voiceEngine.stopAndResetAudioBuffer()
+                val includeFace = PhotoPromptFlow.parseIncludeFace(prompt)
+                val sceneDesc = PhotoPromptFlow.cleanSceneDescription(prompt)
+                val userTitle = UserPrefs.getUserTitle(getApplication())
+                viewModelScope.launch {
+                    val hasSavedFace = withContext(Dispatchers.IO) {
+                        ReferencePhotoManager.getSavedPhotos(getApplication()).isNotEmpty()
+                    }
+                    val craftedPrompt = try {
+                        if (NetworkUtils.isOnline(getApplication()) && brainClient.hasApiKey()) {
+                            withContext(Dispatchers.IO) {
+                                brainClient.draftPhotoPrompt(sceneDesc, includeFace)
+                            }?.takeIf { it.isNotBlank() }
+                        } else {
+                            null
+                        }
+                    } catch (_: Exception) {
+                        null
+                    } ?: PhotoPromptFlow.buildFallbackPrompt(sceneDesc, includeFace)
+                    val formattedReply = PhotoPromptFlow.formatReplyWithPromptCard(
+                        promptText = craftedPrompt,
+                        includeFace = includeFace,
+                        hasSavedFace = hasSavedFace,
+                        userTitle = userTitle,
+                    )
+                    finishSimpleViewModelReply(
+                        action = DakshAction(formattedReply, "photo_prompt_ready", "", false),
+                        speakResponses = speakResponses,
+                        fromLiveLoop = fromLiveLoop,
+                        handOffToFloatingBubble = false,
+                    )
+                }
+                return
+            } else if (awaitingPhotoPromptDetails) {
+                awaitingPhotoPromptDetails = false
+            }
+
+            if (PhotoPromptFlow.isPhotoGenerationRequest(prompt)) {
+                if (taskLoop.isRunning()) taskLoop.stopTask()
+                DakshAccessibilityService.instance?.cancelPendingActions()
+                voiceEngine.stopAndResetAudioBuffer()
+                awaitingPhotoPromptDetails = true
+                awaitingPhotoPromptSinceMs = System.currentTimeMillis()
+                finishSimpleViewModelReply(
+                    action = DakshAction(PhotoPromptFlow.QUESTIONS_HI, "photo_prompt_questions", "", false),
+                    speakResponses = speakResponses,
+                    fromLiveLoop = fromLiveLoop,
+                    handOffToFloatingBubble = false,
+                )
+                return
+            }
         }
 
         // Layer 1 (0 API calls): handle obvious local hardware/system actions & cached workflows offline first
@@ -1851,6 +2096,14 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             if (hwCmd != null) {
                 executeLocalCommandResult(hwCmd, prompt, speakResponses, fromLiveLoop)
                 return
+            }
+            if (isToolEnabled(DakshTool.WHATSAPP_TOOLS)) {
+                val shareDownloadCmd = LocalCommandParser.parseWhatsAppShareDownloadOnly(prompt)
+                if (shareDownloadCmd != null) {
+                    FloatingDakshService.showStatusPill("फ़ाइल तैयार कर रहा हूँ...")
+                    executeLocalCommandResult(shareDownloadCmd, prompt, speakResponses, fromLiveLoop)
+                    return
+                }
             }
             if (isToolEnabled(DakshTool.YOUTUBE_CONTROL)) {
                 val ytCmd = LocalCommandParser.parseFastYouTubeSearchOnly(prompt)

@@ -23,6 +23,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Alarm
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.DataUsage
+import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.RecordVoiceOver
@@ -31,6 +32,8 @@ import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -91,12 +94,16 @@ import com.daksh.assistant.ui.theme.TextMuted
 import com.daksh.assistant.ui.theme.TextPrimary
 import com.daksh.assistant.ui.theme.TextSecondary
 import com.daksh.assistant.ui.theme.VoidBlack
+import com.daksh.assistant.data.DakshTool
+import com.daksh.assistant.data.ToolsConfig
 import kotlinx.coroutines.launch
 
 @Composable
 fun PluginsConnectorPanel(
     searchQuery: String,
     accentColor: Color,
+    toolsConfig: ToolsConfig = ToolsConfig(),
+    onToggleTool: (DakshTool, Boolean) -> Unit = { _, _ -> },
     onOpenApiKeys: () -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -141,6 +148,8 @@ fun PluginsConnectorPanel(
         }
     }
 
+    val (connectedCount, totalCount) = remember(plugins) { PluginManager.connectedCount(plugins) }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -156,7 +165,7 @@ fun PluginsConnectorPanel(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Column(modifier = Modifier.weight(1f)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
                     text = "लाइव प्लगइन कनेक्टर्स",
                     style = MaterialTheme.typography.titleSmall.copy(
@@ -165,13 +174,23 @@ fun PluginsConnectorPanel(
                     ),
                     color = TextPrimary,
                 )
-                Text(
-                    text = "हर प्लगइन असली जाँच के बाद ही Connected दिखता है",
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontFamily = NotoSansDevanagariFontFamily,
-                    ),
-                    color = TextMuted,
-                )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(EmeraldGlowWash)
+                        .border(1.dp, SignalEmerald.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = "Connected: $connectedCount / Total: $totalCount",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.5.sp,
+                        ),
+                        color = NeonMint,
+                    )
+                }
             }
             IconButton(
                 onClick = {
@@ -320,6 +339,76 @@ fun PluginsConnectorPanel(
                 )
             }
         }
+
+        // Single unified quick app-tool permissions section (no duplicate bottom card)
+        val filteredAppTools = remember(searchQuery) {
+            val q = searchQuery.trim().lowercase()
+            DakshTool.entries.filter { tool ->
+                tool != DakshTool.GMAIL_TOOLS && (
+                    q.isEmpty() ||
+                        tool.labelHi.lowercase().contains(q) ||
+                        tool.captionHi.lowercase().contains(q)
+                )
+            }
+        }
+        if (filteredAppTools.isNotEmpty()) {
+            HorizontalDivider(color = EmeraldSubtleBorder, modifier = Modifier.padding(top = 4.dp))
+            Text(
+                text = "ऐप एक्शन टूल्स (ऑटोमेशन स्विच)",
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontFamily = NotoSansDevanagariFontFamily,
+                    fontWeight = FontWeight.Bold,
+                ),
+                color = TextSecondary,
+            )
+            filteredAppTools.forEach { tool ->
+                val enabled = toolsConfig.isEnabled(tool)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(PanelElevated.copy(alpha = 0.5f))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(
+                            text = tool.labelHi,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = NotoSansDevanagariFontFamily,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            color = if (enabled) TextPrimary else TextSecondary,
+                        )
+                        Text(
+                            text = tool.captionHi,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = NotoSansDevanagariFontFamily,
+                                fontSize = 10.sp,
+                                lineHeight = 14.sp,
+                            ),
+                            color = TextMuted,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Switch(
+                        checked = enabled,
+                        onCheckedChange = { onToggleTool(tool, it) },
+                        modifier = Modifier.testTag(tool.testTag),
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = VoidBlack,
+                            checkedTrackColor = accentColor,
+                            uncheckedThumbColor = TextSecondary,
+                            uncheckedTrackColor = PanelElevated,
+                            uncheckedBorderColor = EmeraldSubtleBorder,
+                        ),
+                    )
+                }
+            }
+        }
     }
 
     if (showAddPluginDialog) {
@@ -367,19 +456,33 @@ private fun PluginConnectorCard(
         PluginManager.ID_VOICE_TTS -> Icons.Rounded.RecordVoiceOver
         PluginManager.ID_NOTIFICATION_RADAR -> Icons.Rounded.NotificationsActive
         PluginManager.ID_EXACT_ALARMS -> Icons.Rounded.Schedule
+        PluginManager.ID_GMAIL_INTENT -> Icons.Rounded.Email
         else -> Icons.Rounded.Hub
     }
 
     val (badgeColor, badgeBg) = when (plugin.status) {
         PluginStatus.CONNECTED -> SignalEmerald to EmeraldGlowWash
+        PluginStatus.QUOTA_ROTATING -> SignalAmber to AmberWash
+        PluginStatus.APP_INTENT_ONLY -> SignalAmber to AmberWash
         PluginStatus.PERMISSION_NEEDED -> SignalAmber to AmberWash
         PluginStatus.KEY_NEEDED -> SignalAmber to AmberWash
         PluginStatus.DISCONNECTED -> SignalDanger to DangerWash
     }
 
+    val badgeLabel = when (plugin.id) {
+        PluginManager.ID_GOOGLE_SEARCH -> when (plugin.status) {
+            PluginStatus.CONNECTED -> "Key Ready"
+            PluginStatus.QUOTA_ROTATING -> "Quota Hit (429) — Rotating"
+            else -> plugin.status.badgeHi
+        }
+        else -> plugin.status.badgeHi
+    }
+
     val actionLabel = when {
         plugin.status == PluginStatus.PERMISSION_NEEDED -> "Connect"
         plugin.status == PluginStatus.KEY_NEEDED -> "Add Key"
+        plugin.status == PluginStatus.APP_INTENT_ONLY -> "OAuth Info"
+        plugin.status == PluginStatus.QUOTA_ROTATING -> "Re-check"
         plugin.status == PluginStatus.CONNECTED -> "Verify Test"
         else -> "Connect / Test"
     }
@@ -432,7 +535,7 @@ private fun PluginConnectorCard(
                     .padding(horizontal = 8.dp, vertical = 3.dp),
             ) {
                 Text(
-                    text = plugin.status.badgeHi,
+                    text = badgeLabel,
                     style = MaterialTheme.typography.labelSmall.copy(
                         fontWeight = FontWeight.Bold,
                         fontSize = 10.sp,

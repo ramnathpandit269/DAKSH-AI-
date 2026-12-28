@@ -1,6 +1,17 @@
 package com.daksh.assistant.ui
 
+import android.graphics.BitmapFactory
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import com.daksh.assistant.media.ReferencePhotoManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -192,6 +203,7 @@ fun SettingsTabScreen(
     onSaveUserTitleClicked: () -> Unit = {},
     onToggleWhatsAppConfirmBeforeSend: (Boolean) -> Unit = {},
     onToggleVoiceBoost: (Boolean) -> Unit = {},
+    onToggleHighAccuracyAudio: (Boolean) -> Unit = {},
     onToggleTool: (DakshTool, Boolean) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
 ) {
@@ -414,6 +426,12 @@ fun SettingsTabScreen(
                             onToggle = onToggleVoiceBoost,
                         )
 
+                        HighAccuracyAudioToggleCard(
+                            enabled = uiState.highAccuracyAudioMode,
+                            activePersona = activePersona,
+                            onToggle = onToggleHighAccuracyAudio,
+                        )
+
                         UserHonorificCard(
                             value = uiState.userTitleInput,
                             activePersona = activePersona,
@@ -423,6 +441,8 @@ fun SettingsTabScreen(
                                 onSaveUserTitleClicked()
                             },
                         )
+
+                        ReferenceFacePhotoCard(activePersona = activePersona)
                     }
 
                     SettingsSubPage.TOOLS_PLUGINS -> {
@@ -484,14 +504,9 @@ fun SettingsTabScreen(
                         PluginsConnectorPanel(
                             searchQuery = toolsSearchQuery,
                             accentColor = NeonMint,
-                            onOpenApiKeys = { currentSubPage = SettingsSubPage.API_KEYS_MODEL },
-                        )
-
-                        ToolsExtensionsPanel(
                             toolsConfig = uiState.toolsConfig,
-                            activePersona = activePersona,
-                            searchQuery = toolsSearchQuery,
                             onToggleTool = onToggleTool,
+                            onOpenApiKeys = { currentSubPage = SettingsSubPage.API_KEYS_MODEL },
                         )
                     }
 
@@ -2573,6 +2588,222 @@ private fun VoiceBoostToggleCard(
             color = TextMuted,
             modifier = Modifier.testTag("voice_boost_caption"),
         )
+    }
+}
+
+@Composable
+private fun HighAccuracyAudioToggleCard(
+    enabled: Boolean,
+    activePersona: PersonaConfig,
+    onToggle: (Boolean) -> Unit,
+) {
+    val accent = Color(activePersona.primaryColorHex)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(InputSurface.copy(alpha = 0.78f))
+            .border(
+                width = 1.dp,
+                color = if (enabled) accent.copy(alpha = 0.45f) else EmeraldSubtleBorder,
+                shape = RoundedCornerShape(14.dp),
+            )
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .testTag("high_accuracy_audio_card"),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Mic,
+                    contentDescription = null,
+                    tint = if (enabled) accent else TextMuted,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = "हाई-एक्यूरेसी ऑडियो मोड (Gemini)",
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontFamily = NotoSansDevanagariFontFamily,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    color = if (enabled) TextPrimary else TextSecondary,
+                )
+            }
+            Switch(
+                checked = enabled,
+                onCheckedChange = onToggle,
+                modifier = Modifier
+                    .semantics { contentDescription = "हाई-एक्यूरेसी ऑडियो मोड टॉगल" }
+                    .testTag("high_accuracy_audio_switch"),
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = VoidBlack,
+                    checkedTrackColor = accent,
+                    uncheckedThumbColor = TextSecondary,
+                    uncheckedTrackColor = PanelElevated,
+                    uncheckedBorderColor = EmeraldSubtleBorder,
+                ),
+            )
+        }
+        Text(
+            text = "चालू रखने पर छोटी ऑडियो क्लिप सीधे Gemini को भेजकर मिक्स हिंदी/भोजपुरी/इंग्लिश को सटीक समझा जाता है। बंद होने पर तेज़ लोकल SpeechRecognizer चलता है (0 कोटा)।",
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = NotoSansDevanagariFontFamily,
+                lineHeight = 16.sp,
+            ),
+            color = TextMuted,
+            modifier = Modifier.testTag("high_accuracy_audio_caption"),
+        )
+    }
+}
+
+@Composable
+private fun ReferenceFacePhotoCard(
+    activePersona: PersonaConfig,
+) {
+    val context = LocalContext.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val accent = Color(activePersona.primaryColorHex)
+    val savedPhotos by ReferencePhotoManager.photosFlow.collectAsStateWithLifecycle()
+
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            ReferencePhotoManager.refresh(context)
+        }
+    }
+
+    var targetSlot by remember { mutableStateOf(1) }
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val saved = ReferencePhotoManager.saveFromUri(context, uri, targetSlot)
+                if (saved != null) {
+                    android.widget.Toast.makeText(
+                        context,
+                        "रेफरेंस फोटो लोकल प्राइवेट स्टोरेज में सेव हो गया ✅",
+                        android.widget.Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(InputSurface.copy(alpha = 0.78f))
+            .border(1.dp, accent.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+            .padding(14.dp)
+            .testTag("reference_face_photo_card"),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(
+            text = "रेफरेंस फोटो (मेरा चेहरा)",
+            style = MaterialTheme.typography.titleSmall.copy(
+                fontFamily = NotoSansDevanagariFontFamily,
+                fontWeight = FontWeight.Bold,
+            ),
+            color = TextPrimary,
+        )
+        Text(
+            text = "1–2 पर्सनल फोटो सिर्फ़ फोन के प्राइवेट स्टोरेज में सेव होते हैं — कहीं अपने आप अपलोड नहीं होते। फोटो प्रॉम्प्ट बनने पर आप खुद इन्हें Gemini या ChatGPT में भेज सकते हैं।",
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = NotoSansDevanagariFontFamily,
+                lineHeight = 16.sp,
+            ),
+            color = TextMuted,
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            for (slot in 1..ReferencePhotoManager.MAX_PHOTOS) {
+                val file = savedPhotos.firstOrNull { it.name == "face_$slot.jpg" }
+                val previewBitmap = remember(file?.absolutePath, file?.lastModified()) {
+                    file?.takeIf { it.exists() }?.let { f ->
+                        runCatching { BitmapFactory.decodeFile(f.absolutePath)?.asImageBitmap() }.getOrNull()
+                    }
+                }
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(PanelElevated.copy(alpha = 0.85f))
+                        .border(1.dp, EmeraldSubtleBorder, RoundedCornerShape(12.dp))
+                        .padding(8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (previewBitmap != null && file != null) {
+                        Image(
+                            bitmap = previewBitmap,
+                            contentDescription = "रेफरेंस फोटो $slot",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(88.dp)
+                                .clip(RoundedCornerShape(8.dp)),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    targetSlot = slot
+                                    photoPickerLauncher.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                    )
+                                },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Text("बदलें", style = MaterialTheme.typography.labelSmall, color = accent)
+                            }
+                            TextButton(
+                                onClick = { ReferencePhotoManager.deletePhoto(context, file.name) },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Text("हटाएँ", style = MaterialTheme.typography.labelSmall, color = SignalDanger)
+                            }
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = {
+                                targetSlot = slot
+                                photoPickerLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                )
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                        ) {
+                            Text(
+                                text = "+ फोटो $slot चुनें",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = TextPrimary,
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

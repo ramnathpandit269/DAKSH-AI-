@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <files-path
+        name="reference_photos"
+        path="reference_photos/" />
+    <files-path
+        name="shared_downloads"
+        path="shared_downloads/" />
+</paths>

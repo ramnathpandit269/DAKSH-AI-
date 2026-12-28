@@ -143,6 +143,7 @@ object NotificationRadarStore {
         timestamp: Long,
     ) {
         if (notifKey.isBlank() || sender.isBlank() || messageText.isBlank()) return
+        if (packageName != PKG_WHATSAPP && packageName != PKG_WHATSAPP_BUSINESS) return
         if (isSensitiveMessage(messageText) || isSensitiveMessage(sender)) return
         runCatching {
             val db = helper(context).writableDatabase
@@ -191,21 +192,14 @@ object NotificationRadarStore {
             val selection: String
             val args: Array<String>
             when (appFilterPackage) {
-                null -> {
-                    selection = "$COL_READ = 0"
-                    args = emptyArray()
-                }
-                "sms_group" -> {
-                    selection = "$COL_READ = 0 AND $COL_APP_NAME = ?"
-                    args = arrayOf("SMS")
-                }
-                PKG_WHATSAPP -> {
-                    selection = "$COL_READ = 0 AND ($COL_PKG = ? OR $COL_PKG = ?)"
-                    args = arrayOf(PKG_WHATSAPP, PKG_WHATSAPP_BUSINESS)
+                "sms_group" -> return emptyList()
+                PKG_WHATSAPP_BUSINESS -> {
+                    selection = "$COL_READ = 0 AND $COL_PKG = ?"
+                    args = arrayOf(PKG_WHATSAPP_BUSINESS)
                 }
                 else -> {
-                    selection = "$COL_READ = 0 AND $COL_PKG = ?"
-                    args = arrayOf(appFilterPackage)
+                    selection = "$COL_READ = 0 AND ($COL_PKG = ? OR $COL_PKG = ?)"
+                    args = arrayOf(PKG_WHATSAPP, PKG_WHATSAPP_BUSINESS)
                 }
             }
             val list = mutableListOf<RadarMessage>()
@@ -269,10 +263,11 @@ object NotificationRadarStore {
         setNotificationAccessNeeded(false)
 
         val unread = getUnreadMessages(context, query.appFilterPackage, limit = 40)
+            .filter { it.packageName == PKG_WHATSAPP || it.packageName == PKG_WHATSAPP_BUSINESS }
         if (unread.isEmpty()) {
-            val where = query.appFilterLabel ?: "WhatsApp या SMS"
+            val where = query.appFilterLabel?.takeIf { !it.equals("SMS", ignoreCase = true) } ?: "WhatsApp"
             return RadarQueryReply(
-                replyHi = "अभी $where पर कोई नया अनपढ़ा मैसेज नहीं है, $safeTitle।",
+                replyHi = "अभी $where पर कोई नया पर्सनल अनपढ़ा मैसेज नहीं है, $safeTitle।",
                 needsNotificationAccess = false,
             )
         }
@@ -286,21 +281,22 @@ object NotificationRadarStore {
             else -> "${uniqueSenders[0]}, ${uniqueSenders[1]}, ${uniqueSenders[2]} और ${senderCount - 3} अन्य"
         }
 
-        val appText = query.appFilterLabel ?: run {
-            val apps = unread.map { it.appName }.distinct()
-            if (apps.size == 1) apps[0] else apps.joinToString(" और ")
-        }
+        val appText = if (query.appFilterPackage == PKG_WHATSAPP_BUSINESS) "WhatsApp Business" else "WhatsApp"
 
         val reply = if (senderCount == 1) {
-            "अभी $appText पर $namesFormatted का नया मैसेज अनपढ़ा है।"
+            val latestMsg = unread.first().messageText.trim().take(120)
+            "अभी $appText पर $namesFormatted का नया पर्सनल मैसेज है: \"$latestMsg\"।"
         } else {
-            "अभी $appText पर $senderCount लोगों के मैसेज अनपढ़े हैं: $namesFormatted।"
+            "अभी $appText पर $senderCount लोगों के पर्सनल मैसेज अनपढ़े हैं: $namesFormatted।"
         }
         return RadarQueryReply(replyHi = reply, needsNotificationAccess = false)
     }
 
     private fun queryUnreadCountInternal(db: SQLiteDatabase): Int {
-        return db.rawQuery("SELECT COUNT(*) FROM $TABLE_MESSAGES WHERE $COL_READ = 0", null).use { c ->
+        return db.rawQuery(
+            "SELECT COUNT(*) FROM $TABLE_MESSAGES WHERE $COL_READ = 0 AND ($COL_PKG = ? OR $COL_PKG = ?)",
+            arrayOf(PKG_WHATSAPP, PKG_WHATSAPP_BUSINESS),
+        ).use { c ->
             if (c.moveToFirst()) c.getInt(0) else 0
         }
     }

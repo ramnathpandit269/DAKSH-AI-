@@ -5,6 +5,7 @@ import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -32,6 +33,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -86,6 +88,11 @@ class FillerVoiceEngine(context: Context) {
     private var forceSystemDefaultTts = false
     private var pendingSpeech: PendingSpeech? = null
     private var speechRecognizer: SpeechRecognizer? = null
+    private var mediaRecorder: MediaRecorder? = null
+    private var activeRecordingFile: File? = null
+    private var recordingStopJob: Job? = null
+    private var recordingAmpJob: Job? = null
+    private val isHighAccuracyRecording = AtomicBoolean(false)
     private var fillerTimerJob: Job? = null
     private var speechPulseJob: Job? = null
     private var finalFallbackJob: Job? = null
@@ -101,6 +108,10 @@ class FillerVoiceEngine(context: Context) {
     private var streamFallbackJob: Job? = null
     private var chunkWatchdogJob: Job? = null
     private val streamFirstChunkSent = AtomicBoolean(false)
+    @Volatile
+    private var lastStepCueAtMs: Long = 0L
+    @Volatile
+    private var lastStepCueText: String = ""
 
     @Volatile
     private var currentVoiceGender: PersonaVoiceGender = PersonaVoiceGender.MALE
@@ -616,8 +627,162 @@ class FillerVoiceEngine(context: Context) {
 
     fun isFillerEnabled(): Boolean = _isFillerVoiceEnabled.value
 
+    fun isRecordingHighAccuracy(): Boolean = isHighAccuracyRecording.get()
+
+    /**
+     * Cancels active mic capture if media playback (e.g. YouTube video) is currently outputting audio,
+     * preventing playback audio from looping back into the recognizer.
+     */
+    fun cancelMicIfMediaPlaying(): Boolean {
+        val playing = runCatching {
+            val am = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            am?.isMusicActive == true
+        }.getOrDefault(false)
+        if (playing) {
+            stopListening()
+        }
+        return playing
+    }
+
+    fun startHighAccuracyRecording(
+        maxDurationMs: Long = 8000L,
+        onAutoStop: (File) -> Unit,
+        onError: (String) -> Unit,
+        onAmplitude: ((Float) -> Unit)? = null,
+    ): Boolean {
+        if (isReleased.get()) return false
+        cancelFillerTimer()
+        stopTtsPlayback()
+        listenSessionSeq.incrementAndGet()
+        runOnMain { destroyRecognizerOnMain() }
+        releaseMediaRecorder(deleteFile = true)
+
+        val outFile = try {
+            File(appContext.cacheDir, "daksh_voice_${System.currentTimeMillis()}.m4a")
+        } catch (e: Exception) {
+            onError(e.localizedMessage ?: "ऑडियो फ़ाइल नहीं बन सकी।")
+            return false
+        }
+
+        val recorder = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                MediaRecorder(appContext)
+            } else {
+                @Suppress("DEPRECATION")
+                MediaRecorder()
+            }
+        } catch (e: Exception) {
+            outFile.delete()
+            onError(e.localizedMessage ?: "माइक्रोफ़ोन रिकॉर्डर शुरू नहीं हो सका।")
+            return false
+        }
+
+        return try {
+            recorder.setAudioSource(MediaRecorder.AudioSource.MIC)
+            recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            recorder.setAudioEncodingBitRate(64_000)
+            recorder.setAudioSamplingRate(16_000)
+            recorder.setOutputFile(outFile.absolutePath)
+            recorder.setMaxDuration(maxDurationMs.toInt())
+            recorder.prepare()
+            recorder.start()
+
+            mediaRecorder = recorder
+            activeRecordingFile = outFile
+            isHighAccuracyRecording.set(true)
+            _isListening.value = true
+
+            recordingAmpJob?.cancel()
+            recordingAmpJob = scope.launch {
+                while (isActive && isHighAccuracyRecording.get()) {
+                    val amp = runCatching {
+                        val maxAmp = mediaRecorder?.maxAmplitude ?: 0
+                        (maxAmp / 18_000f).coerceIn(0.08f, 1f)
+                    }.getOrDefault(0.15f)
+                    _amplitude.value = amp
+                    onAmplitude?.invoke(amp)
+                    globalAmplitudeListener?.invoke(amp)
+                    delay(120L)
+                }
+            }
+
+            recordingStopJob?.cancel()
+            recordingStopJob = scope.launch {
+                delay(maxDurationMs)
+                if (isHighAccuracyRecording.get()) {
+                    val recorded = stopHighAccuracyRecording()
+                    if (recorded != null) {
+                        onAutoStop(recorded)
+                    } else {
+                        onError("ऑडियो रिकॉर्डिंग खाली रही। कृपया दोबारा बोलें।")
+                    }
+                }
+            }
+            true
+        } catch (e: Exception) {
+            runCatching { recorder.reset() }
+            runCatching { recorder.release() }
+            runCatching { outFile.delete() }
+            mediaRecorder = null
+            activeRecordingFile = null
+            isHighAccuracyRecording.set(false)
+            _isListening.value = false
+            emitAmplitude(0f)
+            onError(e.localizedMessage ?: "माइक्रोफ़ोन रिकॉर्डिंग शुरू नहीं हो सकी।")
+            false
+        }
+    }
+
+    fun stopHighAccuracyRecording(): File? {
+        recordingStopJob?.cancel()
+        recordingStopJob = null
+        recordingAmpJob?.cancel()
+        recordingAmpJob = null
+        val wasRecording = isHighAccuracyRecording.getAndSet(false)
+        val recorder = mediaRecorder
+        val file = activeRecordingFile
+        mediaRecorder = null
+        activeRecordingFile = null
+        _isListening.value = false
+        emitAmplitude(0f)
+
+        if (recorder != null) {
+            runCatching { recorder.stop() }
+            runCatching { recorder.reset() }
+            runCatching { recorder.release() }
+        }
+        return if (wasRecording && file != null && file.exists() && file.length() > 512L) {
+            file
+        } else {
+            runCatching { file?.delete() }
+            null
+        }
+    }
+
+    private fun releaseMediaRecorder(deleteFile: Boolean) {
+        recordingStopJob?.cancel()
+        recordingStopJob = null
+        recordingAmpJob?.cancel()
+        recordingAmpJob = null
+        isHighAccuracyRecording.set(false)
+        val recorder = mediaRecorder
+        val file = activeRecordingFile
+        mediaRecorder = null
+        activeRecordingFile = null
+        if (recorder != null) {
+            runCatching { recorder.stop() }
+            runCatching { recorder.reset() }
+            runCatching { recorder.release() }
+        }
+        if (deleteFile) {
+            runCatching { file?.delete() }
+        }
+    }
+
     fun stopListening() {
         val nextSeq = listenSessionSeq.incrementAndGet()
+        releaseMediaRecorder(deleteFile = true)
         runOnMain {
             if (listenSessionSeq.get() != nextSeq) return@runOnMain
             _isListening.value = false
@@ -796,6 +961,8 @@ class FillerVoiceEngine(context: Context) {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, LOCALE_HINDI_TAG)
                     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, MAX_STT_RESULTS)
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
                 }
 
                 _isListening.value = true
@@ -922,6 +1089,30 @@ class FillerVoiceEngine(context: Context) {
         speakOnMain(cleaned, utteranceId = utteranceId, flush = true)
     }
 
+    fun resetStepCueCooldown() {
+        lastStepCueAtMs = 0L
+        lastStepCueText = ""
+        finalDelivered.set(false)
+    }
+
+    /**
+     * Speaks a crisp 2-3 word status cue on major state changes with >= 2.5s cooldown
+     * and skips if already speaking so step narration never overlaps or stutters.
+     */
+    fun speakStepCue(cue: String): Boolean {
+        val cleaned = stripMarkdownAndEmojiForTts(cue).trim()
+        if (cleaned.isEmpty() || isReleased.get() || finalDelivered.get()) return false
+        if (!isFillerEnabled() || _isListening.value || _isSpeaking.value) return false
+        val now = System.currentTimeMillis()
+        if (now - lastStepCueAtMs < STEP_CUE_COOLDOWN_MS) return false
+        if (cleaned == lastStepCueText && now - lastStepCueAtMs < STEP_CUE_DUPLICATE_WINDOW_MS) return false
+        lastStepCueAtMs = now
+        lastStepCueText = cleaned
+        val utteranceId = "${UTTERANCE_NARRATION_PREFIX}_cue_${finalUtteranceSeq.incrementAndGet()}"
+        speakOnMain(cleaned, utteranceId = utteranceId, flush = true)
+        return true
+    }
+
     suspend fun speakAndAwait(text: String) {
         val cleaned = text.trim()
         if (cleaned.isEmpty() || isReleased.get()) return
@@ -964,6 +1155,11 @@ class FillerVoiceEngine(context: Context) {
 
         runOnMain {
             if (isReleased.get()) return@runOnMain
+            try {
+                tts?.stop()
+            } catch (_: Exception) {
+                // Ignore pre-final stop failure.
+            }
             streamCharBudget = 0
             if (chunks.size == 1) {
                 val utteranceId = "${UTTERANCE_FINAL_PREFIX}_${finalUtteranceSeq.incrementAndGet()}"
@@ -1207,6 +1403,7 @@ class FillerVoiceEngine(context: Context) {
         streamCharBudget = 0
         streamFirstChunkSent.set(false)
         stopTtsPlayback()
+        releaseMediaRecorder(deleteFile = true)
         runOnMain {
             if (listenSessionSeq.get() == nextSeq) {
                 _isListening.value = false
@@ -1397,6 +1594,8 @@ class FillerVoiceEngine(context: Context) {
         private const val UTTERANCE_FINAL_PREFIX = "daksh_final"
         private const val UTTERANCE_STREAM_PREFIX = "daksh_stream"
         private const val UTTERANCE_NARRATION_PREFIX = "daksh_narration"
+        private const val STEP_CUE_COOLDOWN_MS = 2_500L
+        private const val STEP_CUE_DUPLICATE_WINDOW_MS = 4_500L
         private const val MAX_TTS_INIT_RETRIES = 3
         private const val TTS_RETRY_BACKOFF_MS = 700L
         private const val MAX_TTS_CHUNK_CHARS = 3400

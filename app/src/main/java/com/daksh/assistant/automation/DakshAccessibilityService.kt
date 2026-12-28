@@ -60,6 +60,66 @@ class DakshAccessibilityService : AccessibilityService() {
         }
     }
 
+    fun getNodeLabelAt(index: Int): String {
+        val node = indexedNodes[index] ?: return ""
+        return buildString {
+            val t = node.text?.toString()?.trim().orEmpty()
+            val d = node.contentDescription?.toString()?.trim().orEmpty()
+            if (t.isNotEmpty()) append(t)
+            if (d.isNotEmpty() && !d.equals(t, ignoreCase = true)) {
+                if (isNotEmpty()) append(" ")
+                append(d)
+            }
+        }
+    }
+
+    /**
+     * Scans ALL visible Accessibility nodes (text + contentDescription) for an EXACT match
+     * to the requested shopping size token. Returns Pair(nodeIndex, isOutOfStock) or null.
+     */
+    fun findExactSizeNodeIndex(requestedSize: String): Pair<Int, Boolean>? {
+        for ((idx, node) in indexedNodes) {
+            val text = node.text?.toString()?.trim().orEmpty()
+            val desc = node.contentDescription?.toString()?.trim().orEmpty()
+            val combined = listOf(text, desc).filter { it.isNotEmpty() }.joinToString(" ")
+            val matchedText = when {
+                text.isNotEmpty() && VariantMatcher.isExactSizeTokenMatch(text, requestedSize) -> true
+                desc.isNotEmpty() && VariantMatcher.isExactSizeTokenMatch(desc, requestedSize) -> true
+                else -> false
+            }
+            if (matchedText) {
+                val outOfStock = !node.isEnabled || VariantMatcher.isOutOfStockLabel(combined)
+                return idx to outOfStock
+            }
+        }
+        return null
+    }
+
+    /**
+     * Extracts product title and price shown on the current shopping screen for pre-checkout confirmation.
+     */
+    fun extractProductSummaryForConfirm(): Pair<String, String> {
+        val priceRegex = Regex("(₹\\s*[\\d,]+(?:\\.\\d{1,2})?|Rs\\.?\\s*[\\d,]+(?:\\.\\d{1,2})?)", RegexOption.IGNORE_CASE)
+        var foundPrice = ""
+        var foundTitle = ""
+        for ((_, node) in indexedNodes) {
+            val label = node.text?.toString()?.trim().orEmpty()
+                .ifBlank { node.contentDescription?.toString()?.trim().orEmpty() }
+            if (label.isEmpty()) continue
+            if (foundPrice.isEmpty()) {
+                priceRegex.find(label)?.let { foundPrice = it.value.trim() }
+            }
+            if (foundTitle.isEmpty() && label.length in 14..90 && !priceRegex.containsMatchIn(label)) {
+                val lower = label.lowercase()
+                if (!lower.contains("buy now") && !lower.contains("add to cart") && !lower.contains("deliver to")) {
+                    foundTitle = label
+                }
+            }
+            if (foundPrice.isNotEmpty() && foundTitle.isNotEmpty()) break
+        }
+        return (foundTitle.ifBlank { "चयनित प्रोडक्ट" }) to (foundPrice.ifBlank { "स्क्रीन पर दिख रहा मूल्य" })
+    }
+
     fun dumpScreenElements(): String {
         val root = rootInActiveWindow ?: return "[0] pkg=unknown (no active window)"
         clearIndexedNodes()

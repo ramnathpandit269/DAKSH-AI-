@@ -25,6 +25,7 @@ import com.daksh.assistant.brain.DakshAction
 import com.daksh.assistant.brain.GeminiBrainClient
 import com.daksh.assistant.data.SecurePrefsManager
 import com.daksh.assistant.data.UserPrefs
+import com.daksh.assistant.media.DownloadsShareHelper
 import com.daksh.assistant.memory.CachedWorkflow
 import com.daksh.assistant.memory.TaskMemoryStore
 import com.daksh.assistant.memory.WorkflowMemoryStore
@@ -196,6 +197,7 @@ object IntentActionRouter {
             LocalCommandParser.ACTION_SET_REMINDER,
             LocalCommandParser.ACTION_YOUTUBE_SEARCH,
             LocalCommandParser.ACTION_WHATSAPP_MESSAGE,
+            LocalCommandParser.ACTION_WHATSAPP_SHARE_DOWNLOAD,
             LocalCommandParser.ACTION_TAKE_SELFIE,
             LocalCommandParser.ACTION_TAKE_PHOTO,
             -> true
@@ -249,6 +251,12 @@ object IntentActionRouter {
             LocalCommandParser.ACTION_WHATSAPP_MESSAGE -> return handleWhatsAppMessage(
                 context = context,
                 rawTarget = target,
+                onAsyncReply = onAsyncReply,
+            )
+            LocalCommandParser.ACTION_WHATSAPP_SHARE_DOWNLOAD -> return handleWhatsAppShareDownload(
+                context = context,
+                rawPrompt = userPrompt,
+                fallbackRecipient = target,
                 onAsyncReply = onAsyncReply,
             )
             LocalCommandParser.ACTION_WHATSAPP_TYPE_SEND -> return handleWhatsAppInAppTypeSend(
@@ -1304,6 +1312,41 @@ object IntentActionRouter {
         return ExecutionResult(dynamicSay.ifBlank { "जी $title, $displayName को व्हाट्सएप मैसेज भेज रहा हूँ।" })
     }
 
+    private fun handleWhatsAppShareDownload(
+        context: Context,
+        rawPrompt: String,
+        fallbackRecipient: String,
+        onAsyncReply: ((String) -> Unit)?,
+    ): ExecutionResult {
+        val appCtx = context.applicationContext
+        val title = UserPrefs.getUserTitle(appCtx)
+        val parsed = DownloadsShareHelper.parseShareRequest(rawPrompt)
+            ?: DownloadsShareHelper.ParsedDownloadShareRequest(
+                recipientHint = fallbackRecipient.trim(),
+                fileKind = DownloadsShareHelper.ShareFileKind.ANY,
+                filenameKeywords = emptyList(),
+            )
+        helperScope.launch {
+            val outcome = DownloadsShareHelper.prepareAndShareOnWhatsApp(appCtx, parsed)
+            mainHandler.post {
+                if (outcome.launched) {
+                    com.daksh.assistant.ui.FloatingDakshService.showTaskCompletedPill()
+                } else {
+                    com.daksh.assistant.ui.FloatingDakshService.hideStatusPill()
+                }
+                onAsyncReply?.invoke(outcome.replyHi)
+            }
+        }
+        return ExecutionResult(
+            reply = if (parsed.recipientHint.isNotBlank()) {
+                "जी $title, डाउनलोड फ़ाइल निकालकर ${parsed.recipientHint} के लिए WhatsApp पर तैयार कर रहा हूँ..."
+            } else {
+                "जी $title, डाउनलोड फ़ाइल निकालकर WhatsApp पर तैयार कर रहा हूँ..."
+            },
+            awaitingAsyncReply = true,
+        )
+    }
+
     private fun handleWhatsAppInAppTypeSend(
         message: String,
         dynamicSay: String = "",
@@ -1690,7 +1733,9 @@ object IntentActionRouter {
             .replace(LocalCommandParser.YOUTUBE_AUTOPLAY_MARKER, "")
             .replace(LocalCommandParser.YOUTUBE_CHANNEL_LATEST_MARKER, "")
             .trim()
-        val localCleanQuery = LocalCommandParser.cleanYouTubeQuery(strippedTarget).ifBlank { strippedTarget }
+        val localCleanQuery = QueryCleaner.clean(
+            LocalCommandParser.cleanYouTubeQuery(strippedTarget).ifBlank { strippedTarget },
+        ).ifBlank { strippedTarget }
         val appContext = context.applicationContext
         val rawSpeechForCleaner = userPrompt.trim().ifBlank { strippedTarget }
 
@@ -1714,7 +1759,7 @@ object IntentActionRouter {
                 }
                 val gemmaCleaned = gemmaResult?.first?.trim()
                     ?.takeIf { it.isNotBlank() }
-                    ?.let { LocalCommandParser.cleanYouTubeQuery(it).ifBlank { it } }
+                    ?.let { QueryCleaner.clean(LocalCommandParser.cleanYouTubeQuery(it).ifBlank { it }).ifBlank { it } }
                 val finalQuery = gemmaCleaned ?: localCleanQuery
                 val finalAutoPlay = (gemmaResult?.second ?: localWantsAutoPlay) || localWantsChannelLatest
                 mainHandler.post {
@@ -1819,7 +1864,7 @@ object IntentActionRouter {
         }
 
         val msg = defaultReply.ifBlank {
-            if (cleanQuery.isNotEmpty()) "YouTube पर $cleanQuery सर्च कर दिया, आगे क्या करना है?" else "YouTube खोल रहा हूँ।"
+            if (cleanQuery.isNotEmpty()) QueryCleaner.SEARCH_FOLLOW_UP_HI else "YouTube खोल रहा हूँ।"
         }
         if (invokeAsyncCallback) onAsyncReply?.invoke(msg)
         return ExecutionResult(msg)

@@ -3,8 +3,10 @@ package com.daksh.assistant.agent
 import android.content.Context
 import com.daksh.assistant.actions.IntentActionRouter
 import com.daksh.assistant.actions.LocalCommandParser
+import com.daksh.assistant.actions.QueryCleaner
 import com.daksh.assistant.automation.DakshAccessibilityService
 import com.daksh.assistant.automation.ScreenHelper
+import com.daksh.assistant.automation.VariantMatcher
 import com.daksh.assistant.brain.DakshAction
 import com.daksh.assistant.brain.GeminiBrainClient
 import com.daksh.assistant.data.ConnectionLogStore
@@ -76,6 +78,10 @@ class DakshTaskLoop(
     private var searchResultsLoadedThisTask: Boolean = false
     @Volatile
     private var searchSubmitScreenSig: String = ""
+    @Volatile
+    private var lastCuedStageKey: String = ""
+    @Volatile
+    private var completedCleanlyThisRun: Boolean = false
     private val antiLoopGuard = ScreenHelper.AntiLoopGuard(
         maxRepeats = ScreenHelper.DEFAULT_MAX_REPEATS,
         maxSteps = MAX_STEPS,
@@ -145,6 +151,9 @@ class DakshTaskLoop(
         searchSubmittedThisTask = false
         searchResultsLoadedThisTask = false
         searchSubmitScreenSig = ""
+        lastCuedStageKey = ""
+        completedCleanlyThisRun = false
+        voice.resetStepCueCooldown()
         antiLoopGuard.reset()
         val cleanLock = lockedActionType.trim().uppercase()
         val effectiveReason = reasonOpened.trim().ifBlank {
@@ -223,6 +232,7 @@ class DakshTaskLoop(
         setStatus(TaskStatus.IDLE)
         FloatingDakshService.setKeepScreenOn(false)
         FloatingDakshService.forceHideEdgeGlow()
+        FloatingDakshService.hideStatusPill()
         if (wasActive && currentReportToAgentTimeline) {
             AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = null)
         }
@@ -252,6 +262,7 @@ class DakshTaskLoop(
         var lastModelTag = ""
         var lastErrorNote = ""
         var lastCopiedText = ""
+        var lastClickOrTypeFailed = false
 
         var nextTimelineStep = startTimelineAtStep
 
@@ -307,7 +318,7 @@ class DakshTaskLoop(
                     AgentTimelineStore.upsertStep(introStep, AgentStepStatus.COMPLETED, "Flash-3.5", initialDynamicSay)
                 }
                 postHud(onHudUpdate, initialDynamicSay)
-                speakStepNarration(initialDynamicSay)
+                emitLiveStage("INIT", "स्क्रीन देख रहा हूँ...", "स्क्रीन देख रहा हूँ")
             }
 
             val initialService = DakshAccessibilityService.instance
@@ -316,6 +327,7 @@ class DakshTaskLoop(
                 updateMemory(taskId, 0, "Waiting for AccessibilityService", TaskMemoryStore.STATUS_PAUSED_CONFIRM)
                 activeTaskId = -1L
                 setStatus(TaskStatus.IDLE)
+                FloatingDakshService.hideStatusPill()
                 if (reportToAgentTimeline) {
                     AgentTimelineStore.finishSession(completedCleanly = false, finalMessage = msg, modelBadge = "Flash-3.5")
                 }
@@ -327,6 +339,7 @@ class DakshTaskLoop(
 
             // Fast first-step in-app search for shopping/browse tasks (e.g. "Meesho खोलो और ब्लैक हुडी सर्च करो")
             if (!isChromeLaunch && !inlineQuery.isNullOrBlank() && !isCancelled.get()) {
+                emitLiveStage("SEARCH", "सर्च कर रहा हूँ...", "सर्च कर रहा हूँ")
                 val searchOk = performInAppSearchAwait(initialService, inlineQuery)
                 if (searchOk) {
                     val searchedMsg = "$displayApp खोल दिया, $inlineQuery सर्च कर दिया $title।"
@@ -337,12 +350,14 @@ class DakshTaskLoop(
                         AgentTimelineStore.upsertStep(searchStep, AgentStepStatus.COMPLETED, "Flash-3.5", searchedMsg)
                     }
                     postHud(onHudUpdate, searchedMsg)
-                    speakStepNarration(searchedMsg)
+                    emitLiveStage("WAIT_LOAD", "लोड होने का इंतज़ार है...", null)
                     delay(initialPersona.appLaunchSettleMs)
                     if (!brain.hasApiKey()) {
+                        completedCleanlyThisRun = true
                         updateMemory(taskId, 1, "Search completed offline", TaskMemoryStore.STATUS_COMPLETED)
                         activeTaskId = -1L
                         setStatus(TaskStatus.COMPLETED)
+                        FloatingDakshService.showTaskCompletedPill()
                         if (reportToAgentTimeline) {
                             AgentTimelineStore.finishSession(completedCleanly = true, finalMessage = null)
                         }
@@ -355,10 +370,12 @@ class DakshTaskLoop(
 
             if (!brain.hasApiKey()) {
                 if (isChromeLaunch && !inlineQuery.isNullOrBlank()) {
+                    completedCleanlyThisRun = true
                     val doneMsg = "$title, Chrome खोल दिया, $inlineQuery सर्च कर दिया।"
                     updateMemory(taskId, 1, "Chrome search opened", TaskMemoryStore.STATUS_COMPLETED)
                     activeTaskId = -1L
                     setStatus(TaskStatus.COMPLETED)
+                    FloatingDakshService.showTaskCompletedPill()
                     if (reportToAgentTimeline) {
                         AgentTimelineStore.finishSession(completedCleanly = true, finalMessage = doneMsg, modelBadge = "Flash-3.5")
                     }
@@ -451,6 +468,7 @@ class DakshTaskLoop(
                     return
                 }
 
+                // Hybrid Loop Step 1: Read Accessibility nodes FIRST (0 API calls, 0 screenshots)
                 val screenSnapshot = service.extractStructuredSnapshot()
                 val screenDump = service.dumpScreenElements()
                 val clickableCount = service.countClickableIndexedNodes()
@@ -496,6 +514,24 @@ class DakshTaskLoop(
                 ) {
                     searchResultsLoadedThisTask = true
                     history.add("SEARCH_RESULTS_LOADED")
+                    if (shouldStopAfterSearchLoaded(activeGoal, lockedActionType)) {
+                        completedCleanlyThisRun = true
+                        FloatingDakshService.showTaskCompletedPill()
+                        stopLoopWithCleanSpeech(
+                            taskId = taskId,
+                            step = step,
+                            reason = "Search results loaded",
+                            spokenMsg = QueryCleaner.SEARCH_FOLLOW_UP_HI,
+                            reportToAgentTimeline = reportToAgentTimeline,
+                            timelineStepNo = timelineStepNo,
+                            stepBadge = expectedBadge,
+                            timelineFinalMsg = QueryCleaner.SEARCH_FOLLOW_UP_HI,
+                            onHudUpdate = onHudUpdate,
+                            onTaskFinished = onTaskFinished,
+                            keepCompletedPill = true,
+                        )
+                        return
+                    }
                 }
 
                 // Direct Action Lock fast-path: exact Video/Voice Call click or Read Message without typing
@@ -512,15 +548,32 @@ class DakshTaskLoop(
                 )
                 if (directOutcome) return
 
-                val fallbackJpeg = if (ScreenHelper.shouldFallbackToScreenshot(screenSnapshot) && clickableCount == 0) {
-                    maybeCaptureFallbackScreenshot(
-                        service = service,
-                        clickableCount = clickableCount,
-                        sameScreenFailCount = sameScreenFailCount,
+                // Hybrid Loop Step 2: Capture Vision screenshot ONLY when Accessibility is empty OR stuck
+                val isAccessibilityStuck = lastClickOrTypeFailed ||
+                    sameScreenFailCount >= 1 ||
+                    consecutiveNoChangeCount >= 1 ||
+                    lastErrorNote.contains("not found", ignoreCase = true) ||
+                    lastErrorNote.contains("did NOT change", ignoreCase = true)
+                val needVisionFallback = ScreenHelper.shouldFallbackToScreenshot(
+                    snapshot = screenSnapshot,
+                    clickableCount = clickableCount,
+                    isAccessibilityStuck = isAccessibilityStuck,
+                )
+                if (needVisionFallback) {
+                    emitLiveStage("VISION", "स्क्रीन देख रहा हूँ...", "स्क्रीन देख रहा हूँ")
+                } else {
+                    emitLiveStage(
+                        stageKey = "READ_UI",
+                        pillText = "स्क्रीन देख रहा हूँ...",
+                        voiceCue = if (step == 1) "स्क्रीन देख रहा हूँ" else null,
                     )
+                }
+                val fallbackJpeg = if (needVisionFallback) {
+                    maybeCaptureFallbackScreenshot(service)
                 } else {
                     null
                 }
+                lastClickOrTypeFailed = false
 
                 val elapsed = System.currentTimeMillis() - lastApiCallAtMs
                 if (lastApiCallAtMs > 0L && elapsed < MIN_API_SPACING_MS) {
@@ -540,18 +593,10 @@ class DakshTaskLoop(
                     lockedActionType = lockedActionType,
                     screenDump = screenDump,
                     lastError = lastErrorNote,
+                    hasVisionScreenshot = (fallbackJpeg != null),
                 )
                 lastApiCallAtMs = System.currentTimeMillis()
                 lastErrorNote = ""
-                if (step == 1 || sameScreenFailCount > 0 || step % 2 == 0) {
-                    speakStepNarration(
-                        pickLivelyChatter(
-                            step = step,
-                            hasFallbackImage = fallbackJpeg != null,
-                            title = title,
-                        ),
-                    )
-                }
 
                 var rawJsonResponse: String? = null
                 brain.askRawJson(
@@ -564,7 +609,7 @@ class DakshTaskLoop(
                     onStatus = { status ->
                         if (status == GeminiBrainClient.STATUS_RETRYING) {
                             onHudUpdate("नेट धीमा है, फिर से प्रयास...")
-                            speakStepNarration("नेट थोड़ा धीमा है $title, तुरंत दोबारा ट्राई कर रहा हूँ।")
+                            emitLiveStage("WAIT_LOAD", "लोड होने का इंतज़ार है...", "इंतज़ार कर रहा हूँ")
                         }
                     },
                     onResult = { raw ->
@@ -583,10 +628,11 @@ class DakshTaskLoop(
                 if (decision == null) {
                     consecutiveFailures += 1
                     sameScreenFailCount += 1
+                    lastClickOrTypeFailed = true
                     taskEscalationLevel = (taskEscalationLevel + 1).coerceAtMost(2)
                     lastErrorNote = "Previous model response was empty or invalid JSON."
                     updateMemory(taskId, step, formatWithModelTag("Invalid step JSON (retry)", lastModelTag), TaskMemoryStore.STATUS_THINKING)
-                    speakStepNarration("जवाब साफ़ नहीं मिला $title, दोबारा कोशिश कर रहा हूँ।")
+                    emitLiveStage("WAIT_LOAD", "लोड होने का इंतज़ार है...", null)
                     if (reportToAgentTimeline) {
                         AgentTimelineStore.upsertStep(
                             stepNumber = timelineStepNo,
@@ -676,6 +722,7 @@ class DakshTaskLoop(
                             continue
                         }
                         val doneSummary = decision.say.ifBlank { "काम पूरा हो गया, $title!" }
+                        completedCleanlyThisRun = true
                         updateMemory(taskId, step, "DONE", TaskMemoryStore.STATUS_COMPLETED)
                         memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, doneSummary)
                         activeTaskId = -1L
@@ -686,6 +733,7 @@ class DakshTaskLoop(
                         }
                         postHud(onHudUpdate, doneSummary)
                         FloatingDakshService.forceHideEdgeGlow()
+                        FloatingDakshService.showTaskCompletedPill()
                         voice.speakAndAwait(doneSummary)
                         notifyFinished(onTaskFinished, true)
                         return
@@ -761,6 +809,7 @@ class DakshTaskLoop(
                             is UiActionOutcome.Failed -> {
                                 consecutiveFailures += 1
                                 sameScreenFailCount += 1
+                                lastClickOrTypeFailed = true
                                 taskEscalationLevel = (taskEscalationLevel + 1).coerceAtMost(2)
                                 if (lastFailedActionSig == actionSig) {
                                     sameActionFailCount += 1
@@ -770,7 +819,7 @@ class DakshTaskLoop(
                                 }
                                 lastErrorNote = res.errorNote
                                 shouldAdvanceTimelineStep = false
-                                speakStepNarration("वह बटन नहीं मिला $title, दूसरा तरीका आज़मा रहा हूँ।")
+                                emitLiveStage("WAIT_LOAD", "स्क्रीन देख रहा हूँ...", null)
                                 attemptAlternateRecovery(service, sameActionFailCount)
                             }
                             is UiActionOutcome.BlockedResumed -> {
@@ -832,6 +881,7 @@ class DakshTaskLoop(
                             is UiActionOutcome.Failed -> {
                                 consecutiveFailures += 1
                                 sameScreenFailCount += 1
+                                lastClickOrTypeFailed = true
                                 taskEscalationLevel = (taskEscalationLevel + 1).coerceAtMost(2)
                                 if (lastFailedActionSig == actionSig) {
                                     sameActionFailCount += 1
@@ -841,7 +891,7 @@ class DakshTaskLoop(
                                 }
                                 lastErrorNote = res.errorNote
                                 shouldAdvanceTimelineStep = false
-                                speakStepNarration("टाइप नहीं हो पाया $title, फिर से कोशिश कर रहा हूँ।")
+                                emitLiveStage("WAIT_LOAD", "स्क्रीन देख रहा हूँ...", null)
                                 attemptAlternateRecovery(service, sameActionFailCount)
                             }
                             is UiActionOutcome.BlockedResumed -> {
@@ -867,7 +917,7 @@ class DakshTaskLoop(
                             "DOWN"
                         }
                         val actionSig = "SCROLL:$dir"
-                        speakStepNarration(decision.say.ifBlank { if (dir == "UP") "ऊपर स्क्रॉल कर रहा हूँ..." else "नीचे स्क्रॉल कर रहा हूँ..." })
+                        emitLiveStage("SCROLL", if (dir == "UP") "ऊपर स्क्रॉल कर रहा हूँ..." else "नीचे स्क्रॉल कर रहा हूँ...", null)
                         val ok = service.scroll(dir)
                         if (ok) {
                             consecutiveFailures = 0
@@ -899,7 +949,7 @@ class DakshTaskLoop(
                     ACTION_BACK -> {
                         setStatus(TaskStatus.ACTING)
                         val actionSig = "BACK"
-                        speakStepNarration(decision.say.ifBlank { "पीछे जा रहा हूँ..." })
+                        emitLiveStage("BACK", "पीछे जा रहा हूँ...", "पीछे जा रहा हूँ")
                         val ok = service.performGlobal("BACK")
                         if (ok) {
                             consecutiveFailures = 0
@@ -927,6 +977,15 @@ class DakshTaskLoop(
                     ACTION_OPEN_APP, ACTION_SWITCH_APP -> {
                         setStatus(TaskStatus.ACTING)
                         val appToOpen = decision.target.ifBlank { decision.text }
+                        val switchDisplay = LocalCommandParser.getDisplayNameForApp(appToOpen).ifBlank { appToOpen }
+                        val openPill = if (appToOpen.equals("chrome", ignoreCase = true) || appToOpen.equals("browser", ignoreCase = true)) {
+                            "Chrome खोल रहा हूँ..."
+                        } else if (switchDisplay.isNotBlank()) {
+                            "$switchDisplay खोल रहा हूँ..."
+                        } else {
+                            "ऐप खोल रहा हूँ..."
+                        }
+                        emitLiveStage("OPEN_APP", openPill, if (appToOpen.equals("chrome", ignoreCase = true)) "Chrome खोल रहा हूँ" else "ऐप खोल रहा हूँ")
                         val launchResult = IntentActionRouter.launchAppOrPlayStore(appContext, appToOpen)
                         if (launchResult.blockedSensitive) {
                             val resumed = triggerBlockedSensitive(
@@ -952,7 +1011,6 @@ class DakshTaskLoop(
                             decision.say.ifBlank { launchResult.reply }
                         }
                         postHud(onHudUpdate, switchNarration)
-                        speakStepNarration(switchNarration)
                         consecutiveFailures = 0
                         sameScreenFailCount = 0
                         lastFailedActionSig = ""
@@ -968,6 +1026,7 @@ class DakshTaskLoop(
                         if (reportToAgentTimeline) {
                             AgentTimelineStore.upsertStep(timelineStepNo, AgentStepStatus.COMPLETED, stepBadge, switchNarration)
                         }
+                        emitLiveStage("WAIT_LOAD", "लोड होने का इंतज़ार है...", null)
                         delay(if (launchResult.openedPlayStoreSearch) CHROME_PAGE_LOAD_SETTLE_MS else persona.appLaunchSettleMs)
                     }
 
@@ -1063,6 +1122,7 @@ class DakshTaskLoop(
                     }
 
                     ACTION_WAIT -> {
+                        emitLiveStage("WAIT_LOAD", "लोड होने का इंतज़ार है...", "इंतज़ार कर रहा हूँ")
                         delay(WAIT_ACTION_DELAY_MS)
                         updateMemory(taskId, step, "WAIT", TaskMemoryStore.STATUS_ACTING)
                     }
@@ -1169,6 +1229,7 @@ class DakshTaskLoop(
             if (reportToAgentTimeline) {
                 AgentTimelineStore.upsertStep(openStepNo, AgentStepStatus.RUNNING, "Flash-3.5", narration)
             }
+            emitLiveStage("OPEN_CHROME", "Chrome खोल रहा हूँ...", "Chrome खोल रहा हूँ")
             val launchMsg = IntentActionRouter.execute(
                 context = appContext,
                 action = DakshAction(
@@ -1185,7 +1246,7 @@ class DakshTaskLoop(
                 AgentTimelineStore.upsertStep(openStepNo, AgentStepStatus.COMPLETED, "Flash-3.5", narration)
             }
             postHud(onHudUpdate, narration)
-            speakStepNarration(narration)
+            emitLiveStage("WAIT_LOAD", "लोड होने का इंतज़ार है...", null)
             val launchService = DakshAccessibilityService.instance
             if (launchService != null) {
                 waitForScreenChange(launchService, "", ADAPTIVE_LAUNCH_MAX_WAIT_MS)
@@ -1213,6 +1274,8 @@ class DakshTaskLoop(
             if (reportToAgentTimeline) {
                 AgentTimelineStore.upsertStep(openStepNo, AgentStepStatus.RUNNING, "Flash-3.5", preNarration)
             }
+            val launchPill = if (displayApp.isNotBlank()) "$displayApp खोल रहा हूँ..." else "ऐप खोल रहा हूँ..."
+            emitLiveStage("OPEN_APP", launchPill, "ऐप खोल रहा हूँ")
             val launchResult = IntentActionRouter.launchAppOrPlayStore(appContext, initialTargetApp)
             val launchMsg = launchResult.reply
             if (launchResult.blockedSensitive ||
@@ -1261,7 +1324,7 @@ class DakshTaskLoop(
                 AgentTimelineStore.upsertStep(openStepNo, AgentStepStatus.COMPLETED, "Flash-3.5", openNarration)
             }
             postHud(onHudUpdate, openNarration)
-            speakStepNarration(openNarration)
+            emitLiveStage("WAIT_LOAD", "लोड होने का इंतज़ार है...", null)
             val appService = DakshAccessibilityService.instance
             if (appService != null) {
                 waitForScreenChange(
@@ -1308,6 +1371,9 @@ class DakshTaskLoop(
         }
         FloatingDakshService.setKeepScreenOn(false)
         FloatingDakshService.forceHideEdgeGlow()
+        if (!completedCleanlyThisRun) {
+            FloatingDakshService.hideStatusPill()
+        }
     }
 
     private enum class ClipboardPasteOutcome { SUCCESS, SENSITIVE, NOT_FOUND, FAILED }
@@ -1343,8 +1409,9 @@ class DakshTaskLoop(
             )
         }
         postHud(onHudUpdate, question)
-        // Turn off EdgeGlow while paused waiting for user input so it never stays stuck on screen
+        // Turn off EdgeGlow and live pill while paused waiting for user input
         FloatingDakshService.forceHideEdgeGlow()
+        FloatingDakshService.hideStatusPill()
         voice.speakAndAwait(question)
 
         if (isCancelled.get() || !scope.isActive) {
@@ -1436,7 +1503,26 @@ class DakshTaskLoop(
                 history.add("BLOCKED_SMART_RECLICK_SEARCH_BOX('$pickedIndex')")
                 return UiActionOutcome.Failed("SEARCH STEP COMPLETED: Results are already loaded on screen. DO NOT tap the top search box again — scroll or click a matching result item directly.")
             }
-            speakStepNarration(decision.say.ifBlank { "क्लिक कर रहा हूँ..." })
+            val smartLabel = buildString {
+                pickedNode.text?.toString()?.takeIf { it.isNotBlank() }?.let { append(it).append(' ') }
+                pickedNode.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let { append(it) }
+            }.trim().ifBlank { decision.target }
+            val smartGuard = guardShoppingClick(
+                service = service,
+                activeGoal = activeGoal,
+                nodeLabel = smartLabel,
+                taskId = taskId,
+                step = step,
+                timelineStepNo = timelineStepNo,
+                stepBadge = pickerBadge,
+                history = history,
+                reportToAgentTimeline = reportToAgentTimeline,
+                onHudUpdate = onHudUpdate,
+                onNeedUserInput = onNeedUserInput,
+                onTaskFinished = onTaskFinished,
+            )
+            if (smartGuard != null) return smartGuard
+            emitLiveStage("CLICK", "बटन दबा रहा हूँ...", null)
             val smartResult = service.clickDirectNodeSafe(pickedNode)
             if (smartResult == DakshAccessibilityService.RESULT_BLOCKED_SENSITIVE) {
                 val resumed = triggerBlockedSensitive(
@@ -1473,8 +1559,49 @@ class DakshTaskLoop(
             )
             return if (resumed != null) UiActionOutcome.BlockedResumed(resumed) else UiActionOutcome.Stop
         }
-        speakStepNarration(decision.say.ifBlank { "क्लिक कर रहा हूँ..." })
-        val clickResult = service.clickNodeSafe(resolvedIdx)
+        var finalClickIdx = resolvedIdx
+        val targetLabel = service.getNodeLabelAt(resolvedIdx).ifBlank { decision.target }
+        val variantReq = VariantMatcher.parseVariantRequest(activeGoal)
+        if (variantReq.size != null && VariantMatcher.looksLikeSizeChip(targetLabel) &&
+            !VariantMatcher.isExactSizeTokenMatch(targetLabel, variantReq.size)
+        ) {
+            val exactMatch = service.findExactSizeNodeIndex(variantReq.size)
+            if (exactMatch != null && exactMatch.second) {
+                history.add("SIZE_REDIRECT['$targetLabel' -> '${variantReq.size}' @${exactMatch.first}]")
+                finalClickIdx = exactMatch.first
+            } else {
+                val msg = if (exactMatch != null && !exactMatch.second) {
+                    "इस प्रोडक्ट में ${variantReq.size} साइज़ आउट ऑफ़ स्टॉक है। दूसरा कौन सा साइज़ चुनूँ?"
+                } else {
+                    "इस प्रोडक्ट में ठीक ${variantReq.size} साइज़ उपलब्ध नहीं मिला। दूसरा कौन सा साइज़ देखूँ?"
+                }
+                history.add("SIZE_MISSING['${variantReq.size}']")
+                val userChoice = handleAskUserStep(
+                    taskId, step, timelineStepNo, stepBadge, msg, history,
+                    reportToAgentTimeline, onHudUpdate, onNeedUserInput, onTaskFinished,
+                )
+                return if (userChoice != null) UiActionOutcome.BlockedResumed(userChoice) else UiActionOutcome.Stop
+            }
+        }
+        val finalLabel = service.getNodeLabelAt(finalClickIdx).ifBlank { targetLabel }
+        if (VariantMatcher.isCheckoutOrBuyButton(finalLabel)) {
+            val guardRes = guardShoppingCheckoutConfirm(
+                service = service,
+                activeGoal = activeGoal,
+                taskId = taskId,
+                step = step,
+                timelineStepNo = timelineStepNo,
+                stepBadge = stepBadge,
+                history = history,
+                reportToAgentTimeline = reportToAgentTimeline,
+                onHudUpdate = onHudUpdate,
+                onNeedUserInput = onNeedUserInput,
+                onTaskFinished = onTaskFinished,
+            )
+            if (guardRes != null) return guardRes
+        }
+        emitLiveStage("CLICK", "बटन दबा रहा हूँ...", null)
+        val clickResult = service.clickNodeSafe(finalClickIdx)
         if (clickResult == DakshAccessibilityService.RESULT_BLOCKED_SENSITIVE) {
             val resumed = triggerBlockedSensitive(
                 taskId, step, timelineStepNo, stepBadge, history,
@@ -1486,16 +1613,111 @@ class DakshTaskLoop(
             if (isLikelyCallTarget(decision.target) || isLikelyCallTarget(decision.say)) {
                 callButtonClickedThisTask.set(true)
             }
-            history.add("CLICK[$resolvedIdx '${decision.target}'] -> OK")
-            updateMemory(taskId, step, formatWithModelTag(decision.say.ifBlank { "CLICK [$resolvedIdx]" }, stepBadge), TaskMemoryStore.STATUS_ACTING)
+            history.add("CLICK[$finalClickIdx '${decision.target}'] -> OK")
+            updateMemory(taskId, step, formatWithModelTag(decision.say.ifBlank { "CLICK [$finalClickIdx]" }, stepBadge), TaskMemoryStore.STATUS_ACTING)
             if (reportToAgentTimeline) {
                 AgentTimelineStore.upsertStep(timelineStepNo, AgentStepStatus.COMPLETED, stepBadge, hudSay)
             }
             UiActionOutcome.Success
         } else {
-            history.add("CLICK[$resolvedIdx] -> $clickResult")
-            updateMemory(taskId, step, "CLICK [$resolvedIdx] FAILED", TaskMemoryStore.STATUS_ACTING)
-            UiActionOutcome.Failed("CLICK[$resolvedIdx] failed ($clickResult); tried alternate move.")
+            history.add("CLICK[$finalClickIdx] -> $clickResult")
+            updateMemory(taskId, step, "CLICK [$finalClickIdx] FAILED", TaskMemoryStore.STATUS_ACTING)
+            UiActionOutcome.Failed("CLICK[$finalClickIdx] failed ($clickResult); tried alternate move.")
+        }
+    }
+
+    private fun shouldStopAfterSearchLoaded(goal: String, lockedActionType: String): Boolean {
+        if (lockedActionType == ActiveSessionContext.ACTION_LOCK_VIDEO_CALL ||
+            lockedActionType == ActiveSessionContext.ACTION_LOCK_VOICE_CALL ||
+            lockedActionType == ActiveSessionContext.ACTION_LOCK_SEND_MESSAGE ||
+            lockedActionType == ActiveSessionContext.ACTION_LOCK_READ_MESSAGE
+        ) {
+            return false
+        }
+        val lower = goal.lowercase()
+        val latin = LocalCommandParser.transliterateDevanagariToLatin(lower)
+        val wantsDeepAction = listOf(
+            "खरीदो", "ऑर्डर", "बुक", "चलाओ", "चला दो", "बजाओ", "बजा दो", "प्ले करो", "प्ले",
+            "कॉल", "मैसेज", "भेजो", "कार्ट", "साइज", "साइज़",
+            "buy", "order", "book", "auto play", "autoplay", "play ", "call ", "message", "send ", "cart", "size",
+        ).any { lower.contains(it) || latin.contains(it) }
+        return !wantsDeepAction
+    }
+
+    private suspend fun guardShoppingClick(
+        service: DakshAccessibilityService,
+        activeGoal: String,
+        nodeLabel: String,
+        taskId: Long,
+        step: Int,
+        timelineStepNo: Int,
+        stepBadge: String,
+        history: MutableList<String>,
+        reportToAgentTimeline: Boolean,
+        onHudUpdate: (String) -> Unit,
+        onNeedUserInput: ((question: String) -> Unit)?,
+        onTaskFinished: ((completedCleanly: Boolean) -> Unit)?,
+    ): UiActionOutcome? {
+        val variantReq = VariantMatcher.parseVariantRequest(activeGoal)
+        if (variantReq.size != null && VariantMatcher.looksLikeSizeChip(nodeLabel) &&
+            !VariantMatcher.isExactSizeTokenMatch(nodeLabel, variantReq.size)
+        ) {
+            val exactMatch = service.findExactSizeNodeIndex(variantReq.size)
+            val msg = if (exactMatch != null && !exactMatch.second) {
+                "इस प्रोडक्ट में ${variantReq.size} साइज़ आउट ऑफ़ स्टॉक है। दूसरा कौन सा साइज़ चुनूँ?"
+            } else {
+                "गलत साइज़ '$nodeLabel' पर क्लिक रोक दिया गया। ठीक ${variantReq.size} साइज़ चुनने के लिए बताएं — दूसरा कौन सा साइज़ देखूँ?"
+            }
+            history.add("SMART_SIZE_GUARD_BLOCK['$nodeLabel' vs '${variantReq.size}']")
+            val userChoice = handleAskUserStep(
+                taskId, step, timelineStepNo, stepBadge, msg, history,
+                reportToAgentTimeline, onHudUpdate, onNeedUserInput, onTaskFinished,
+            )
+            return if (userChoice != null) UiActionOutcome.BlockedResumed(userChoice) else UiActionOutcome.Stop
+        }
+        if (VariantMatcher.isCheckoutOrBuyButton(nodeLabel)) {
+            return guardShoppingCheckoutConfirm(
+                service, activeGoal, taskId, step, timelineStepNo, stepBadge,
+                history, reportToAgentTimeline, onHudUpdate, onNeedUserInput, onTaskFinished,
+            )
+        }
+        return null
+    }
+
+    private suspend fun guardShoppingCheckoutConfirm(
+        service: DakshAccessibilityService,
+        activeGoal: String,
+        taskId: Long,
+        step: Int,
+        timelineStepNo: Int,
+        stepBadge: String,
+        history: MutableList<String>,
+        reportToAgentTimeline: Boolean,
+        onHudUpdate: (String) -> Unit,
+        onNeedUserInput: ((question: String) -> Unit)?,
+        onTaskFinished: ((completedCleanly: Boolean) -> Unit)?,
+    ): UiActionOutcome? {
+        val (productName, price) = service.extractProductSummaryForConfirm()
+        val reqSize = VariantMatcher.parseVariantRequest(activeGoal).size
+        val sizeText = if (!reqSize.isNullOrBlank()) ", साइज़: $reqSize" else ""
+        val priceText = if (price.isNotBlank()) ", कीमत: $price" else ""
+        val nameText = productName.ifBlank { "यह प्रोडक्ट" }
+        val question = "ऑर्डर कन्फ़र्म करें: $nameText$sizeText$priceText। क्या मैं आगे बढ़ूँ? (हाँ / नहीं)"
+        history.add("CHECKOUT_CONFIRM_REQUIRED['$nameText'$sizeText$priceText]")
+        val userReply = handleAskUserStep(
+            taskId, step, timelineStepNo, stepBadge, question, history,
+            reportToAgentTimeline, onHudUpdate, onNeedUserInput, onTaskFinished,
+        )
+        if (userReply == null) return UiActionOutcome.Stop
+        val rLower = userReply.lowercase()
+        val approved = listOf("हाँ", "हां", "हा", "जी", "yes", "ok", "okay", "confirm", "आगे", "कर दो", "बढ़ो", "proceed")
+            .any { rLower.contains(it) } &&
+            listOf("नहीं", "नही", "मत", "रुक", "no", "stop", "cancel", "कैंसल").none { rLower.contains(it) }
+        return if (approved) {
+            null
+        } else {
+            history.add("CHECKOUT_CANCELLED_BY_USER")
+            UiActionOutcome.Stop
         }
     }
 
@@ -1534,7 +1756,7 @@ class DakshTaskLoop(
         if (isLockedNoMessage && !isSearchBox) {
             val title = UserPrefs.getUserTitle(appContext)
             val blockNote = "$title, मैं अभी केवल ${lockedActionType.replace('_', ' ')} कर रहा हूँ — मैसेज बॉक्स में टाइप नहीं करूँगा।"
-            speakStepNarration(blockNote)
+            emitLiveStage("BLOCKED_LOCK", "सुरक्षा जांच...", null)
             history.add("TYPE_BLOCKED_BY_LOCK($lockedActionType)")
             return UiActionOutcome.Failed("Blocked typing into message box while locked to $lockedActionType. Find the contact via search or click the exact target button instead.")
         }
@@ -1545,19 +1767,29 @@ class DakshTaskLoop(
             )
             return if (resumed != null) UiActionOutcome.BlockedResumed(resumed) else UiActionOutcome.Stop
         }
-        speakStepNarration(decision.say.ifBlank { "टाइप कर रहा हूँ..." })
         val shouldSubmit = isSearchBox || looksLikeSearchIntent(activeGoal, decision.say)
+        if (shouldSubmit) {
+            emitLiveStage("SEARCH", "सर्च कर रहा हूँ...", "सर्च कर रहा हूँ")
+        } else {
+            emitLiveStage("FORM", "फ़ॉर्म भर रहा हूँ...", "फ़ॉर्म भर रहा हूँ")
+        }
+        val textToType = if (shouldSubmit) {
+            QueryCleaner.clean(decision.text).ifBlank { decision.text }
+        } else {
+            decision.text
+        }
         val preSubmitSig = if (shouldSubmit) service.extractStructuredSnapshot().stateHash else ""
-        val ok = service.typeTextUniversal(resolvedIdx, decision.text, submit = shouldSubmit)
+        val ok = service.typeTextUniversal(resolvedIdx, textToType, submit = shouldSubmit)
         return if (ok) {
             if (shouldSubmit) {
                 searchSubmittedThisTask = true
                 searchSubmitScreenSig = preSubmitSig
+                emitLiveStage("WAIT_LOAD", "लोड होने का इंतज़ार है...", null)
                 delay(240L)
             }
-            ActiveSessionContext.recordStep("Typed '${decision.text.take(24)}'")
-            history.add("TYPE[$resolvedIdx, '${decision.text.take(24)}'] -> OK")
-            updateMemory(taskId, step, formatWithModelTag(decision.say.ifBlank { "TYPE '${decision.text.take(24)}'" }, stepBadge), TaskMemoryStore.STATUS_ACTING)
+            ActiveSessionContext.recordStep("Typed '${textToType.take(24)}'")
+            history.add("TYPE[$resolvedIdx, '${textToType.take(24)}'] -> OK")
+            updateMemory(taskId, step, formatWithModelTag(decision.say.ifBlank { "TYPE '${textToType.take(24)}'" }, stepBadge), TaskMemoryStore.STATUS_ACTING)
             if (reportToAgentTimeline) {
                 AgentTimelineStore.upsertStep(timelineStepNo, AgentStepStatus.COMPLETED, stepBadge, hudSay)
             }
@@ -1598,7 +1830,7 @@ class DakshTaskLoop(
         return if (copiedOk) {
             val sayCopy = decision.say.ifBlank { "$title, टेक्स्ट कॉपी कर लिया है।" }
             postHud(onHudUpdate, sayCopy)
-            speakStepNarration(sayCopy)
+            emitLiveStage("COPY", "फ़ॉर्म भर रहा हूँ...", null)
             history.add("COPY_TEXT -> OK (${textToCopy.length} chars)")
             updateMemory(taskId, step, formatWithModelTag(sayCopy, stepBadge), TaskMemoryStore.STATUS_ACTING)
             if (reportToAgentTimeline) {
@@ -1644,7 +1876,7 @@ class DakshTaskLoop(
         return if (pastedOk) {
             val sayPaste = decision.say.ifBlank { "$title, कॉपी किया हुआ प्रॉम्प्ट पेस्ट कर दिया।" }
             postHud(onHudUpdate, sayPaste)
-            speakStepNarration(sayPaste)
+            emitLiveStage("FORM", "फ़ॉर्म भर रहा हूँ...", "फ़ॉर्म भर रहा हूँ")
             history.add("PASTE_CLIPBOARD[$resolvedIdx] -> OK")
             updateMemory(taskId, step, formatWithModelTag(sayPaste, stepBadge), TaskMemoryStore.STATUS_ACTING)
             if (reportToAgentTimeline) {
@@ -1753,6 +1985,7 @@ class DakshTaskLoop(
             )
         }
         postHud(onHudUpdate, stopMsg)
+        FloatingDakshService.hideStatusPill()
         voice.speakAndAwait(stopMsg)
 
         if (isCancelled.get() || !scope.isActive) {
@@ -1825,21 +2058,24 @@ class DakshTaskLoop(
 
     private suspend fun maybeCaptureFallbackScreenshot(
         service: DakshAccessibilityService,
-        clickableCount: Int,
-        sameScreenFailCount: Int,
     ): ByteArray? {
-        // Strict anti-spam rule: only capture a screenshot as a last resort when Accessibility nodes are empty.
-        if (clickableCount > 0) return null
+        // Hybrid Rule: called ONLY when Accessibility returned empty/0-clickable nodes OR got stuck/failed.
         return service.captureScreenJpegFallback(maxWidthPx = 720, quality = 60)
     }
 
-    private fun speakStepNarration(say: String) {
-        val cleaned = say.trim()
-        if (cleaned.isEmpty()) return
-        if (cleaned == lastSpokenNarration) return
-        lastSpokenNarration = cleaned
-        memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, cleaned)
-        voice.speakNarration(cleaned)
+    private fun emitLiveStage(
+        stageKey: String,
+        pillText: String,
+        voiceCue: String? = null,
+    ) {
+        FloatingDakshService.showStatusPill(pillText)
+        if (!voiceCue.isNullOrBlank() && stageKey != lastCuedStageKey) {
+            if (voice.speakStepCue(voiceCue)) {
+                lastCuedStageKey = stageKey
+            }
+        } else {
+            lastCuedStageKey = stageKey
+        }
     }
 
     private fun resolveTargetIndex(service: DakshAccessibilityService, target: String): Int? {
@@ -1897,6 +2133,7 @@ class DakshTaskLoop(
                     }
                     val ok = service.clickNodeSafe(callBtnIdx) == DakshAccessibilityService.RESULT_CLICKED
                     if (ok) {
+                        completedCleanlyThisRun = true
                         callButtonClickedThisTask.set(true)
                         ActiveSessionContext.recordStep(if (isVideo) "Clicked Video Call" else "Clicked Voice Call")
                         updateMemory(taskId, step, if (isVideo) "VIDEO_CALL STARTED" else "VOICE_CALL STARTED", TaskMemoryStore.STATUS_COMPLETED)
@@ -1909,7 +2146,8 @@ class DakshTaskLoop(
                         }
                         postHud(onHudUpdate, msg)
                         FloatingDakshService.forceHideEdgeGlow()
-                        voice.speakNarration(msg)
+                        FloatingDakshService.showTaskCompletedPill()
+                        voice.speakAndAwait(msg)
                         notifyFinished(onTaskFinished, true)
                         return true
                     }
@@ -1921,6 +2159,7 @@ class DakshTaskLoop(
                 if (step >= 2) {
                     val visibleMsgs = service.readLatestVisibleMessages(maxLines = 8)
                     if (visibleMsgs.isNotBlank() && service.findBestEditableNodeIndex() != null) {
+                        completedCleanlyThisRun = true
                         val chatLog = "ताज़ा मैसेज ($title):\n$visibleMsgs"
                         val spoken = "$title, ताज़ा मैसेज ये हैं: ${visibleMsgs.replace("\n", "। ").take(320)}"
                         ActiveSessionContext.recordStep("Read latest visible messages aloud")
@@ -1933,7 +2172,8 @@ class DakshTaskLoop(
                             AgentTimelineStore.finishSession(completedCleanly = true, finalMessage = null)
                         }
                         postHud(onHudUpdate, chatLog)
-                        voice.speakNarration(spoken)
+                        FloatingDakshService.showTaskCompletedPill()
+                        voice.speakAndAwait(spoken)
                         notifyFinished(onTaskFinished, true)
                         return true
                     }
@@ -2095,6 +2335,7 @@ class DakshTaskLoop(
         lockedActionType: String = "",
         screenDump: String,
         lastError: String,
+        hasVisionScreenshot: Boolean = false,
     ): String {
         val sessionCtx = ActiveSessionContext.formatForPrompt()
         val sessionGoal = ActiveSessionContext.snapshot().originalGoal
@@ -2109,6 +2350,9 @@ class DakshTaskLoop(
                 appendLine("LOCK: $lockedActionType")
             }
             appendLine("Step: $step/$MAX_STEPS")
+            if (hasVisionScreenshot) {
+                appendLine("VISION FALLBACK ATTACHED: Accessibility missed or got stuck on this screen. Inspect the attached screenshot to locate the exact target button/field.")
+            }
             if (searchResultsLoadedThisTask) {
                 appendLine("SEARCH STEP COMPLETED: Search results are already loaded on screen. DO NOT tap or re-type in the top search box again! Scroll or click a matching result directly.")
             }
@@ -2283,9 +2527,13 @@ class DakshTaskLoop(
         timelineFinalMsg: String?,
         onHudUpdate: (String) -> Unit,
         onTaskFinished: ((Boolean) -> Unit)?,
+        keepCompletedPill: Boolean = false,
     ) {
         DakshAccessibilityService.instance?.cancelPendingActions()
         voice.stopAndResetAudioBuffer()
+        if (!keepCompletedPill) {
+            FloatingDakshService.hideStatusPill()
+        }
         updateMemory(taskId, step, reason, TaskMemoryStore.STATUS_STOPPED)
         memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, spokenMsg)
         activeTaskId = -1L

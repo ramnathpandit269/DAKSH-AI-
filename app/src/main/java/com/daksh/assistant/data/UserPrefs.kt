@@ -13,6 +13,8 @@ object UserPrefs {
     const val DEFAULT_WHATSAPP_CONFIRM = true
     const val KEY_VOICE_BOOST = "voice_boost_enabled"
     const val DEFAULT_VOICE_BOOST = true
+    const val KEY_HIGH_ACCURACY_AUDIO = "high_accuracy_audio_mode"
+    const val DEFAULT_HIGH_ACCURACY_AUDIO = false
 
     @Volatile
     private var initialized = false
@@ -26,6 +28,9 @@ object UserPrefs {
     @Volatile
     private var cachedVoiceBoost: Boolean = DEFAULT_VOICE_BOOST
 
+    @Volatile
+    private var cachedHighAccuracyAudio: Boolean = DEFAULT_HIGH_ACCURACY_AUDIO
+
     private val _userTitleFlow = MutableStateFlow(DEFAULT_USER_TITLE)
     val userTitleFlow: StateFlow<String> = _userTitleFlow.asStateFlow()
 
@@ -34,6 +39,9 @@ object UserPrefs {
 
     private val _voiceBoostFlow = MutableStateFlow(DEFAULT_VOICE_BOOST)
     val voiceBoostFlow: StateFlow<Boolean> = _voiceBoostFlow.asStateFlow()
+
+    private val _highAccuracyAudioFlow = MutableStateFlow(DEFAULT_HIGH_ACCURACY_AUDIO)
+    val highAccuracyAudioFlow: StateFlow<Boolean> = _highAccuracyAudioFlow.asStateFlow()
 
     fun init(context: Context) {
         if (initialized) return
@@ -44,12 +52,15 @@ object UserPrefs {
                 ?: DEFAULT_USER_TITLE
             val savedConfirm = prefs.getBoolean(KEY_WHATSAPP_CONFIRM_BEFORE_SEND, DEFAULT_WHATSAPP_CONFIRM)
             val savedVoiceBoost = prefs.getBoolean(KEY_VOICE_BOOST, DEFAULT_VOICE_BOOST)
+            val savedHighAccuracy = prefs.getBoolean(KEY_HIGH_ACCURACY_AUDIO, DEFAULT_HIGH_ACCURACY_AUDIO)
             cachedUserTitle = savedTitle
             cachedWhatsAppConfirm = savedConfirm
             cachedVoiceBoost = savedVoiceBoost
+            cachedHighAccuracyAudio = savedHighAccuracy
             _userTitleFlow.value = savedTitle
             _whatsappConfirmFlow.value = savedConfirm
             _voiceBoostFlow.value = savedVoiceBoost
+            _highAccuracyAudioFlow.value = savedHighAccuracy
             initialized = true
         }
     }
@@ -108,5 +119,23 @@ object UserPrefs {
             .apply()
         cachedVoiceBoost = enabled
         _voiceBoostFlow.value = enabled
+    }
+
+    fun isHighAccuracyAudioMode(context: Context? = null): Boolean {
+        if (!initialized && context != null) {
+            init(context)
+        }
+        return cachedHighAccuracyAudio
+    }
+
+    fun setHighAccuracyAudioMode(context: Context, enabled: Boolean) {
+        init(context)
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_HIGH_ACCURACY_AUDIO, enabled)
+            .apply()
+        cachedHighAccuracyAudio = enabled
+        _highAccuracyAudioFlow.value = enabled
     }
 }

@@ -230,6 +230,21 @@ object ScreenHelper {
     fun shouldFallbackToScreenshot(snapshot: ScreenSnapshot): Boolean =
         !snapshot.hasMeaningfulText
 
+    /**
+     * Hybrid Rule: evaluate Accessibility UI nodes FIRST (0 screenshots, 0 Vision API calls).
+     * Fall back to a Vision screenshot ONLY when:
+     * 1) Accessibility extracted no meaningful text or zero clickable controls, OR
+     * 2) Accessibility got stuck or failed to find/click the needed control.
+     */
+    fun shouldFallbackToScreenshot(
+        snapshot: ScreenSnapshot,
+        clickableCount: Int,
+        isAccessibilityStuck: Boolean,
+    ): Boolean {
+        if (!snapshot.hasMeaningfulText || clickableCount == 0) return true
+        return isAccessibilityStuck
+    }
+
     fun computeScreenHash(packageName: String, dumpText: String): String {
         val normalized = dumpText
             .lineSequence()

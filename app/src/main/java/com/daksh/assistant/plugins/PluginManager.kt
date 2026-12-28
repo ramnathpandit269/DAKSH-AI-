@@ -7,7 +7,9 @@ import android.provider.AlarmClock
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.daksh.assistant.automation.DakshAccessibilityService
+import com.daksh.assistant.brain.GeminiBrainClient
 import com.daksh.assistant.data.ApiKeyManager
+import com.daksh.assistant.data.ApiProvider
 import com.daksh.assistant.data.SharedHttpClient
 import com.daksh.assistant.data.db.DakshDatabase
 import com.daksh.assistant.device.DeviceStatsReader
@@ -29,6 +31,8 @@ import java.util.concurrent.TimeUnit
 
 enum class PluginStatus(val badgeHi: String) {
     CONNECTED("Connected ✅"),
+    QUOTA_ROTATING("Quota Hit (429) — Rotating"),
+    APP_INTENT_ONLY("App Intent Only"),
     PERMISSION_NEEDED("Permission Needed ⚠️"),
     KEY_NEEDED("Key Needed 🔑"),
     DISCONNECTED("Disconnected"),
@@ -71,6 +75,12 @@ object PluginManager {
     const val ID_VOICE_TTS = "voice_tts_engine"
     const val ID_NOTIFICATION_RADAR = "notification_radar"
     const val ID_EXACT_ALARMS = "exact_alarms"
+    const val ID_GMAIL_INTENT = "gmail_app_intent"
+
+    fun connectedCount(list: List<PluginConnectorState>): Pair<Int, Int> {
+        val connected = list.count { it.status == PluginStatus.CONNECTED }
+        return connected to list.size
+    }
 
     private const val META_PREFS_NAME = "daksh_custom_plugins_meta"
     private const val SECRET_PREFS_NAME = "daksh_custom_plugins_secret"
@@ -186,19 +196,32 @@ object PluginManager {
             ),
         )
 
-        // 3. Google Web Search Grounding
-        val hasGeminiKey = runCatching {
+        // 3. Google Web Search Grounding (real key & 429 quota rotation status)
+        val geminiKeys = runCatching {
             ApiKeyManager.init(appCtx)
-            ApiKeyManager.hasAnyEnabledKey()
-        }.getOrDefault(false)
+            ApiKeyManager.getAllKeys().filter {
+                it.provider == ApiProvider.GEMINI && it.isEnabled && it.keyValue.isNotBlank()
+            }
+        }.getOrDefault(emptyList())
+        val quotaHit = GeminiBrainClient.isQuotaRecentlyHit()
+        val searchStatus = when {
+            geminiKeys.isEmpty() -> PluginStatus.KEY_NEEDED
+            quotaHit -> PluginStatus.QUOTA_ROTATING
+            else -> PluginStatus.CONNECTED
+        }
+        val searchDetail = when {
+            geminiKeys.isEmpty() -> "Gemini API की जोड़ें"
+            quotaHit -> "Quota Hit (429) — Rotating (${geminiKeys.size} की पर ऑटो-रोटेट)"
+            else -> "Key Ready • ${geminiKeys.size} सक्रिय Gemini की तैयार"
+        }
         results.add(
             PluginConnectorState(
                 id = ID_GOOGLE_SEARCH,
                 name = "Google Web Search Grounding",
                 category = "Search",
                 description = "ताज़ा न्यूज़, मौसम, कीमत व स्कोर के लिए ऑन-डिमांड लाइव वेब सर्च",
-                status = if (hasGeminiKey) PluginStatus.CONNECTED else PluginStatus.KEY_NEEDED,
-                detail = if (hasGeminiKey) "सक्रिय Gemini API की उपलब्ध है" else "Gemini API की जोड़ें",
+                status = searchStatus,
+                detail = searchDetail,
             ),
         )
 
@@ -304,7 +327,19 @@ object PluginManager {
             ),
         )
 
-        // 10. Custom REST / Webhook Plugins
+        // 10. Gmail (honest status — no fake OAuth inbox connection)
+        results.add(
+            PluginConnectorState(
+                id = ID_GMAIL_INTENT,
+                name = "Gmail",
+                category = "Email",
+                description = "बिना Google OAuth के इनबॉक्स API नहीं पढ़ सकता — केवल ऐप खोलने का इंटेंट उपलब्ध",
+                status = PluginStatus.APP_INTENT_ONLY,
+                detail = "OAuth Setup Needed ⚠️ • केवल App Intent Only",
+            ),
+        )
+
+        // 11. Custom REST / Webhook Plugins
         val customList = loadCustomPlugins(appCtx)
         customList.forEach { custom ->
             results.add(

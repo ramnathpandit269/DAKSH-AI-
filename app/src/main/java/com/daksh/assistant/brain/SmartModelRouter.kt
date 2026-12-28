@@ -83,10 +83,12 @@ object SmartModelRouter {
 
     /**
      * Layer 3 chat routing:
-     * - Image, coding, study formulas, live search (google_search), or detailed chat ->
-     *   strictly Gemini Fast Chain (3.5-flash-lite -> 3.1-flash-lite -> 3.8-flash -> gemini-helium),
-     *   NEVER Gemma.
-     * - Casual short banter only -> may fall back to Gemma if all 4 Gemini models hit 429.
+     * - Google Search (live info) queries ALWAYS use the unified chain
+     *   gemini-3.5-flash-lite -> gemini-3.1-flash-lite -> gemini-3.8-flash -> gemini-helium
+     *   (never switching directly to gemini-helium and never using Gemma).
+     * - Image, coding, study formulas, or detailed chat ->
+     *   strictly Gemini Fast Chain, NEVER Gemma.
+     * - Casual short banter only -> may fall back to Gemma if all 4 Gemini models fail.
      */
     fun planChatModels(
         savedModel: String,
@@ -95,12 +97,16 @@ object SmartModelRouter {
         forceDetailedChat: Boolean = false,
         enableGoogleSearch: Boolean = false,
     ): List<String> {
+        val searchRequired = enableGoogleSearch || SearchNeedClassifier.needsGoogleSearch(userText)
+        if (searchRequired) {
+            return AUTO_PRIORITY_CHAIN
+        }
+
         val ordered = LinkedHashSet<String>()
         val trimmed = savedModel.trim()
         val isAuto = trimmed.isEmpty() || trimmed == GeminiModels.AUTO
         val lower = userText.trim().lowercase()
         val isHeavyOrStudy = hasImage ||
-            enableGoogleSearch ||
             HEAVY_KEYWORDS.any { lower.contains(it) } ||
             STUDY_OR_SEARCH_KEYWORDS.any { lower.contains(it) }
 
@@ -191,9 +197,9 @@ object SmartModelRouter {
     )
 
     /**
-     * Exact instant step-down chain on HTTP 429 / error / >5s timeout:
+     * Exact unified step-down chain across all saved keys on HTTP 429 / RESOURCE_EXHAUSTED / error / timeout:
      * gemini-3.5-flash-lite -> gemini-3.1-flash-lite -> gemini-3.8-flash -> gemini-helium
-     * (Never switches to slow Gemma-26B during task planning.)
+     * (Never switches to slow Gemma-26B during task planning or Google Search.)
      */
     val FALLBACK_CHAIN_429_503: List<String> = AUTO_PRIORITY_CHAIN
 

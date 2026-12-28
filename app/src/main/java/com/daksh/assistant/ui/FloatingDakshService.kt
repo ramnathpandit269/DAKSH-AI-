@@ -22,6 +22,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -33,6 +34,8 @@ import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.daksh.assistant.MainActivity
@@ -105,6 +108,13 @@ class FloatingDakshService : Service() {
     private var isOrbExpanded = false
     private var isHiddenForSettings = false
     private var isTemporarilyHidden = false
+    private var statusPillView: LinearLayout? = null
+    private var statusPillDotView: View? = null
+    private var statusPillLabelView: TextView? = null
+    private var statusPillParams: WindowManager.LayoutParams? = null
+    private var isStatusPillAttached = false
+    private var lastPillBubbleX = Int.MIN_VALUE
+    private var lastPillBubbleY = Int.MIN_VALUE
     @Volatile
     private var isFollowUpSessionActive = false
     @Volatile
@@ -122,6 +132,22 @@ class FloatingDakshService : Service() {
     private var longPressTriggered = false
     private var isDragging = false
 
+    private val autoHideStatusPillRunnable = Runnable {
+        _statusPillText.value = null
+        detachStatusPillOnMain()
+    }
+
+    private val statusPillTrackRunnable = object : Runnable {
+        override fun run() {
+            if (!isStatusPillAttached || _statusPillText.value.isNullOrBlank()) return
+            val bParams = bubbleParams
+            if (bParams != null && (bParams.x != lastPillBubbleX || bParams.y != lastPillBubbleY)) {
+                positionStatusPillBesideBubble()
+            }
+            mainHandler.postDelayed(this, 70L)
+        }
+    }
+
     private val restoreTempHideRunnable = Runnable {
         isTemporarilyHidden = false
         if (!isHiddenForSettings) {
@@ -130,6 +156,7 @@ class FloatingDakshService : Service() {
             } else {
                 bubbleView?.visibility = View.VISIBLE
             }
+            syncStatusPillWithBubble()
         }
     }
 
@@ -193,6 +220,7 @@ class FloatingDakshService : Service() {
         createBubbleView()
         observeVisionResults()
         observeEdgeGlowSignals()
+        observeStatusPillSignals()
         observePersonaChanges()
         _isRunning.value = true
     }
@@ -419,6 +447,188 @@ class FloatingDakshService : Service() {
                 edgeGlowParams = null
                 isEdgeGlowAttached = false
             }
+        }
+    }
+
+    private fun observeStatusPillSignals() {
+        serviceScope.launch {
+            _statusPillText.collect {
+                mainHandler.post {
+                    syncStatusPillWithBubble()
+                }
+            }
+        }
+    }
+
+    private fun buildStatusPillView(): LinearLayout {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(6), dp(12), dp(6))
+            elevation = dp(8).toFloat()
+            isClickable = false
+            isFocusable = false
+        }
+        val dot = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(COLOR_CYAN)
+            }
+        }
+        statusPillDotView = dot
+        container.addView(
+            dot,
+            LinearLayout.LayoutParams(dp(7), dp(7)).apply {
+                marginEnd = dp(7)
+            },
+        )
+        val label = TextView(this).apply {
+            setTextColor(Color.parseColor("#ECFAFF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+            maxWidth = dp(188)
+            letterSpacing = 0.01f
+            includeFontPadding = false
+        }
+        statusPillLabelView = label
+        container.addView(
+            label,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        return container
+    }
+
+    private fun styleStatusPillForText(pillText: String) {
+        val pill = statusPillView ?: return
+        val isDone = pillText.contains("✅") || pillText.contains("पूरा हो गया")
+        val personaAccent = PersonaRegistry.getActivePersona(this).accentColorHex
+        val strokeColor = if (isDone) COLOR_EMERALD else personaAccent
+        val fillColor = if (isDone) Color.parseColor("#EB062018") else Color.parseColor("#EB061121")
+        pill.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(18).toFloat()
+            setColor(fillColor)
+            setStroke(dp(1), strokeColor and 0x00FFFFFF or 0xCC000000.toInt())
+        }
+        statusPillDotView?.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(if (isDone) COLOR_EMERALD else COLOR_CYAN)
+        }
+    }
+
+    private fun syncStatusPillWithBubble() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { syncStatusPillWithBubble() }
+            return
+        }
+        val text = _statusPillText.value
+        val canShow = !text.isNullOrBlank() &&
+            !isOrbExpanded &&
+            !isHiddenForSettings &&
+            !isTemporarilyHidden &&
+            bubbleView != null &&
+            bubbleParams != null &&
+            canDrawOverlay(this)
+
+        if (!canShow) {
+            detachStatusPillOnMain()
+            return
+        }
+
+        val pill = statusPillView ?: buildStatusPillView().also { statusPillView = it }
+        statusPillLabelView?.text = text
+        styleStatusPillForText(text!!)
+        positionStatusPillBesideBubble(pill)
+    }
+
+    private fun positionStatusPillBesideBubble(pill: LinearLayout? = statusPillView) {
+        val bParams = bubbleParams ?: return
+        val targetPill = pill ?: return
+        if (!canDrawOverlay(this)) return
+
+        val screenWidth = getScreenWidthPx()
+        val screenHeight = getScreenHeightPx()
+        targetPill.measure(
+            View.MeasureSpec.makeMeasureSpec(screenWidth, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(screenHeight, View.MeasureSpec.AT_MOST),
+        )
+        val pillW = targetPill.measuredWidth.coerceAtLeast(dp(84))
+        val pillH = targetPill.measuredHeight.coerceAtLeast(dp(30))
+        val bubbleW = if (bParams.width > 0) bParams.width else dp(BUBBLE_SIZE_DP + (BUBBLE_PULSE_PAD_DP * 2))
+        val bubbleH = if (bParams.height > 0) bParams.height else bubbleW
+        val bubbleCenterX = bParams.x + bubbleW / 2
+        val gapPx = dp(4)
+        val minMargin = dp(8)
+
+        val targetX = if (bubbleCenterX >= screenWidth / 2) {
+            (bParams.x - pillW - gapPx).coerceAtLeast(minMargin)
+        } else {
+            (bParams.x + bubbleW + gapPx).coerceAtMost((screenWidth - pillW - minMargin).coerceAtLeast(minMargin))
+        }
+        val targetY = (bParams.y + (bubbleH - pillH) / 2)
+            .coerceIn(dp(24), (screenHeight - pillH - dp(24)).coerceAtLeast(dp(24)))
+
+        lastPillBubbleX = bParams.x
+        lastPillBubbleY = bParams.y
+
+        if (!isStatusPillAttached || targetPill.parent == null || statusPillParams == null) {
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                overlayWindowType(),
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT,
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = targetX
+                y = targetY
+            }
+            statusPillParams = params
+            try {
+                windowManager.addView(targetPill, params)
+                isStatusPillAttached = true
+                mainHandler.removeCallbacks(statusPillTrackRunnable)
+                mainHandler.postDelayed(statusPillTrackRunnable, 70L)
+            } catch (_: Exception) {
+                statusPillParams = null
+                isStatusPillAttached = false
+            }
+        } else {
+            val params = statusPillParams ?: return
+            if (params.x != targetX || params.y != targetY) {
+                params.x = targetX
+                params.y = targetY
+                try {
+                    windowManager.updateViewLayout(targetPill, params)
+                } catch (_: Exception) {
+                    // Ignore transient update error.
+                }
+            }
+        }
+    }
+
+    private fun detachStatusPillOnMain() {
+        mainHandler.removeCallbacks(statusPillTrackRunnable)
+        lastPillBubbleX = Int.MIN_VALUE
+        lastPillBubbleY = Int.MIN_VALUE
+        if (!isStatusPillAttached && statusPillView?.parent == null) {
+            statusPillParams = null
+            isStatusPillAttached = false
+            return
+        }
+        try {
+            statusPillView?.let { if (it.parent != null) windowManager.removeView(it) }
+        } catch (_: Exception) {
+            // Ignore detach error.
+        } finally {
+            statusPillParams = null
+            isStatusPillAttached = false
         }
     }
 
@@ -880,6 +1090,7 @@ class FloatingDakshService : Service() {
         }
         try {
             bubbleView?.visibility = View.GONE
+            detachStatusPillOnMain()
             orbContainerView?.visibility = View.VISIBLE
             windowManager.addView(orbContainerView, params)
             isOrbExpanded = true
@@ -901,6 +1112,7 @@ class FloatingDakshService : Service() {
         } catch (_: Exception) {
             bubbleView?.visibility = if (isHiddenForSettings || isTemporarilyHidden) View.GONE else View.VISIBLE
             isOrbExpanded = false
+            syncStatusPillWithBubble()
         }
     }
 
@@ -918,6 +1130,7 @@ class FloatingDakshService : Service() {
             orbView?.setMode(OrbMode.IDLE)
             orbView?.setAmplitude(0f)
             bubbleView?.visibility = if (isHiddenForSettings || isTemporarilyHidden) View.GONE else View.VISIBLE
+            syncStatusPillWithBubble()
             if (!keepGlow) {
                 forceHideEdgeGlow()
             }
@@ -1126,6 +1339,32 @@ class FloatingDakshService : Service() {
                         taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, exec)
                         finishOverlayActionSpeech(exec, keepFollowUp = hwCmd.shouldMinimize)
                         return@startListening
+                    }
+
+                    if (isToolEnabled(DakshTool.WHATSAPP_TOOLS)) {
+                        val shareDownloadCmd = LocalCommandParser.parseWhatsAppShareDownloadOnly(transcript)
+                        if (shareDownloadCmd != null) {
+                            collapseToBubble(keepGlow = true)
+                            showStatusPill("फ़ाइल तैयार कर रहा हूँ...")
+                            val execResult = IntentActionRouter.executeWithCallback(
+                                context = this@FloatingDakshService,
+                                action = shareDownloadCmd.action,
+                                userPrompt = transcript,
+                                onAsyncReply = { asyncReply ->
+                                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, asyncReply)
+                                    finishOverlayActionSpeech(asyncReply, keepFollowUp = false)
+                                },
+                            )
+                            if (execResult.awaitingAsyncReply) {
+                                if (execResult.reply.isNotBlank()) {
+                                    voiceEngine.speakNarration(execResult.reply)
+                                }
+                            } else {
+                                taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, execResult.reply)
+                                finishOverlayActionSpeech(execResult.reply, keepFollowUp = false)
+                            }
+                            return@startListening
+                        }
                     }
 
                     if (isToolEnabled(DakshTool.YOUTUBE_CONTROL)) {
@@ -2006,6 +2245,7 @@ class FloatingDakshService : Service() {
 
         LocalCommandParser.ACTION_WHATSAPP_MESSAGE,
         LocalCommandParser.ACTION_WHATSAPP_TYPE_SEND,
+        LocalCommandParser.ACTION_WHATSAPP_SHARE_DOWNLOAD,
         -> DakshTool.WHATSAPP_TOOLS
 
         LocalCommandParser.ACTION_YOUTUBE_SEARCH,
@@ -2339,6 +2579,9 @@ class FloatingDakshService : Service() {
         externalGlowActive.value = false
         externalGlowAmplitude.value = 0f
         externalSpeaking.value = false
+        _statusPillText.value = null
+        mainHandler.removeCallbacks(autoHideStatusPillRunnable)
+        detachStatusPillOnMain()
         stopBubbleSpeakingPulse()
         if (::taskLoop.isInitialized) {
             taskLoop.stopTask()
@@ -2399,6 +2642,9 @@ class FloatingDakshService : Service() {
         _isRunning.value = false
         mainHandler.removeCallbacks(longPressRunnable)
         mainHandler.removeCallbacks(restoreTempHideRunnable)
+        mainHandler.removeCallbacks(autoHideStatusPillRunnable)
+        mainHandler.removeCallbacks(statusPillTrackRunnable)
+        _statusPillText.value = null
         snapAnimator?.cancel()
         orbWakeBurstJob?.cancel()
         orbWakeBurstJob = null
@@ -2419,6 +2665,7 @@ class FloatingDakshService : Service() {
         } catch (_: Exception) {
             // Ignore cleanup failure.
         }
+        detachStatusPillOnMain()
         try {
             bubbleView?.let { if (it.parent != null) windowManager.removeView(it) }
         } catch (_: Exception) {
@@ -2441,6 +2688,11 @@ class FloatingDakshService : Service() {
         edgeGlowView = null
         orbContainerView = null
         orbView = null
+        statusPillView = null
+        statusPillDotView = null
+        statusPillLabelView = null
+        statusPillParams = null
+        isStatusPillAttached = false
         bubbleEmblemImage = null
         bubbleMiniOrbView = null
         bubblePulseRingView = null
@@ -2485,6 +2737,35 @@ class FloatingDakshService : Service() {
         private val externalGlowAmplitude = MutableStateFlow(0f)
         private val externalSpeaking = MutableStateFlow(false)
         private val keepScreenOnForTask = MutableStateFlow(false)
+        private val _statusPillText = MutableStateFlow<String?>(null)
+        private const val STATUS_PILL_DONE_AUTO_HIDE_MS = 2_400L
+        private const val STATUS_PILL_DONE_TEXT = "पूरा हो गया ✅"
+
+        fun showStatusPill(text: String?, autoClearMs: Long = 0L) {
+            val cleaned = text?.trim()?.takeIf { it.isNotEmpty() }
+            _statusPillText.value = cleaned
+            val svc = activeInstance ?: return
+            svc.mainHandler.post {
+                svc.mainHandler.removeCallbacks(svc.autoHideStatusPillRunnable)
+                if (cleaned != null && autoClearMs > 0L) {
+                    svc.mainHandler.postDelayed(svc.autoHideStatusPillRunnable, autoClearMs)
+                }
+                svc.syncStatusPillWithBubble()
+            }
+        }
+
+        fun showTaskCompletedPill() {
+            showStatusPill(STATUS_PILL_DONE_TEXT, autoClearMs = STATUS_PILL_DONE_AUTO_HIDE_MS)
+        }
+
+        fun hideStatusPill() {
+            _statusPillText.value = null
+            val svc = activeInstance ?: return
+            svc.mainHandler.post {
+                svc.mainHandler.removeCallbacks(svc.autoHideStatusPillRunnable)
+                svc.detachStatusPillOnMain()
+            }
+        }
 
         fun hideExpandedOrbForSettings() {
             setBubbleHiddenForSettings(true)
@@ -2496,6 +2777,7 @@ class FloatingDakshService : Service() {
                 svc.mainHandler.removeCallbacks(svc.restoreTempHideRunnable)
                 svc.isTemporarilyHidden = true
                 svc.bubbleView?.visibility = View.GONE
+                svc.detachStatusPillOnMain()
                 if (svc.isOrbExpanded) {
                     svc.orbContainerView?.visibility = View.GONE
                 }
@@ -2523,9 +2805,11 @@ class FloatingDakshService : Service() {
                         svc.hideEdgeGlow()
                     }
                     svc.bubbleView?.visibility = View.GONE
+                    svc.detachStatusPillOnMain()
                 } else {
                     if (!svc.isOrbExpanded && !svc.isTemporarilyHidden) {
                         svc.bubbleView?.visibility = View.VISIBLE
+                        svc.syncStatusPillWithBubble()
                     }
                 }
             }
@@ -2645,6 +2929,7 @@ class FloatingDakshService : Service() {
             externalGlowAmplitude.value = 0f
             externalSpeaking.value = false
             keepScreenOnForTask.value = false
+            _statusPillText.value = null
             _isTaskModeActive.value = false
             context.stopService(Intent(context, FloatingDakshService::class.java))
         }

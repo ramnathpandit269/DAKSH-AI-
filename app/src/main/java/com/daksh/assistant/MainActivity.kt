@@ -412,6 +412,7 @@ class MainActivity : ComponentActivity() {
                     onSaveUserTitleClicked = viewModel::onSaveUserTitleClicked,
                     onToggleWhatsAppConfirmBeforeSend = viewModel::onToggleWhatsAppConfirmBeforeSend,
                     onToggleVoiceBoost = viewModel::onToggleVoiceBoost,
+                    onToggleHighAccuracyAudio = viewModel::onToggleHighAccuracyAudio,
                     agentTimelineState = agentTimelineState,
                     agentInlineReplyInput = agentInlineReplyInput,
                     isAgentPromptListening = isAgentPromptListening,
