@@ -141,7 +141,7 @@
     <string name="agent_waiting_label">आपकी राय ज़रूरी है</string>
     <string name="agent_blocked_label">सुरक्षा जांच · कन्फ़र्म करें</string>
     <string name="user_title_label">मुझे क्या कहकर बुलाएं?</string>
-    <string name="user_title_placeholder">जैसे: बॉस, सर, अक्षय जी</string>
+    <string name="user_title_placeholder">जैसे: दोस्त, भाई, अक्षय जी</string>
     <string name="user_title_caption">दक्ष हर जवाब, टास्क और अलर्ट में आपको इसी नाम से बुलाएगा।</string>
     <string name="user_title_saved_toast">पसंदीदा नाम \"%1$s\" सेव हो गया</string>
     <string name="save_user_title_button">सेव करें</string>

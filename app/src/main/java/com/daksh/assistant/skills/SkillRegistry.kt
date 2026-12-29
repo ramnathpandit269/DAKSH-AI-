@@ -177,6 +177,12 @@ object SkillRegistry {
             NotificationRadarStore.classifyQuery(ctx.prompt)?.let { SkillDecision.NotificationRadar(it) }
         },
         RegisteredSkill { ctx ->
+            if (LocalCommandParser.isStudyOrKnowledgeQuery(ctx.prompt) ||
+                com.daksh.assistant.brain.SmartModelRouter.isCasualGreeting(ctx.prompt)
+            ) {
+                PendingTaskManager.clear()
+                return@RegisteredSkill null
+            }
             if (PendingTaskManager.getActive() != null &&
                 (PendingTaskManager.looksLikeCancel(ctx.prompt) || PendingTaskManager.extractPhoneDigits(ctx.prompt) != null)
             ) {

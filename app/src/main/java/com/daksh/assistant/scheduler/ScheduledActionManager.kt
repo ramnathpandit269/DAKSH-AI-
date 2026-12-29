@@ -1,5 +1,6 @@
 package com.daksh.assistant.scheduler
 
+import android.Manifest
 import android.app.AlarmManager
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -11,12 +12,17 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.provider.Settings
+import androidx.core.content.ContextCompat
 import com.daksh.assistant.MainActivity
 import com.daksh.assistant.actions.ContactMatcher
+import com.daksh.assistant.actions.IntentActionRouter
 import com.daksh.assistant.actions.LocalCommandParser
 import com.daksh.assistant.actions.PendingTaskManager
 import com.daksh.assistant.actions.QueryCleaner
+import com.daksh.assistant.agent.DakshTaskLoop
+import com.daksh.assistant.automation.DakshAccessibilityService
 import com.daksh.assistant.data.UserPrefs
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,6 +30,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 data class ParsedScheduledCommand(
     val type: ScheduledActionType,
@@ -66,10 +73,27 @@ object ScheduledActionManager {
     const val ACTION_FIRE_SCHEDULED = "com.daksh.assistant.ACTION_FIRE_SCHEDULED"
     const val ACTION_DISMISS_SCHEDULED = "com.daksh.assistant.ACTION_DISMISS_SCHEDULED"
     const val EXTRA_ACTION_ID = "scheduled_action_id"
+    const val EXTRA_TASK_LOCK_ID = "scheduled_task_lock_id"
+    const val MAX_RETRIES = 3
 
     private const val YOUTUBE_PACKAGE = "com.google.android.youtube"
     private const val WHATSAPP_PACKAGE = "com.whatsapp"
     private const val WHATSAPP_BUSINESS_PACKAGE = "com.whatsapp.w4b"
+
+    private val activeTaskLocks = ConcurrentHashMap.newKeySet<String>()
+
+    fun tryAcquireTaskLock(taskKey: String): Boolean {
+        val clean = taskKey.trim()
+        if (clean.isEmpty()) return true
+        return activeTaskLocks.add(clean)
+    }
+
+    fun releaseTaskLock(taskKey: String) {
+        val clean = taskKey.trim()
+        if (clean.isNotEmpty()) {
+            activeTaskLocks.remove(clean)
+        }
+    }
 
     @Volatile
     var isAppForeground: Boolean = false
@@ -87,12 +111,12 @@ object ScheduledActionManager {
     )
 
     private val RELATIVE_TIME_REGEX = Regex(
-        "(\\d+)\\s*(मिनट|मिनटों|minute|minutes|min|घंटे|घंटा|घण्टे|hour|hours|hr|hrs)\\s*(?:के\\s*बाद|बाद|में|later|from\\s*now)\\s*(.+)",
+        "(\\d+)\\s*(मिनट|मिनटों|minute|minutes|min|घंटे|घंटा|घण्टे|hour|hours|hr|hrs)\\s*(?:के\\s*बाद|बाद|में|later|from\\s*now)",
         RegexOption.IGNORE_CASE,
     )
 
     private val CLOCK_TIME_REGEX = Regex(
-        "(?:आज\\s*)?(सुबह|दोपहर|शाम|रात)?\\s*(\\d{1,2})(?:[:.](\\d{2}))?\\s*(?:बजे|baje|\\bam\\b|\\bpm\\b)\\s*(?:को|पर|पे|में|से)?\\s*(.+)",
+        "(?:आज\\s*)?(सुबह|दोपहर|शाम|रात)?\\s*(\\d{1,2})(?:[:.](\\d{2}))?\\s*(?:बजे|baje|\\bam\\b|\\bpm\\b)(?:\\s*(?:को|पर|पे|में|से))?",
         RegexOption.IGNORE_CASE,
     )
 
@@ -231,13 +255,17 @@ object ScheduledActionManager {
                 60_000L
             }
             triggerAtMillis = nowMs + (amount * multiplier)
-            body = relativeMatch.groupValues[3].trim()
+            val before = normalized.substring(0, relativeMatch.range.first).trim()
+            val after = normalized.substring(relativeMatch.range.last + 1).trim()
+            body = "$before $after".replace(Regex("\\s+"), " ").trim()
         } else {
             val clockMatch = CLOCK_TIME_REGEX.find(normalized) ?: return null
             val dayPart = clockMatch.groupValues[1].trim()
             var hour = clockMatch.groupValues[2].toIntOrNull() ?: return null
             val minute = clockMatch.groupValues[3].toIntOrNull()?.coerceIn(0, 59) ?: 0
-            body = clockMatch.groupValues[4].trim()
+            val before = normalized.substring(0, clockMatch.range.first).trim()
+            val after = normalized.substring(clockMatch.range.last + 1).trim()
+            body = "$before $after".replace(Regex("\\s+"), " ").trim()
 
             val lowerNorm = normalized.lowercase()
             when {
@@ -509,7 +537,10 @@ object ScheduledActionManager {
                 ),
                 "",
             )
-            .replace(Regex("^(?:मैसेज|मेसेज|संदेश|message|msg|याद\\s*दिलाना|याद|कि|ki|:|-|\\s)+", RegexOption.IGNORE_CASE), "")
+            .replace(
+                Regex("^(?:मैसेज|मेसेज|संदेश|message|msg|याद\\s*दिलाना|याद)\\s*(?:करो|कर\\s*दो|भेजो|भेज\\s*दो|करना)?\\s*(?:कि|ki|:|-|\\s)*", RegexOption.IGNORE_CASE),
+                "",
+            )
             .replace(Regex("\\s+"), " ")
             .trim()
 
@@ -688,16 +719,27 @@ object ScheduledActionManager {
 
             ScheduledActionType.CALL_CONTACT -> {
                 val phoneResolution = resolvePhoneForContact(context, contactQuery)
-                if (phoneResolution.phone != null) {
+                val hasCallPerm = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.CALL_PHONE,
+                ) == PackageManager.PERMISSION_GRANTED
+                if (phoneResolution.phone != null && hasCallPerm) {
                     val telUri = Uri.parse("tel:${Uri.encode(phoneResolution.phone)}")
-                    val dialIntent = Intent(Intent.ACTION_DIAL, telUri).apply {
+                    val callIntent = Intent(Intent.ACTION_CALL, telUri).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
                     ResolvedScheduledIntent(
-                        intent = dialIntent,
+                        intent = callIntent,
                         buttonLabelHi = "कॉल करें (${phoneResolution.displayName})",
-                        notificationText = "${phoneResolution.displayName} (${phoneResolution.phone}) को कॉल करने के लिए टैप करें।",
+                        notificationText = "${phoneResolution.displayName} (${phoneResolution.phone}) को सीधे कॉल लगा रहे हैं।",
                         canAutoLaunch = true,
+                    )
+                } else if (phoneResolution.phone != null) {
+                    ResolvedScheduledIntent(
+                        intent = defaultAppIntent(context),
+                        buttonLabelHi = "Daksh खोलें",
+                        notificationText = "${phoneResolution.displayName} को सीधे कॉल करने के लिए Phone Call (CALL_PHONE) अनुमति चालू करें।",
+                        canAutoLaunch = false,
                     )
                 } else {
                     val errText = if (!phoneResolution.hasContactsPerm) {
@@ -818,6 +860,175 @@ object ScheduledActionManager {
 
     fun buildTargetIntent(context: Context, action: ScheduledAction): Intent =
         resolveTargetIntent(context, action).intent
+
+    fun buildConfirmationPromptHi(action: ScheduledAction): String {
+        val contact = action.contactName.ifBlank { action.target }.ifBlank { "संपर्क" }
+        return when (action.type) {
+            ScheduledActionType.CALL_CONTACT ->
+                "आप सुन रहे हैं क्या? आपने $contact को कॉल करने के लिए कहा था, समय हो गया है। क्या मैं अभी कर दूँ? हाँ या ना में बताएं।"
+            ScheduledActionType.WHATSAPP_VIDEO_CALL ->
+                "आप सुन रहे हैं क्या? आपने $contact को WhatsApp वीडियो कॉल करने के लिए कहा था, समय हो गया है। क्या मैं अभी कर दूँ? हाँ या ना में बताएं।"
+            ScheduledActionType.WHATSAPP_MESSAGE_REMINDER ->
+                "आप सुन रहे हैं क्या? आपने $contact को WhatsApp मैसेज भेजने के लिए कहा था, समय हो गया है। क्या मैं अभी कर दूँ? हाँ या ना में बताएं।"
+            ScheduledActionType.YOUTUBE_PLAY ->
+                "आप सुन रहे हैं क्या? आपने YouTube पर ${action.target} चलाने के लिए कहा था, समय हो गया है। क्या मैं अभी कर दूँ? हाँ या ना में बताएं।"
+            ScheduledActionType.REMINDER ->
+                "आप सुन रहे हैं क्या? आपने \"${action.displayLabel}\" का रिमाइंडर लगाया था, समय हो गया है। क्या मैं इसे बंद कर दूँ? हाँ या ना में बताएं।"
+        }
+    }
+
+    fun isAffirmativeReply(rawText: String): Boolean {
+        val text = rawText.trim().lowercase()
+        if (text.isEmpty() || isNegativeReply(text)) return false
+        return AFFIRMATIVE_REPLY_REGEX.containsMatchIn(text)
+    }
+
+    fun isNegativeReply(rawText: String): Boolean {
+        val text = rawText.trim().lowercase()
+        if (text.isEmpty()) return false
+        return NEGATIVE_REPLY_REGEX.containsMatchIn(text)
+    }
+
+    data class ExecutionOutcome(
+        val success: Boolean,
+        val statusMessageHi: String,
+    )
+
+    /**
+     * Executes a scheduled action strictly after user confirmation.
+     * Enforces maxRetries = 3, DakshTaskLoop.isTaskCancelled kill-switch, and zero ACTION_DIAL usage.
+     */
+    suspend fun executeConfirmedAction(
+        context: Context,
+        action: ScheduledAction,
+    ): ExecutionOutcome {
+        val appCtx = context.applicationContext
+        if (DakshTaskLoop.isTaskCancelled) {
+            ScheduledActionStore.markStatus(appCtx, action.id, ScheduledActionStore.STATUS_CANCELLED)
+            return ExecutionOutcome(false, "टास्क रद्द कर दिया गया।")
+        }
+
+        ScheduledActionStore.markStatus(appCtx, action.id, ScheduledActionStore.STATUS_EXECUTING)
+        val contact = action.contactName.ifBlank { action.target }.trim()
+
+        return when (action.type) {
+            ScheduledActionType.CALL_CONTACT -> {
+                val resolved = resolveTargetIntent(appCtx, action)
+                if (!resolved.canAutoLaunch) {
+                    ScheduledActionStore.markStatus(appCtx, action.id, ScheduledActionStore.STATUS_CANCELLED)
+                    ExecutionOutcome(false, resolved.notificationText)
+                } else {
+                    val launched = runCatching {
+                        appCtx.startActivity(resolved.intent)
+                        true
+                    }.getOrDefault(false)
+                    ScheduledActionStore.markStatus(
+                        appCtx,
+                        action.id,
+                        if (launched) ScheduledActionStore.STATUS_COMPLETED else ScheduledActionStore.STATUS_CANCELLED,
+                    )
+                    if (launched) {
+                        ExecutionOutcome(true, "$contact को सीधे कॉल लगा रहा हूँ।")
+                    } else {
+                        ExecutionOutcome(false, "$contact को सीधे कॉल शुरू नहीं हो सकी।")
+                    }
+                }
+            }
+
+            ScheduledActionType.WHATSAPP_VIDEO_CALL -> {
+                val waResult = IntentActionRouter.openWhatsAppChatDirect(appCtx, contact)
+                if (!waResult.opened) {
+                    ScheduledActionStore.markStatus(appCtx, action.id, ScheduledActionStore.STATUS_CANCELLED)
+                    return ExecutionOutcome(false, waResult.replyHi)
+                }
+                if (!waResult.directChatOpened) {
+                    ScheduledActionStore.markStatus(appCtx, action.id, ScheduledActionStore.STATUS_CANCELLED)
+                    return ExecutionOutcome(
+                        false,
+                        "कॉन्टैक्ट्स में \"$contact\" का नंबर नहीं मिला। WhatsApp खोल दिया है, वहाँ से चुन लें।",
+                    )
+                }
+                // Try tapping Video Call button directly via AccessibilityService (maxRetries = 3, zero API calls)
+                var clickedVideo = false
+                for (attempt in 1..MAX_RETRIES) {
+                    if (DakshTaskLoop.isTaskCancelled) {
+                        ScheduledActionStore.markStatus(appCtx, action.id, ScheduledActionStore.STATUS_CANCELLED)
+                        return ExecutionOutcome(false, "वीडियो कॉल रद्द कर दी गई।")
+                    }
+                    delay(900L)
+                    val svc = DakshAccessibilityService.instance
+                    if (svc != null) {
+                        val btnIdx = svc.findActionCallButton(isVideo = true)
+                        if (btnIdx != null) {
+                            clickedVideo = svc.clickNodeSafe(btnIdx) == DakshAccessibilityService.RESULT_CLICKED
+                            if (clickedVideo) break
+                        }
+                    }
+                }
+                ScheduledActionStore.markStatus(appCtx, action.id, ScheduledActionStore.STATUS_COMPLETED)
+                if (clickedVideo) {
+                    ExecutionOutcome(true, "${waResult.displayName} को WhatsApp वीडियो कॉल लगा रहा हूँ।")
+                } else {
+                    ExecutionOutcome(
+                        true,
+                        "WhatsApp पर ${waResult.displayName} की चैट खुल गई है। वीडियो कॉल बटन दबा दें या Accessibility चालू रखें।",
+                    )
+                }
+            }
+
+            ScheduledActionType.WHATSAPP_MESSAGE_REMINDER -> {
+                val resolved = resolveTargetIntent(appCtx, action)
+                val launched = runCatching {
+                    appCtx.startActivity(resolved.intent)
+                    true
+                }.getOrDefault(false)
+                ScheduledActionStore.markStatus(
+                    appCtx,
+                    action.id,
+                    if (launched) ScheduledActionStore.STATUS_COMPLETED else ScheduledActionStore.STATUS_CANCELLED,
+                )
+                val msg = if (launched) {
+                    if (UserPrefs.isWhatsAppConfirmBeforeSend(appCtx)) {
+                        "${contact} के लिए WhatsApp मैसेज तैयार है — जांचकर Send दबा दें।"
+                    } else {
+                        "${contact} की WhatsApp चैट खुल गई है।"
+                    }
+                } else {
+                    resolved.notificationText
+                }
+                ExecutionOutcome(launched, msg)
+            }
+
+            ScheduledActionType.YOUTUBE_PLAY -> {
+                val resolved = resolveTargetIntent(appCtx, action)
+                val launched = runCatching {
+                    appCtx.startActivity(resolved.intent)
+                    true
+                }.getOrDefault(false)
+                ScheduledActionStore.markStatus(
+                    appCtx,
+                    action.id,
+                    if (launched) ScheduledActionStore.STATUS_COMPLETED else ScheduledActionStore.STATUS_CANCELLED,
+                )
+                ExecutionOutcome(launched, if (launched) "YouTube पर ${action.target} चला रहा हूँ।" else "YouTube खुल नहीं सका।")
+            }
+
+            ScheduledActionType.REMINDER -> {
+                ScheduledActionStore.markStatus(appCtx, action.id, ScheduledActionStore.STATUS_COMPLETED)
+                ExecutionOutcome(true, "ठीक है, रिमाइंडर बंद कर दिया।")
+            }
+        }
+    }
+
+    private val AFFIRMATIVE_REPLY_REGEX = Regex(
+        """(?<![\p{L}\p{M}])(?:हाँ|हां|हा|जी|ठीक\s*है|कर\s*दो|करदो|कर\s*दीजिए|करो|लगा\s*दो|भेज\s*दो|शुरू\s*करो|बिल्कुल|yes|yeah|yep|yup|sure|ok|okay|haan|han|ha|ji|kar\s*do|karo|laga\s*do|bhej\s*do)(?![\p{L}\p{M}])""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val NEGATIVE_REPLY_REGEX = Regex(
+        """(?<![\p{L}\p{M}])(?:ना|नहीं|नही|न|मत|रुको|रुक|रद्द|कैंसल|बंद|छोड़\s*दो|रहने\s*दो|no|nope|nah|stop|cancel|nahi|nahin|na|ruko|mat\s*karo|rehne\s*do|band)(?![\p{L}\p{M}])""",
+        RegexOption.IGNORE_CASE,
+    )
 
     private data class PhoneResolution(
         val displayName: String,

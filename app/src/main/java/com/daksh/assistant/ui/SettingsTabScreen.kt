@@ -8,8 +8,11 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import com.daksh.assistant.data.MediaApiPrefs
 import com.daksh.assistant.media.ReferencePhotoManager
 import com.daksh.assistant.memory.AutoMemoryManager
+import com.daksh.assistant.voice.ElevenLabsVoiceClient
+import com.daksh.assistant.voice.GeminiTtsClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -67,6 +70,7 @@ import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsNone
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.Language
@@ -162,7 +166,6 @@ import com.daksh.assistant.ui.theme.TextMuted
 import com.daksh.assistant.ui.theme.TextPrimary
 import com.daksh.assistant.ui.theme.TextSecondary
 import com.daksh.assistant.ui.theme.VoidBlack
-import com.daksh.assistant.voice.ElevenLabsTtsClient
 import com.example.R
 
 @Composable
@@ -216,14 +219,22 @@ fun SettingsTabScreen(
     var currentSubPage by rememberSaveable { mutableStateOf(SettingsSubPage.MENU) }
     var toolsSearchQuery by rememberSaveable { mutableStateOf("") }
     val managedKeys by ApiKeyManager.keysFlow.collectAsStateWithLifecycle()
-    val humanVoiceEnabled by ElevenLabsTtsClient.humanVoiceEnabledFlow.collectAsStateWithLifecycle()
-    val feelingsModeEnabled by ElevenLabsTtsClient.feelingsModeEnabledFlow.collectAsStateWithLifecycle()
+    val nativeVoiceEnabled by GeminiTtsClient.nativeVoiceEnabledFlow.collectAsStateWithLifecycle()
+    val expressiveModeEnabled by GeminiTtsClient.expressiveModeEnabledFlow.collectAsStateWithLifecycle()
+    val elevenLabsEnabled by ElevenLabsVoiceClient.enabledFlow.collectAsStateWithLifecycle()
+    val imagenEnabled by MediaApiPrefs.imagenEnabledFlow.collectAsStateWithLifecycle()
+    val veoEnabled by MediaApiPrefs.veoEnabledFlow.collectAsStateWithLifecycle()
     val appPolicies by NotificationPrefs.appPoliciesFlow.collectAsStateWithLifecycle()
     LaunchedEffect(Unit) {
+        ElevenLabsVoiceClient.initPrefs(context)
+        MediaApiPrefs.init(context)
         NotificationPrefs.refreshAllAppPolicies(context)
     }
     val geminiKeyCount = remember(managedKeys) {
         managedKeys.count { it.provider == ApiProvider.GEMINI && it.isEnabled }
+    }
+    val elevenKeyCount = remember(managedKeys) {
+        managedKeys.count { it.provider == ApiProvider.ELEVENLABS && it.isEnabled }
     }
     val enabledToolsCount = remember(uiState.toolsConfig) {
         DakshTool.entries.count { uiState.toolsConfig.isEnabled(it) }
@@ -297,15 +308,17 @@ fun SettingsTabScreen(
                         SettingsMenuCard(
                             icon = Icons.Rounded.VolumeUp,
                             title = "Voice Provider",
-                            subtitle = "ElevenLabs & Offline TTS",
+                            subtitle = "ElevenLabs, Gemini TTS & Offline Fallback",
                             badgeText = when {
-                                humanVoiceEnabled && feelingsModeEnabled -> "FEELINGS"
-                                humanVoiceEnabled -> "ELEVENLABS"
+                                elevenLabsEnabled && elevenKeyCount > 0 -> "ELEVENLABS"
+                                nativeVoiceEnabled && expressiveModeEnabled -> "EXPRESSIVE"
+                                nativeVoiceEnabled -> "GEMINI TTS"
                                 else -> "OFFLINE"
                             },
                             badgeColor = when {
-                                humanVoiceEnabled && feelingsModeEnabled -> SignalAmber
-                                humanVoiceEnabled -> SignalEmerald
+                                elevenLabsEnabled && elevenKeyCount > 0 -> SignalEmerald
+                                nativeVoiceEnabled && expressiveModeEnabled -> SignalAmber
+                                nativeVoiceEnabled -> SignalEmerald
                                 else -> TextSecondary
                             },
                             accentColor = TealCyan,
@@ -313,6 +326,25 @@ fun SettingsTabScreen(
                             onClick = {
                                 focusManager.clearFocus()
                                 currentSubPage = SettingsSubPage.VOICE_PROVIDER
+                            },
+                        )
+
+                        SettingsMenuCard(
+                            icon = Icons.Rounded.Palette,
+                            title = "Photo & Video API",
+                            subtitle = "Optional Imagen & Veo keys and models",
+                            badgeText = when {
+                                imagenEnabled && veoEnabled -> "BOTH ON"
+                                imagenEnabled -> "IMAGEN ON"
+                                veoEnabled -> "VEO ON"
+                                else -> "OPTIONAL"
+                            },
+                            badgeColor = if (imagenEnabled || veoEnabled) SignalEmerald else TextSecondary,
+                            accentColor = NeonMint,
+                            testTag = "settings_menu_media_api",
+                            onClick = {
+                                focusManager.clearFocus()
+                                currentSubPage = SettingsSubPage.MEDIA_GENERATION_API
                             },
                         )
 
@@ -448,7 +480,7 @@ fun SettingsTabScreen(
                     SettingsSubPage.VOICE_PROVIDER -> {
                         SettingsSubPageTopBar(
                             title = "Voice Provider",
-                            subtitle = "ElevenLabs & Offline TTS",
+                            subtitle = "ElevenLabs → Gemini → Offline TTS",
                             accentColor = TealCyan,
                             onBack = {
                                 focusManager.clearFocus()
@@ -457,6 +489,20 @@ fun SettingsTabScreen(
                         )
 
                         VoiceProviderSettingsPanel(accentColor = TealCyan)
+                    }
+
+                    SettingsSubPage.MEDIA_GENERATION_API -> {
+                        SettingsSubPageTopBar(
+                            title = "Photo & Video API",
+                            subtitle = "Optional Imagen & Veo keys and models",
+                            accentColor = NeonMint,
+                            onBack = {
+                                focusManager.clearFocus()
+                                currentSubPage = SettingsSubPage.MENU
+                            },
+                        )
+
+                        MediaApiSettingsPanel(accentColor = NeonMint)
                     }
 
                     SettingsSubPage.BUBBLE_AVATAR -> {

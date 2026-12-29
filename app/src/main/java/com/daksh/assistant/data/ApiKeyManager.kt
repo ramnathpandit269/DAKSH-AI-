@@ -45,6 +45,12 @@ enum class ApiProvider(
         shortBadge = "FIREWORKS",
         keyHint = "fw_…",
     ),
+    ELEVENLABS(
+        id = "elevenlabs",
+        displayName = "ElevenLabs",
+        shortBadge = "ELEVENLABS",
+        keyHint = "sk_…",
+    ),
     ;
 
     companion object {
@@ -111,9 +117,12 @@ object ApiKeyManager {
         GeminiModels.FLASH_31,   // gemini-3.1-flash-lite
         GeminiModels.FLASH_38,   // gemini-3.8-flash
     )
+    const val AI_STUDIO_API_KEY_URL = "https://aistudio.google.com/app/apikey"
     private const val GROQ_TEST_URL = "https://api.groq.com/openai/v1/chat/completions"
     private const val FIREWORKS_TEST_URL = "https://api.fireworks.ai/inference/v1/chat/completions"
+    private const val ELEVENLABS_TEST_URL = "https://api.elevenlabs.io/v1/user"
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+    private val roundRobinCursorMap = java.util.concurrent.ConcurrentHashMap<ApiProvider, java.util.concurrent.atomic.AtomicInteger>()
 
     private val fastKeyTestClient: OkHttpClient by lazy {
         SharedHttpClient.apiClient.newBuilder()
@@ -250,6 +259,46 @@ object ApiKeyManager {
             addAll(cooling)
         }
         return activeFirst
+    }
+
+    /**
+     * Sequential round-robin key rotation (Key 1 -> Key 2 -> Key 3 -> Key 1).
+     * Ready keys are returned first in cyclic order starting from the current cursor,
+     * followed by cooled-down keys so cycling still wraps cleanly when all hit quota.
+     */
+    fun getRoundRobinWorkingKeys(provider: ApiProvider): List<ApiKeyEntry> {
+        val now = System.currentTimeMillis()
+        val enabled = _keysFlow.value.filter {
+            it.provider == provider && it.isEnabled && it.keyValue.isNotBlank()
+        }
+        if (enabled.isEmpty()) return emptyList()
+
+        val cursor = roundRobinCursorMap.getOrPut(provider) { java.util.concurrent.atomic.AtomicInteger(0) }
+        val startIdx = (cursor.get() and 0x7FFFFFFF) % enabled.size
+        val rotated = buildList(enabled.size) {
+            for (offset in enabled.indices) {
+                add(enabled[(startIdx + offset) % enabled.size])
+            }
+        }
+        val ready = rotated.filter { it.cooldownUntilMs <= now }
+        val cooling = rotated.filter { it.cooldownUntilMs > now }.sortedBy { it.cooldownUntilMs }
+        return ready + cooling
+    }
+
+    fun advanceRoundRobinCursor(provider: ApiProvider, lastUsedKeyId: String? = null) {
+        val enabled = _keysFlow.value.filter {
+            it.provider == provider && it.isEnabled && it.keyValue.isNotBlank()
+        }
+        if (enabled.isEmpty()) return
+        val cursor = roundRobinCursorMap.getOrPut(provider) { java.util.concurrent.atomic.AtomicInteger(0) }
+        if (!lastUsedKeyId.isNullOrBlank()) {
+            val idx = enabled.indexOfFirst { it.id == lastUsedKeyId }
+            if (idx >= 0) {
+                cursor.set((idx + 1) % enabled.size)
+                return
+            }
+        }
+        cursor.set(((cursor.get() and 0x7FFFFFFF) + 1) % enabled.size)
     }
 
     fun hasAnyEnabledKey(provider: ApiProvider = ApiProvider.GEMINI): Boolean =
@@ -583,6 +632,13 @@ object ApiKeyManager {
                         .addHeader("Content-Type", "application/json")
                         .addHeader("Authorization", "Bearer ${entry.keyValue}")
                         .post(body.toRequestBody(JSON_MEDIA))
+                        .build()
+                }
+                ApiProvider.ELEVENLABS -> {
+                    Request.Builder()
+                        .url(ELEVENLABS_TEST_URL)
+                        .addHeader("xi-api-key", entry.keyValue)
+                        .get()
                         .build()
                 }
                 ApiProvider.GEMINI -> error("Handled above")

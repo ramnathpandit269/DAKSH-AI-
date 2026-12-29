@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -276,12 +277,14 @@ fun HudMetaBadge(
 
 private sealed interface ResponseSegment {
     data class TextBlock(val lines: List<FormattedLine>) : ResponseSegment
+    data class TableBlock(val headers: List<String>, val rows: List<List<String>>) : ResponseSegment
     data class CodeBlock(val language: String, val content: String) : ResponseSegment
 }
 
 private sealed interface FormattedLine {
     data class Heading(val text: String) : FormattedLine
     data class Bullet(val text: String) : FormattedLine
+    data class NumberedItem(val number: String, val text: String) : FormattedLine
     data class Paragraph(val text: String) : FormattedLine
 }
 
@@ -304,81 +307,192 @@ fun FormattedDakshResponseText(
 
     if (hasOnlySinglePlainParagraph && centerPlainSingleLine) {
         val singleText = ((segments[0] as ResponseSegment.TextBlock).lines[0] as FormattedLine.Paragraph).text
-        Text(
-            text = parseInlineBold(singleText),
-            style = baseStyle,
-            color = textColor,
-            textAlign = TextAlign.Center,
-            modifier = modifier,
-        )
+        SelectionContainer(modifier = modifier) {
+            Text(
+                text = parseInlineBold(singleText),
+                style = baseStyle,
+                color = textColor,
+                textAlign = TextAlign.Center,
+            )
+        }
         return
     }
 
-    Column(
-        modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        segments.forEach { segment ->
-            when (segment) {
-                is ResponseSegment.CodeBlock -> {
-                    FencedCodeOrPromptCard(
-                        language = segment.language,
-                        content = segment.content,
-                        accentColor = accentColor,
-                    )
-                }
+    SelectionContainer(modifier = modifier) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            segments.forEach { segment ->
+                when (segment) {
+                    is ResponseSegment.CodeBlock -> {
+                        FencedCodeOrPromptCard(
+                            language = segment.language,
+                            content = segment.content,
+                            accentColor = accentColor,
+                        )
+                    }
 
-                is ResponseSegment.TextBlock -> {
-                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        segment.lines.forEach { item ->
-                            when (item) {
-                                is FormattedLine.Heading -> {
-                                    Text(
-                                        text = parseInlineBold(item.text),
-                                        style = baseStyle.copy(
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = ((baseStyle.fontSize.value.takeIf { !it.isNaN() } ?: 15f) + 1f).sp,
-                                        ),
-                                        color = accentColor,
-                                        textAlign = TextAlign.Start,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
-                                }
+                    is ResponseSegment.TableBlock -> {
+                        MarkdownTableCard(
+                            headers = segment.headers,
+                            rows = segment.rows,
+                            textColor = textColor,
+                            accentColor = accentColor,
+                            baseStyle = baseStyle,
+                        )
+                    }
 
-                                is FormattedLine.Bullet -> {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.Top,
-                                    ) {
-                                        Box(
+                    is ResponseSegment.TextBlock -> {
+                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            segment.lines.forEach { item ->
+                                when (item) {
+                                    is FormattedLine.Heading -> {
+                                        Text(
+                                            text = parseInlineBold(item.text),
+                                            style = baseStyle.copy(
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = ((baseStyle.fontSize.value.takeIf { !it.isNaN() } ?: 15f) + 1.5f).sp,
+                                            ),
+                                            color = accentColor,
+                                            textAlign = TextAlign.Start,
                                             modifier = Modifier
-                                                .padding(top = 7.dp)
-                                                .size(6.dp)
-                                                .clip(CircleShape)
-                                                .background(accentColor),
+                                                .fillMaxWidth()
+                                                .padding(top = 2.dp),
                                         )
-                                        Spacer(modifier = Modifier.width(8.dp))
+                                    }
+
+                                    is FormattedLine.Bullet -> {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.Top,
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .padding(top = 8.dp)
+                                                    .size(6.dp)
+                                                    .clip(CircleShape)
+                                                    .background(accentColor),
+                                            )
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Text(
+                                                text = parseInlineBold(item.text),
+                                                style = baseStyle,
+                                                color = textColor,
+                                                textAlign = TextAlign.Start,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                        }
+                                    }
+
+                                    is FormattedLine.NumberedItem -> {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.Top,
+                                        ) {
+                                            Text(
+                                                text = item.number,
+                                                style = baseStyle.copy(
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontFamily = JetBrainsMonoFontFamily,
+                                                ),
+                                                color = accentColor,
+                                                modifier = Modifier.widthIn(min = 24.dp),
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = parseInlineBold(item.text),
+                                                style = baseStyle,
+                                                color = textColor,
+                                                textAlign = TextAlign.Start,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                        }
+                                    }
+
+                                    is FormattedLine.Paragraph -> {
                                         Text(
                                             text = parseInlineBold(item.text),
                                             style = baseStyle,
                                             color = textColor,
-                                            textAlign = TextAlign.Start,
-                                            modifier = Modifier.weight(1f),
+                                            textAlign = if (centerPlainSingleLine && hasOnlySinglePlainParagraph) TextAlign.Center else TextAlign.Start,
+                                            modifier = Modifier.fillMaxWidth(),
                                         )
                                     }
                                 }
-
-                                is FormattedLine.Paragraph -> {
-                                    Text(
-                                        text = parseInlineBold(item.text),
-                                        style = baseStyle,
-                                        color = textColor,
-                                        textAlign = if (centerPlainSingleLine && hasOnlySinglePlainParagraph) TextAlign.Center else TextAlign.Start,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
-                                }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MarkdownTableCard(
+    headers: List<String>,
+    rows: List<List<String>>,
+    textColor: Color,
+    accentColor: Color,
+    baseStyle: TextStyle,
+) {
+    val colCount = maxOf(headers.size, rows.maxOfOrNull { it.size } ?: 0).coerceAtLeast(1)
+    val cellStyle = baseStyle.copy(
+        fontSize = ((baseStyle.fontSize.value.takeIf { !it.isNaN() } ?: 14f) - 1.5f).coerceAtLeast(12f).sp,
+        lineHeight = 18.sp,
+    )
+    val shape = RoundedCornerShape(12.dp)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(PanelElevated.copy(alpha = 0.85f))
+            .border(1.dp, accentColor.copy(alpha = 0.35f), shape)
+            .horizontalScroll(rememberScrollState()),
+    ) {
+        Column {
+            if (headers.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .background(accentColor.copy(alpha = 0.14f))
+                        .padding(vertical = 8.dp, horizontal = 6.dp),
+                ) {
+                    for (col in 0 until colCount) {
+                        val cellText = headers.getOrElse(col) { "" }
+                        Text(
+                            text = parseInlineBold(cellText),
+                            style = cellStyle.copy(fontWeight = FontWeight.Bold),
+                            color = accentColor,
+                            modifier = Modifier
+                                .widthIn(min = 96.dp, max = 210.dp)
+                                .padding(horizontal = 8.dp),
+                        )
+                    }
+                }
+            }
+            rows.forEachIndexed { rowIdx, rowCells ->
+                val rowBg = if (rowIdx % 2 == 1) InputSurface.copy(alpha = 0.45f) else Color.Transparent
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(accentColor.copy(alpha = 0.16f))
+                        .size(width = (colCount * 120).dp, height = 1.dp),
+                )
+                Row(
+                    modifier = Modifier
+                        .background(rowBg)
+                        .padding(vertical = 7.dp, horizontal = 6.dp),
+                ) {
+                    for (col in 0 until colCount) {
+                        val cellText = rowCells.getOrElse(col) { "" }
+                        Text(
+                            text = parseInlineBold(cellText),
+                            style = cellStyle,
+                            color = textColor,
+                            modifier = Modifier
+                                .widthIn(min = 96.dp, max = 210.dp)
+                                .padding(horizontal = 8.dp),
+                        )
                     }
                 }
             }
@@ -463,23 +577,21 @@ private fun FencedCodeOrPromptCard(
             }
         }
 
-        SelectionContainer {
-            Text(
-                text = content,
-                style = MaterialTheme.typography.bodySmall.copy(
-                    fontFamily = if (isPhotoPrompt) MaterialTheme.typography.bodySmall.fontFamily else JetBrainsMonoFontFamily,
-                    fontSize = 12.5.sp,
-                    lineHeight = 19.sp,
-                ),
-                color = TextPrimary,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .then(
-                        if (isPhotoPrompt) Modifier else Modifier.horizontalScroll(rememberScrollState()),
-                    )
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-            )
-        }
+        Text(
+            text = content,
+            style = MaterialTheme.typography.bodySmall.copy(
+                fontFamily = if (isPhotoPrompt) MaterialTheme.typography.bodySmall.fontFamily else JetBrainsMonoFontFamily,
+                fontSize = 12.5.sp,
+                lineHeight = 19.sp,
+            ),
+            color = TextPrimary,
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(
+                    if (isPhotoPrompt) Modifier else Modifier.horizontalScroll(rememberScrollState()),
+                )
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+        )
 
         if (isPhotoPrompt) {
             Row(
@@ -553,8 +665,7 @@ private fun FencedCodeOrPromptCard(
 
 private fun parseResponseSegments(rawText: String): List<ResponseSegment> {
     if (!rawText.contains("```")) {
-        val lines = parseFormattedLines(rawText)
-        return if (lines.isEmpty()) emptyList() else listOf(ResponseSegment.TextBlock(lines))
+        return parseTextAndTableSegments(rawText)
     }
 
     val segments = mutableListOf<ResponseSegment>()
@@ -563,8 +674,7 @@ private fun parseResponseSegments(rawText: String): List<ResponseSegment> {
     for (match in regex.findAll(rawText)) {
         if (match.range.first > cursor) {
             val before = rawText.substring(cursor, match.range.first)
-            val lines = parseFormattedLines(before)
-            if (lines.isNotEmpty()) segments.add(ResponseSegment.TextBlock(lines))
+            segments.addAll(parseTextAndTableSegments(before))
         }
         val lang = match.groupValues[1].trim()
         val body = match.groupValues[2].trim('\n', '\r')
@@ -575,46 +685,119 @@ private fun parseResponseSegments(rawText: String): List<ResponseSegment> {
     }
     if (cursor < rawText.length) {
         val after = rawText.substring(cursor)
-        val lines = parseFormattedLines(after)
-        if (lines.isNotEmpty()) segments.add(ResponseSegment.TextBlock(lines))
+        segments.addAll(parseTextAndTableSegments(after))
     }
     return segments
 }
 
-private fun parseFormattedLines(rawText: String): List<FormattedLine> {
+private val NUMBERED_LIST_REGEX = Regex("^(\\d+\\.)\\s+(.+)$")
+
+private fun isMarkdownTableDivider(line: String): Boolean {
+    val trimmed = line.trim()
+    return trimmed.contains("|") &&
+        trimmed.contains("-") &&
+        trimmed.all { it == '|' || it == '-' || it == ':' || it == ' ' }
+}
+
+private fun isMarkdownTableRow(line: String): Boolean {
+    val trimmed = line.trim()
+    if (!trimmed.contains("|")) return false
+    val pipeCount = trimmed.count { it == '|' }
+    return pipeCount >= 2
+}
+
+private fun parseTableCells(line: String): List<String> {
+    val trimmed = line.trim().removePrefix("|").removeSuffix("|")
+    return trimmed.split("|").map { it.trim() }
+}
+
+private fun parseTextAndTableSegments(rawText: String): List<ResponseSegment> {
     val cleanedRaw = rawText
         .replace(Regex("```[a-zA-Z0-9_+-]*"), "")
         .replace("```", "")
         .trim()
     if (cleanedRaw.isEmpty()) return emptyList()
 
-    val result = mutableListOf<FormattedLine>()
-    cleanedRaw.lines().forEach { rawLine ->
-        val trimmed = rawLine.trim()
-        if (trimmed.isEmpty()) return@forEach
-        // Skip pure Markdown table divider rows like |---|---| while keeping all data rows
-        if (trimmed.startsWith("|") && trimmed.all { it == '|' || it == '-' || it == ':' || it == ' ' }) {
-            return@forEach
+    val segments = mutableListOf<ResponseSegment>()
+    val textLinesBuffer = mutableListOf<FormattedLine>()
+    val rawLines = cleanedRaw.lines()
+    var i = 0
+
+    fun flushTextBuffer() {
+        if (textLinesBuffer.isNotEmpty()) {
+            segments.add(ResponseSegment.TextBlock(textLinesBuffer.toList()))
+            textLinesBuffer.clear()
         }
+    }
+
+    while (i < rawLines.size) {
+        val trimmed = rawLines[i].trim()
+        if (trimmed.isEmpty()) {
+            i++
+            continue
+        }
+        if (isMarkdownTableRow(trimmed)) {
+            val tableRawLines = mutableListOf<String>()
+            while (i < rawLines.size) {
+                val cand = rawLines[i].trim()
+                if (isMarkdownTableRow(cand) || isMarkdownTableDivider(cand)) {
+                    tableRawLines.add(cand)
+                    i++
+                } else {
+                    break
+                }
+            }
+            val dataRows = tableRawLines.filterNot { isMarkdownTableDivider(it) }.map { parseTableCells(it) }
+            if (dataRows.size >= 2) {
+                flushTextBuffer()
+                segments.add(
+                    ResponseSegment.TableBlock(
+                        headers = dataRows.first(),
+                        rows = dataRows.drop(1),
+                    ),
+                )
+            } else {
+                dataRows.forEach { cells ->
+                    textLinesBuffer.add(FormattedLine.Paragraph(cells.joinToString(" • ")))
+                }
+            }
+            continue
+        }
+
+        if (isMarkdownTableDivider(trimmed)) {
+            i++
+            continue
+        }
+        val numberedMatch = NUMBERED_LIST_REGEX.matchEntire(trimmed)
         when {
             trimmed.startsWith("#") -> {
                 val heading = trimmed.trimStart('#').trim().replace("*", "")
-                if (heading.isNotEmpty()) result.add(FormattedLine.Heading(heading))
+                if (heading.isNotEmpty()) textLinesBuffer.add(FormattedLine.Heading(heading))
             }
             trimmed.startsWith("- ") || trimmed.startsWith("* ") || trimmed.startsWith("• ") -> {
                 val bullet = trimmed.drop(2).trim()
-                if (bullet.isNotEmpty()) result.add(FormattedLine.Bullet(bullet))
+                if (bullet.isNotEmpty()) textLinesBuffer.add(FormattedLine.Bullet(bullet))
             }
             trimmed.startsWith("•") && trimmed.length > 1 -> {
                 val bullet = trimmed.drop(1).trim()
-                if (bullet.isNotEmpty()) result.add(FormattedLine.Bullet(bullet))
+                if (bullet.isNotEmpty()) textLinesBuffer.add(FormattedLine.Bullet(bullet))
+            }
+            numberedMatch != null -> {
+                textLinesBuffer.add(
+                    FormattedLine.NumberedItem(
+                        number = numberedMatch.groupValues[1],
+                        text = numberedMatch.groupValues[2].trim(),
+                    ),
+                )
             }
             else -> {
-                result.add(FormattedLine.Paragraph(trimmed))
+                textLinesBuffer.add(FormattedLine.Paragraph(trimmed))
             }
         }
+        i++
     }
-    return result
+    flushTextBuffer()
+    return segments
 }
 
 private fun parseInlineBold(text: String): AnnotatedString {

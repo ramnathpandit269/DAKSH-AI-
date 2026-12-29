@@ -132,18 +132,18 @@ class FillerVoiceEngine(context: Context) {
     private var chunkWatchdogJob: Job? = null
     private val streamFirstChunkSent = AtomicBoolean(false)
 
-    // Optional ElevenLabs BYOK playback state (falls back silently to local TTS on any failure/timeout)
-    private val elevenLabsPlayerLock = Any()
-    private var elevenLabsPlayer: MediaPlayer? = null
-    private var elevenLabsActiveFile: File? = null
-    private var elevenLabsJob: Job? = null
-    private var elevenLabsStreamJob: Job? = null
-    private var elevenLabsStreamChannel: Channel<String>? = null
-    private var elevenLabsStreamFinishCallback: (() -> Unit)? = null
-    private val elevenLabsSpeechSeq = AtomicInteger(0)
-    private val elevenLabsStreamActive = AtomicBoolean(false)
+    // Optional Gemini Native Audio TTS playback state (falls back silently to local TTS on any failure/timeout)
+    private val geminiPlayerLock = Any()
+    private var geminiPlayer: MediaPlayer? = null
+    private var geminiActiveFile: File? = null
+    private var geminiJob: Job? = null
+    private var geminiStreamJob: Job? = null
+    private var geminiStreamChannel: Channel<String>? = null
+    private var geminiStreamFinishCallback: (() -> Unit)? = null
+    private val geminiSpeechSeq = AtomicInteger(0)
+    private val geminiStreamActive = AtomicBoolean(false)
     @Volatile
-    private var elevenLabsStreamFallenBack = false
+    private var geminiStreamFallenBack = false
 
     @Volatile
     private var lastStepCueAtMs: Long = 0L
@@ -170,10 +170,12 @@ class FillerVoiceEngine(context: Context) {
     init {
         UserPrefs.init(appContext)
         PersonaRegistry.init(appContext)
-        ElevenLabsTtsClient.initPrefs(appContext)
+        GeminiTtsClient.initPrefs(appContext)
+        ElevenLabsVoiceClient.initPrefs(appContext)
         currentVoiceGender = PersonaRegistry.getActiveVoiceGender(appContext)
         scope.launch {
-            ElevenLabsTtsClient.warmUpIo(appContext)
+            GeminiTtsClient.warmUpIo(appContext)
+            ElevenLabsVoiceClient.warmUpIo(appContext)
         }
         mainHandler.postDelayed({
             if (!isReleased.get()) {
@@ -203,7 +205,7 @@ class FillerVoiceEngine(context: Context) {
             ) { activePersona, voiceMap ->
                 voiceMap[activePersona.id] ?: activePersona.defaultVoice
             }.collect { desiredGender ->
-                ElevenLabsTtsClient.onAvatarGenderChanged(appContext, desiredGender)
+                GeminiTtsClient.onAvatarGenderChanged(appContext, desiredGender)
                 if (desiredGender != currentVoiceGender || isTtsReady.get()) {
                     currentVoiceGender = desiredGender
                     runOnMain {
@@ -1022,7 +1024,7 @@ class FillerVoiceEngine(context: Context) {
     fun beginStreamingSpeech() {
         finalDelivered.set(true)
         cancelFillerTimer()
-        cancelElevenLabsPlayback(incrementSeq = true)
+        cancelGeminiPlayback(incrementSeq = true)
         cancelChunkWatchdog()
         finalFallbackJob?.cancel()
         finalFallbackJob = null
@@ -1034,16 +1036,16 @@ class FillerVoiceEngine(context: Context) {
         lastStreamUtteranceId = null
         streamCharBudget = 0
         streamFirstChunkSent.set(false)
-        elevenLabsStreamFallenBack = false
+        geminiStreamFallenBack = false
 
-        if (shouldUseElevenLabs()) {
-            val seq = elevenLabsSpeechSeq.incrementAndGet()
+        if (shouldUseGeminiTts()) {
+            val seq = geminiSpeechSeq.incrementAndGet()
             val channel = Channel<String>(Channel.UNLIMITED)
-            elevenLabsStreamChannel = channel
-            elevenLabsStreamActive.set(true)
-            elevenLabsStreamFinishCallback = null
-            elevenLabsStreamJob = scope.launch {
-                runElevenLabsStreamWorker(seq, channel)
+            geminiStreamChannel = channel
+            geminiStreamActive.set(true)
+            geminiStreamFinishCallback = null
+            geminiStreamJob = scope.launch {
+                runGeminiStreamWorker(seq, channel)
             }
         }
     }
@@ -1054,8 +1056,8 @@ class FillerVoiceEngine(context: Context) {
         finalDelivered.set(true)
         cancelFillerTimer()
 
-        if (elevenLabsStreamActive.get() && !elevenLabsStreamFallenBack) {
-            val channel = elevenLabsStreamChannel
+        if (geminiStreamActive.get() && !geminiStreamFallenBack) {
+            val channel = geminiStreamChannel
             if (channel != null && channel.trySend(cleaned).isSuccess) {
                 return
             }
@@ -1093,9 +1095,9 @@ class FillerVoiceEngine(context: Context) {
     }
 
     fun finishStreamingSpeech(onFinished: (() -> Unit)? = null) {
-        if (elevenLabsStreamActive.get() && !elevenLabsStreamFallenBack) {
-            elevenLabsStreamFinishCallback = onFinished
-            elevenLabsStreamChannel?.close()
+        if (geminiStreamActive.get() && !geminiStreamFallenBack) {
+            geminiStreamFinishCallback = onFinished
+            geminiStreamChannel?.close()
             return
         }
         finishStreamingSpeechOffline(onFinished)
@@ -1119,48 +1121,27 @@ class FillerVoiceEngine(context: Context) {
     }
 
     fun speakThinkingFillerNow() {
-        if (!isFillerEnabled() || isReleased.get()) return
+        // Silenced robotic processing voice filler for a calmer, cleaner assistant experience.
         cancelFillerTimer()
         retrySpoken.set(false)
-        finalDelivered.set(false)
-        val title = UserPrefs.getUserTitle(appContext)
-        speakOnMain("एक सेकंड $title, प्रोसेस हो रहा है...", utteranceId = UTTERANCE_FILLER, flush = true)
     }
 
     fun startFillerTimer() {
-        if (!isFillerEnabled() || isReleased.get()) {
-            cancelFillerTimer()
-            return
-        }
+        // Silenced robotic thinking timer voice filler.
         cancelFillerTimer()
         retrySpoken.set(false)
-        finalDelivered.set(false)
-        fillerTimerJob = scope.launch {
-            delay(FILLER_DELAY_MS)
-            if (isActive && isFillerEnabled() && !finalDelivered.get() && !isReleased.get()) {
-                val title = UserPrefs.getUserTitle(appContext)
-                val phrase = listOf(
-                    "एक सेकंड $title, प्रोसेस हो रहा है...",
-                    "बस हो रहा है $title...",
-                ).random()
-                speakOnMain(phrase, utteranceId = UTTERANCE_FILLER, flush = true)
-            }
-        }
     }
 
     fun speakRetryFiller() {
-        if (!isFillerEnabled() || finalDelivered.get() || isReleased.get()) return
-        if (!retrySpoken.compareAndSet(false, true)) return
+        // Silenced robotic retry filler.
         cancelFillerTimer()
-        val title = UserPrefs.getUserTitle(appContext)
-        speakOnMain("नेट थोड़ा धीमा है $title, फिर से ट्राई कर रहा हूँ...", utteranceId = UTTERANCE_RETRY_FILLER, flush = true)
     }
 
     fun speakNarration(text: String) {
         val cleaned = stripMarkdownAndEmojiForTts(text)
         if (cleaned.isEmpty() || isReleased.get()) return
-        if (shouldUseElevenLabs()) {
-            speakWithElevenLabsOrFallback(
+        if (shouldUseGeminiTts()) {
+            speakWithGeminiTtsOrFallback(
                 cleanedText = cleaned,
                 moodSourceText = text,
                 isFinal = false,
@@ -1179,12 +1160,13 @@ class FillerVoiceEngine(context: Context) {
     }
 
     /**
-     * Speaks a crisp 2-3 word status cue on major state changes with >= 2.5s cooldown
-     * and skips if already speaking so step narration never overlaps or stutters.
+     * Speaks a crisp 2-3 word status cue on major state changes with >= 2.5s cooldown,
+     * suppressing repetitive wait/screen-watching spam.
      */
     fun speakStepCue(cue: String): Boolean {
         val cleaned = stripMarkdownAndEmojiForTts(cue).trim()
         if (cleaned.isEmpty() || isReleased.get() || finalDelivered.get()) return false
+        if (NOISY_FILLER_CUE_TERMS.any { cleaned.contains(it, ignoreCase = true) }) return false
         if (!isFillerEnabled() || _isListening.value || _isSpeaking.value) return false
         val now = System.currentTimeMillis()
         if (now - lastStepCueAtMs < STEP_CUE_COOLDOWN_MS) return false
@@ -1214,7 +1196,7 @@ class FillerVoiceEngine(context: Context) {
     fun speakFinal(text: String, onFinished: (() -> Unit)? = null) {
         finalDelivered.set(true)
         cancelFillerTimer()
-        cancelElevenLabsPlayback(incrementSeq = true)
+        cancelGeminiPlayback(incrementSeq = true)
         finalFallbackJob?.cancel()
         finalFallbackJob = null
         streamFallbackJob?.cancel()
@@ -1232,8 +1214,8 @@ class FillerVoiceEngine(context: Context) {
             return
         }
 
-        if (shouldUseElevenLabs()) {
-            speakWithElevenLabsOrFallback(
+        if (shouldUseGeminiTts()) {
+            speakWithGeminiTtsOrFallback(
                 cleanedText = cleaned,
                 moodSourceText = text,
                 isFinal = true,
@@ -1246,13 +1228,13 @@ class FillerVoiceEngine(context: Context) {
     }
 
     /**
-     * Speaks [text] strictly via built-in Android TextToSpeech (hi-IN, 0 ElevenLabs credits).
+     * Speaks [text] strictly via built-in Android TextToSpeech (hi-IN, 0 API calls).
      * Used by chat message replay speaker buttons.
      */
     fun speakWithBuiltInTtsOnly(text: String, onFinished: (() -> Unit)? = null) {
         finalDelivered.set(true)
         cancelFillerTimer()
-        cancelElevenLabsPlayback(incrementSeq = true)
+        cancelGeminiPlayback(incrementSeq = true)
         finalFallbackJob?.cancel()
         finalFallbackJob = null
         streamFallbackJob?.cancel()
@@ -1337,20 +1319,78 @@ class FillerVoiceEngine(context: Context) {
         }
     }
 
-    private fun shouldUseElevenLabs(): Boolean {
-        return ElevenLabsTtsClient.isReadyForSpeech(appContext) &&
-            NetworkUtils.isOnline(appContext)
+    private fun shouldUseGeminiTts(): Boolean {
+        val online = NetworkUtils.isOnline(appContext)
+        if (!online) return false
+        return ElevenLabsVoiceClient.isReadyForSpeech(appContext) ||
+            GeminiTtsClient.isReadyForSpeech(appContext)
     }
 
-    private fun speakWithElevenLabsOrFallback(
+    /**
+     * Strict sequential fallback synthesizer:
+     * 1) ElevenLabs (if ON & has enabled keys -> round-robin Key 1 -> 2 -> 3 -> 1)
+     * 2) Gemini Native Voice (if ON & has enabled keys -> 3.8-flash-tts / 3.8-flash-lite-tts, Key 1 -> 2 -> 3 -> 1)
+     * Returns null when both cloud providers are OFF or exhausted so caller falls back to Android TTS (hi-IN).
+     */
+    private suspend fun synthesizeCloudAudioStrictOrder(
+        chunk: String,
+        moodSourceText: String,
+        activeGender: PersonaVoiceGender,
+    ): File? {
+        if (!NetworkUtils.isOnline(appContext)) return null
+
+        // 1) ElevenLabs priority
+        if (ElevenLabsVoiceClient.isReadyForSpeech(appContext)) {
+            val elResult = withTimeoutOrNull(GEMINI_TTS_TIMEOUT_GUARD_MS) {
+                ElevenLabsVoiceClient.synthesizeToAudioFile(
+                    context = appContext,
+                    text = chunk,
+                    genderOverride = activeGender,
+                    isPreview = false,
+                )
+            } ?: ElevenLabsSynthesisResult.Failure(null, "timeout")
+            when (elResult) {
+                is ElevenLabsSynthesisResult.Success -> return elResult.audioFile
+                is ElevenLabsSynthesisResult.Failure -> {
+                    Log.w(TAG, "ElevenLabs fallback -> Gemini/Android (http=${elResult.httpCode}, reason=${elResult.detail})")
+                }
+            }
+        }
+
+        // 2) Gemini Native Voice fallback
+        if (GeminiTtsClient.isReadyForSpeech(appContext)) {
+            val geminiVoice = GeminiTtsClient.getVoiceNameForGender(appContext, activeGender)
+            val gemResult = withTimeoutOrNull(GEMINI_TTS_TIMEOUT_GUARD_MS) {
+                GeminiTtsClient.synthesizeToAudioFile(
+                    context = appContext,
+                    text = chunk,
+                    moodSourceText = moodSourceText,
+                    voiceNameOverride = geminiVoice,
+                    isPreview = false,
+                )
+            } ?: GeminiSynthesisResult.Failure(null, "7s timeout")
+            when (gemResult) {
+                is GeminiSynthesisResult.Success -> return gemResult.audioFile
+                is GeminiSynthesisResult.Failure -> {
+                    Log.w(TAG, "Gemini TTS fallback -> Android TTS (http=${gemResult.httpCode}, reason=${gemResult.detail})")
+                }
+            }
+        }
+
+        return null
+    }
+
+    private fun speakWithGeminiTtsOrFallback(
         cleanedText: String,
         moodSourceText: String,
         isFinal: Boolean,
         onFinished: (() -> Unit)?,
     ) {
-        val seq = elevenLabsSpeechSeq.incrementAndGet()
-        val voiceId = ElevenLabsTtsClient.getEffectiveSelectedVoiceId(appContext)
-        if (voiceId.isBlank() || ElevenLabsTtsClient.getCachedApiKey().isBlank()) {
+        val seq = geminiSpeechSeq.incrementAndGet()
+        val activeGender = PersonaRegistry.getActiveVoiceGender(appContext)
+        currentVoiceGender = activeGender
+
+        if (!shouldUseGeminiTts()) {
             if (isFinal) {
                 speakFinalOfflineInternal(cleanedText, onFinished)
             } else {
@@ -1360,7 +1400,7 @@ class FillerVoiceEngine(context: Context) {
             return
         }
 
-        // Stop offline TTS & SpeechRecognizer cleanly before starting ElevenLabs audio
+        // Stop offline TTS & SpeechRecognizer cleanly before starting cloud TTS
         runOnMain {
             try {
                 tts?.stop()
@@ -1373,96 +1413,70 @@ class FillerVoiceEngine(context: Context) {
             }
         }
 
-        val chunks = if (cleanedText.length <= ELEVENLABS_CHUNK_MAX_CHARS) {
+        val chunks = if (cleanedText.length <= GEMINI_TTS_CHUNK_MAX_CHARS) {
             listOf(cleanedText)
         } else {
-            splitSpeechChunks(cleanedText, ELEVENLABS_CHUNK_MAX_CHARS)
-                .ifEmpty { listOf(cleanedText.take(ELEVENLABS_CHUNK_MAX_CHARS)) }
+            splitSpeechChunks(cleanedText, GEMINI_TTS_CHUNK_MAX_CHARS)
+                .ifEmpty { listOf(cleanedText.take(GEMINI_TTS_CHUNK_MAX_CHARS)) }
         }
 
-        elevenLabsJob = scope.launch {
+        geminiJob = scope.launch {
             KeepAwakeController.setActive(appContext, speakingWakeToken, true, holdWakeLock = true)
             try {
                 for (idx in chunks.indices) {
-                    if (!isActive || isReleased.get() || seq != elevenLabsSpeechSeq.get()) {
+                    if (!isActive || isReleased.get() || seq != geminiSpeechSeq.get()) {
                         return@launch
                     }
                     val chunk = chunks[idx]
-                    val synthResult = withTimeoutOrNull(ELEVENLABS_STRICT_TIMEOUT_GUARD_MS) {
-                        ElevenLabsTtsClient.synthesizeToTempFile(
-                            context = appContext,
-                            text = chunk,
-                            voiceId = voiceId,
-                            moodSourceText = moodSourceText,
-                            isPreview = false,
-                        )
-                    } ?: ElevenLabsSynthesisResult.Failure(null, "4s timeout")
+                    val audioFile = synthesizeCloudAudioStrictOrder(chunk, moodSourceText, activeGender)
 
-                    if (!isActive || isReleased.get() || seq != elevenLabsSpeechSeq.get()) {
+                    if (!isActive || isReleased.get() || seq != geminiSpeechSeq.get()) {
                         return@launch
                     }
 
-                    when (synthResult) {
-                        is ElevenLabsSynthesisResult.Failure -> {
-                            Log.w(
-                                TAG,
-                                "ElevenLabs silent fallback (http=${synthResult.httpCode}, reason=${synthResult.detail})",
-                            )
-                            stopElevenLabsMediaPlayerOnly()
-                            stopSpeechPulseWave()
-                            abandonAudioFocusSafe()
-                            setSpeakingActive(false)
-                            emitAmplitude(0f)
-                            val remaining = chunks.drop(idx).joinToString(" ").trim()
-                            if (isFinal) {
-                                speakFinalOfflineInternal(remaining.ifEmpty { cleanedText }, onFinished)
-                            } else {
-                                val uid = "${UTTERANCE_NARRATION_PREFIX}_${finalUtteranceSeq.incrementAndGet()}"
-                                speakOnMain(remaining.ifEmpty { cleanedText }, utteranceId = uid, flush = true)
-                            }
-                            return@launch
-                        }
+                    val playedOk = if (audioFile != null) {
+                        playGeminiFileAwait(seq, audioFile)
+                    } else {
+                        false
+                    }
 
-                        is ElevenLabsSynthesisResult.Success -> {
-                            val playedOk = playElevenLabsFileAwait(seq, synthResult.audioFile)
-                            if (!isActive || isReleased.get() || seq != elevenLabsSpeechSeq.get()) {
-                                return@launch
-                            }
-                            if (!playedOk) {
-                                stopElevenLabsMediaPlayerOnly()
-                                stopSpeechPulseWave()
-                                abandonAudioFocusSafe()
-                                setSpeakingActive(false)
-                                emitAmplitude(0f)
-                                val remaining = chunks.drop(idx).joinToString(" ").trim()
-                                if (isFinal) {
-                                    speakFinalOfflineInternal(remaining.ifEmpty { cleanedText }, onFinished)
-                                } else {
-                                    val uid = "${UTTERANCE_NARRATION_PREFIX}_${finalUtteranceSeq.incrementAndGet()}"
-                                    speakOnMain(remaining.ifEmpty { cleanedText }, utteranceId = uid, flush = true)
-                                }
-                                return@launch
-                            }
+                    if (!isActive || isReleased.get() || seq != geminiSpeechSeq.get()) {
+                        return@launch
+                    }
+
+                    if (!playedOk) {
+                        stopGeminiMediaPlayerOnly()
+                        stopSpeechPulseWave()
+                        abandonAudioFocusSafe()
+                        setSpeakingActive(false)
+                        emitAmplitude(0f)
+                        val remaining = chunks.drop(idx).joinToString(" ").trim()
+                        if (isFinal) {
+                            speakFinalOfflineInternal(remaining.ifEmpty { cleanedText }, onFinished)
+                        } else {
+                            val uid = "${UTTERANCE_NARRATION_PREFIX}_${finalUtteranceSeq.incrementAndGet()}"
+                            speakOnMain(remaining.ifEmpty { cleanedText }, utteranceId = uid, flush = true)
                         }
+                        return@launch
                     }
                 }
 
-                if (isActive && !isReleased.get() && seq == elevenLabsSpeechSeq.get()) {
+                if (isActive && !isReleased.get() && seq == geminiSpeechSeq.get()) {
                     stopSpeechPulseWave()
                     abandonAudioFocusSafe()
                     setSpeakingActive(false)
                     emitAmplitude(0f)
                     if (isFinal && onFinished != null) {
                         mainHandler.post {
-                            if (!isReleased.get() && seq == elevenLabsSpeechSeq.get()) {
+                            if (!isReleased.get() && seq == geminiSpeechSeq.get()) {
                                 onFinished()
                             }
                         }
                     }
                 }
             } finally {
-                if (seq == elevenLabsSpeechSeq.get()) {
-                    stopElevenLabsMediaPlayerOnly()
+                if (seq == geminiSpeechSeq.get()) {
+                    stopGeminiMediaPlayerOnly()
                     stopSpeechPulseWave()
                     abandonAudioFocusSafe()
                     setSpeakingActive(false)
@@ -1472,37 +1486,27 @@ class FillerVoiceEngine(context: Context) {
         }
     }
 
-    private suspend fun runElevenLabsStreamWorker(seq: Int, channel: Channel<String>) {
-        val voiceId = ElevenLabsTtsClient.getEffectiveSelectedVoiceId(appContext)
+    private suspend fun runGeminiStreamWorker(seq: Int, channel: Channel<String>) {
         var fellBack = false
         try {
             KeepAwakeController.setActive(appContext, speakingWakeToken, true, holdWakeLock = true)
             for (sentence in channel) {
-                if (isReleased.get() || seq != elevenLabsSpeechSeq.get()) return
-                if (!fellBack && voiceId.isNotBlank() && shouldUseElevenLabs()) {
-                    val synth = withTimeoutOrNull(ELEVENLABS_STRICT_TIMEOUT_GUARD_MS) {
-                        ElevenLabsTtsClient.synthesizeToTempFile(
-                            context = appContext,
-                            text = sentence,
-                            voiceId = voiceId,
-                            moodSourceText = sentence,
-                            isPreview = false,
-                        )
-                    } ?: ElevenLabsSynthesisResult.Failure(null, "4s timeout")
-
-                    if (isReleased.get() || seq != elevenLabsSpeechSeq.get()) return
-                    val played = if (synth is ElevenLabsSynthesisResult.Success) {
-                        playElevenLabsFileAwait(seq, synth.audioFile)
+                if (isReleased.get() || seq != geminiSpeechSeq.get()) return
+                val activeGender = PersonaRegistry.getActiveVoiceGender(appContext)
+                currentVoiceGender = activeGender
+                if (!fellBack && shouldUseGeminiTts()) {
+                    val audioFile = synthesizeCloudAudioStrictOrder(sentence, sentence, activeGender)
+                    if (isReleased.get() || seq != geminiSpeechSeq.get()) return
+                    val played = if (audioFile != null) {
+                        playGeminiFileAwait(seq, audioFile)
                     } else {
-                        val fail = synth as ElevenLabsSynthesisResult.Failure
-                        Log.w(TAG, "ElevenLabs stream silent fallback (http=${fail.httpCode}, reason=${fail.detail})")
                         false
                     }
                     if (!played) {
                         fellBack = true
-                        elevenLabsStreamFallenBack = true
-                        elevenLabsStreamActive.set(false)
-                        stopElevenLabsMediaPlayerOnly()
+                        geminiStreamFallenBack = true
+                        geminiStreamActive.set(false)
+                        stopGeminiMediaPlayerOnly()
                         stopSpeechPulseWave()
                         abandonAudioFocusSafe()
                         setSpeakingActive(false)
@@ -1515,41 +1519,41 @@ class FillerVoiceEngine(context: Context) {
                 }
             }
         } finally {
-            elevenLabsStreamActive.set(false)
-            if (seq == elevenLabsSpeechSeq.get() && !isReleased.get()) {
-                val cb = elevenLabsStreamFinishCallback
-                elevenLabsStreamFinishCallback = null
+            geminiStreamActive.set(false)
+            if (seq == geminiSpeechSeq.get() && !isReleased.get()) {
+                val cb = geminiStreamFinishCallback
+                geminiStreamFinishCallback = null
                 if (fellBack) {
                     finishStreamingSpeechOffline(cb)
                 } else {
-                    stopElevenLabsMediaPlayerOnly()
+                    stopGeminiMediaPlayerOnly()
                     stopSpeechPulseWave()
                     abandonAudioFocusSafe()
                     setSpeakingActive(false)
                     emitAmplitude(0f)
                     if (cb != null) {
                         mainHandler.post {
-                            if (!isReleased.get() && seq == elevenLabsSpeechSeq.get()) {
+                            if (!isReleased.get() && seq == geminiSpeechSeq.get()) {
                                 cb()
                             }
                         }
                     }
                 }
             } else {
-                stopElevenLabsMediaPlayerOnly()
+                stopGeminiMediaPlayerOnly()
             }
         }
     }
 
-    private suspend fun playElevenLabsFileAwait(seq: Int, audioFile: File): Boolean {
-        if (!audioFile.exists() || audioFile.length() <= 0L || isReleased.get() || seq != elevenLabsSpeechSeq.get()) {
+    private suspend fun playGeminiFileAwait(seq: Int, audioFile: File): Boolean {
+        if (!audioFile.exists() || audioFile.length() <= 0L || isReleased.get() || seq != geminiSpeechSeq.get()) {
             return false
         }
         return suspendCancellableCoroutine { cont ->
             val finished = AtomicBoolean(false)
             fun complete(success: Boolean) {
                 if (finished.compareAndSet(false, true)) {
-                    stopElevenLabsMediaPlayerOnly()
+                    stopGeminiMediaPlayerOnly()
                     if (cont.isActive) {
                         cont.resumeWith(Result.success(success))
                     }
@@ -1558,11 +1562,11 @@ class FillerVoiceEngine(context: Context) {
 
             cont.invokeOnCancellation {
                 finished.set(true)
-                stopElevenLabsMediaPlayerOnly()
+                stopGeminiMediaPlayerOnly()
             }
 
             runOnMain {
-                if (isReleased.get() || seq != elevenLabsSpeechSeq.get() || finished.get()) {
+                if (isReleased.get() || seq != geminiSpeechSeq.get() || finished.get()) {
                     complete(false)
                     return@runOnMain
                 }
@@ -1580,9 +1584,9 @@ class FillerVoiceEngine(context: Context) {
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
 
-                synchronized(elevenLabsPlayerLock) {
-                    elevenLabsPlayer = mp
-                    elevenLabsActiveFile = audioFile
+                synchronized(geminiPlayerLock) {
+                    geminiPlayer = mp
+                    geminiActiveFile = audioFile
                 }
 
                 try {
@@ -1591,7 +1595,7 @@ class FillerVoiceEngine(context: Context) {
                     mp.setAudioStreamType(AudioManager.STREAM_MUSIC)
                     mp.setDataSource(audioFile.absolutePath)
                     mp.setOnPreparedListener { ready ->
-                        if (isReleased.get() || seq != elevenLabsSpeechSeq.get() || finished.get()) {
+                        if (isReleased.get() || seq != geminiSpeechSeq.get() || finished.get()) {
                             complete(false)
                             return@setOnPreparedListener
                         }
@@ -1616,14 +1620,14 @@ class FillerVoiceEngine(context: Context) {
         }
     }
 
-    private fun stopElevenLabsMediaPlayerOnly() {
+    private fun stopGeminiMediaPlayerOnly() {
         val toRelease: MediaPlayer?
         val fileToClean: File?
-        synchronized(elevenLabsPlayerLock) {
-            toRelease = elevenLabsPlayer
-            fileToClean = elevenLabsActiveFile
-            elevenLabsPlayer = null
-            elevenLabsActiveFile = null
+        synchronized(geminiPlayerLock) {
+            toRelease = geminiPlayer
+            fileToClean = geminiActiveFile
+            geminiPlayer = null
+            geminiActiveFile = null
         }
         if (toRelease != null) {
             runCatching {
@@ -1639,20 +1643,20 @@ class FillerVoiceEngine(context: Context) {
         }
     }
 
-    private fun cancelElevenLabsPlayback(incrementSeq: Boolean) {
+    private fun cancelGeminiPlayback(incrementSeq: Boolean) {
         if (incrementSeq) {
-            elevenLabsSpeechSeq.incrementAndGet()
+            geminiSpeechSeq.incrementAndGet()
         }
-        elevenLabsJob?.cancel()
-        elevenLabsJob = null
-        elevenLabsStreamActive.set(false)
-        elevenLabsStreamFallenBack = false
-        elevenLabsStreamFinishCallback = null
-        elevenLabsStreamChannel?.close()
-        elevenLabsStreamChannel = null
-        elevenLabsStreamJob?.cancel()
-        elevenLabsStreamJob = null
-        stopElevenLabsMediaPlayerOnly()
+        geminiJob?.cancel()
+        geminiJob = null
+        geminiStreamActive.set(false)
+        geminiStreamFallenBack = false
+        geminiStreamFinishCallback = null
+        geminiStreamChannel?.close()
+        geminiStreamChannel = null
+        geminiStreamJob?.cancel()
+        geminiStreamJob = null
+        stopGeminiMediaPlayerOnly()
     }
 
     private fun dispatchQueuedSpeechOnMain(item: PendingSpeech) {
@@ -1836,7 +1840,7 @@ class FillerVoiceEngine(context: Context) {
         val nextSeq = listenSessionSeq.incrementAndGet()
         finalDelivered.set(true)
         cancelFillerTimer()
-        cancelElevenLabsPlayback(incrementSeq = true)
+        cancelGeminiPlayback(incrementSeq = true)
         cancelChunkWatchdog()
         finalFallbackJob?.cancel()
         finalFallbackJob = null
@@ -1867,7 +1871,7 @@ class FillerVoiceEngine(context: Context) {
      */
     fun stopAndResetAudioBuffer() {
         cancelFillerTimer()
-        cancelElevenLabsPlayback(incrementSeq = true)
+        cancelGeminiPlayback(incrementSeq = true)
         cancelChunkWatchdog()
         finalFallbackJob?.cancel()
         finalFallbackJob = null
@@ -1896,7 +1900,7 @@ class FillerVoiceEngine(context: Context) {
     fun release() {
         if (!isReleased.compareAndSet(false, true)) return
         stopAll()
-        stopElevenLabsMediaPlayerOnly()
+        stopGeminiMediaPlayerOnly()
         KeepAwakeController.setActive(appContext, listeningWakeToken, false)
         KeepAwakeController.setActive(appContext, speakingWakeToken, false)
         globalAmplitudeListener = null
@@ -1951,7 +1955,7 @@ class FillerVoiceEngine(context: Context) {
     }
 
     private fun stopTtsPlayback() {
-        cancelElevenLabsPlayback(incrementSeq = true)
+        cancelGeminiPlayback(incrementSeq = true)
         stopSpeechPulseWave()
         abandonAudioFocusSafe()
         setSpeakingActive(false)
@@ -2050,11 +2054,18 @@ class FillerVoiceEngine(context: Context) {
         private const val MAX_TTS_INIT_RETRIES = 3
         private const val TTS_RETRY_BACKOFF_MS = 700L
         private const val MAX_TTS_CHUNK_CHARS = 3400
-        private const val ELEVENLABS_CHUNK_MAX_CHARS = 1100
-        private const val ELEVENLABS_STRICT_TIMEOUT_GUARD_MS = 4050L
+        private const val GEMINI_TTS_CHUNK_MAX_CHARS = 900
+        private const val GEMINI_TTS_TIMEOUT_GUARD_MS = 7050L
         private const val CHUNK_WATCHDOG_MAX_MS = 30000L
         private const val STREAM_TOTAL_FALLBACK_MAX_MS = 300000L
         private const val CODE_BLOCK_SPOKEN_NOTICE = " बाकी कोड चैट पेज पर लिखा है। "
+
+        private val NOISY_FILLER_CUE_TERMS = listOf(
+            "स्क्रीन देख रहा",
+            "इंतज़ार कर रहा",
+            "लोड होने का इंतज़ार",
+            "प्रोसेस हो रहा",
+        )
 
         private fun stripMarkdownAndEmojiForTts(raw: String): String =
             raw

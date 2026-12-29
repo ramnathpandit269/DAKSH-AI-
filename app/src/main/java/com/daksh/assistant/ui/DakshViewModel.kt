@@ -245,7 +245,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val (savedKey, savedModel) = prefsManager.warmUp()
-                com.daksh.assistant.voice.ElevenLabsTtsClient.warmUpIo(getApplication(), prefsManager)
+                com.daksh.assistant.voice.GeminiTtsClient.warmUpIo(getApplication(), prefsManager)
                 AutoMemoryManager.warmUpIo(getApplication())
                 val encrypted = prefsManager.isEncrypted
                 val hasKey = savedKey.isNotBlank()
@@ -3201,6 +3201,19 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
 
             when (decision.intent) {
                 "whatsapp_send" -> {
+                    if (LocalCommandParser.isStudyOrKnowledgeQuery(prompt) ||
+                        SmartModelRouter.isCasualGreeting(prompt)
+                    ) {
+                        PendingTaskManager.clear()
+                        streamDetailedChatResponse(
+                            prompt = prompt,
+                            screenHint = screenHint,
+                            speakResponses = speakResponses,
+                            fromLiveLoop = fromLiveLoop,
+                            preloadedHistory = recentHistory,
+                        )
+                        return@launch
+                    }
                     if (!isToolEnabled(DakshTool.WHATSAPP_TOOLS)) {
                         replyToolDisabled(DakshTool.WHATSAPP_TOOLS, speakResponses, fromLiveLoop = false)
                         return@launch
@@ -3288,6 +3301,19 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 "provide_number" -> {
+                    if (LocalCommandParser.isStudyOrKnowledgeQuery(prompt) ||
+                        SmartModelRouter.isCasualGreeting(prompt)
+                    ) {
+                        PendingTaskManager.clear()
+                        streamDetailedChatResponse(
+                            prompt = prompt,
+                            screenHint = screenHint,
+                            speakResponses = speakResponses,
+                            fromLiveLoop = fromLiveLoop,
+                            preloadedHistory = recentHistory,
+                        )
+                        return@launch
+                    }
                     val pending = PendingTaskManager.getActive()
                     if (pending != null && !isToolEnabled(DakshTool.WHATSAPP_TOOLS)) {
                         replyToolDisabled(DakshTool.WHATSAPP_TOOLS, speakResponses, fromLiveLoop = false)

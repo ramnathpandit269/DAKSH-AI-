@@ -8,7 +8,7 @@ import kotlinx.coroutines.flow.asStateFlow
 object UserPrefs {
     private const val PREFS_NAME = "daksh_user_prefs"
     const val KEY_USER_TITLE = "user_title"
-    const val DEFAULT_USER_TITLE = "बॉस"
+    const val DEFAULT_USER_TITLE = "दोस्त"
     const val KEY_WHATSAPP_CONFIRM_BEFORE_SEND = "whatsapp_confirm_before_send"
     const val DEFAULT_WHATSAPP_CONFIRM = true
     const val KEY_VOICE_BOOST = "voice_boost_enabled"

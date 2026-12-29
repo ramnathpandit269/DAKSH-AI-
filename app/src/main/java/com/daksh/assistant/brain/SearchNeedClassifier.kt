@@ -35,6 +35,7 @@ object SearchNeedClassifier {
         if (clean.isEmpty()) return false
         if (DeviceStatsReader.classify(clean) != null) return false
         if (SmartModelRouter.isCasualGreeting(clean)) return false
+        if (com.daksh.assistant.actions.LocalCommandParser.isStudyOrKnowledgeQuery(clean)) return false
         if (NON_SEARCH_EXCLUSIONS.containsMatchIn(clean)) return false
         return LIVE_OR_WEB_INFO_REGEX.containsMatchIn(clean)
     }

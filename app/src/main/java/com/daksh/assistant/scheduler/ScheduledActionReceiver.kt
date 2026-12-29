@@ -7,26 +7,19 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
-import com.daksh.assistant.MainActivity
-import com.daksh.assistant.data.UserPrefs
-import com.daksh.assistant.system.KeepAwakeController
-import com.daksh.assistant.ui.FloatingDakshService
+import com.daksh.assistant.agent.DakshTaskLoop
 import com.example.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import java.util.Locale
 
 /**
- * BAL-safe BroadcastReceiver for fired Scheduled Actions (Android 14/15 compliant).
- * Always posts a high-priority notification with a 1-tap action button + Dismiss button
- * and speaks a concise Hindi TTS alert. Only auto-launches the target Intent immediately
- * if Daksh's foreground UI or active visible overlay is currently on screen.
+ * BroadcastReceiver for fired Scheduled Actions.
+ * Removes raw system TextToSpeech alerts — instead wakes the screen and immediately launches
+ * ScheduledConfirmActivity which speaks via Gemini Native Audio TTS and listens 10s for Yes/No.
+ * Enforces unique taskLockId + maxRetries = 3 so alarms never loop or fire twice.
  */
 class ScheduledActionReceiver : BroadcastReceiver() {
 
@@ -38,41 +31,74 @@ class ScheduledActionReceiver : BroadcastReceiver() {
         val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         if (intent.action == ScheduledActionManager.ACTION_DISMISS_SCHEDULED) {
             nm?.cancel(notificationIdFor(actionId))
+            val lockExtra = intent.getStringExtra(ScheduledActionManager.EXTRA_TASK_LOCK_ID).orEmpty()
+            if (lockExtra.isNotBlank()) {
+                ScheduledActionManager.releaseTaskLock(lockExtra)
+            }
+            CoroutineScope(Dispatchers.IO).launch {
+                ScheduledActionStore.markStatus(appCtx, actionId, ScheduledActionStore.STATUS_CANCELLED)
+            }
             return
         }
 
         if (intent.action != ScheduledActionManager.ACTION_FIRE_SCHEDULED) return
+        if (DakshTaskLoop.isTaskCancelled) {
+            CoroutineScope(Dispatchers.IO).launch {
+                ScheduledActionStore.markStatus(appCtx, actionId, ScheduledActionStore.STATUS_CANCELLED)
+            }
+            return
+        }
 
         val pendingResult = goAsync()
-        val wakeToken = "sched_cue:$actionId"
-        KeepAwakeController.setActive(appCtx, wakeToken, true, holdWakeLock = true)
-        CoroutineScope(Dispatchers.IO).launch {
-            var handedOffToTts = false
-            try {
-                val scheduled = ScheduledActionStore.getById(appCtx, actionId) ?: return@launch
-                if (scheduled.status != ScheduledActionStore.STATUS_PENDING) return@launch
+        val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        @Suppress("DEPRECATION")
+        val wakeLock = runCatching {
+            pm?.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                "daksh:scheduled_receiver_wake_$actionId",
+            )?.apply {
+                setReferenceCounted(false)
+                acquire(RECEIVER_WAKE_LOCK_MS)
+            }
+        }.getOrNull()
 
-                ScheduledActionStore.markStatus(appCtx, actionId, ScheduledActionStore.STATUS_FIRED)
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                // Atomic claim prevents duplicate triggers and enforces maxRetries = 3
+                val claimed = ScheduledActionStore.tryClaimForExecution(
+                    appCtx,
+                    actionId,
+                    maxRetries = ScheduledActionManager.MAX_RETRIES,
+                )
+                if (!claimed) return@launch
+
+                val scheduled = ScheduledActionStore.getById(appCtx, actionId) ?: return@launch
                 ensureNotificationChannel(appCtx, nm)
 
-                val title = UserPrefs.getUserTitle(appCtx).ifBlank { "दोस्त" }
-                val resolved = ScheduledActionManager.resolveTargetIntent(appCtx, scheduled)
-                val spokenAlert = if (!resolved.canAutoLaunch && scheduled.type != ScheduledActionType.REMINDER) {
-                    "$title, ${resolved.notificationText}"
-                } else {
-                    "$title, समय हो गया है: ${scheduled.displayLabel}।"
+                val lockKey = scheduled.taskLockId.ifBlank { "sched_${scheduled.type.actionTypeCode}_$actionId" }
+                val promptText = ScheduledActionManager.buildConfirmationPromptHi(scheduled)
+
+                val confirmIntent = Intent(appCtx, ScheduledConfirmActivity::class.java).apply {
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP,
+                    )
+                    putExtra(ScheduledActionManager.EXTRA_ACTION_ID, actionId)
+                    putExtra(ScheduledActionManager.EXTRA_TASK_LOCK_ID, lockKey)
                 }
 
-                val actionPendingIntent = PendingIntent.getActivity(
+                val confirmPendingIntent = PendingIntent.getActivity(
                     appCtx,
                     (actionId.toInt() * 10) + 1,
-                    resolved.intent,
+                    confirmIntent,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                 )
 
                 val dismissIntent = Intent(appCtx, ScheduledActionReceiver::class.java).apply {
                     action = ScheduledActionManager.ACTION_DISMISS_SCHEDULED
                     putExtra(ScheduledActionManager.EXTRA_ACTION_ID, actionId)
+                    putExtra(ScheduledActionManager.EXTRA_TASK_LOCK_ID, lockKey)
                 }
                 val dismissPendingIntent = PendingIntent.getBroadcast(
                     appCtx,
@@ -81,108 +107,36 @@ class ScheduledActionReceiver : BroadcastReceiver() {
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                 )
 
-                val openAppIntent = Intent(appCtx, MainActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                }
-                val openAppPendingIntent = PendingIntent.getActivity(
-                    appCtx,
-                    (actionId.toInt() * 10) + 3,
-                    openAppIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-                )
-
                 val notification = NotificationCompat.Builder(appCtx, CHANNEL_ID)
                     .setSmallIcon(R.mipmap.ic_launcher)
                     .setContentTitle("समय हो गया: ${scheduled.type.labelHi}")
-                    .setContentText(resolved.notificationText)
-                    .setStyle(NotificationCompat.BigTextStyle().bigText(spokenAlert))
-                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setContentText(scheduled.displayLabel)
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(promptText))
+                    .setPriority(NotificationCompat.PRIORITY_MAX)
                     .setCategory(NotificationCompat.CATEGORY_ALARM)
+                    .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                     .setAutoCancel(true)
-                    .setContentIntent(openAppPendingIntent)
-                    .addAction(0, resolved.buttonLabelHi, actionPendingIntent)
-                    .addAction(0, "Dismiss", dismissPendingIntent)
+                    .setContentIntent(confirmPendingIntent)
+                    .setFullScreenIntent(confirmPendingIntent, true)
+                    .addAction(0, "हाँ / बोलें", confirmPendingIntent)
+                    .addAction(0, "रद्द करें", dismissPendingIntent)
                     .build()
 
                 runCatching {
                     nm?.notify(notificationIdFor(actionId), notification)
                 }
 
-                // Android 14/15 BAL-safe rule: auto-launch ONLY when Daksh foreground UI or visible overlay is active
-                val canAutoLaunch = ScheduledActionManager.isAppForeground || FloatingDakshService.isRunning.value
-                if (canAutoLaunch && resolved.canAutoLaunch && scheduled.type != ScheduledActionType.REMINDER) {
-                    runCatching { appCtx.startActivity(resolved.intent) }
+                // Immediately attempt to open wake-up voice confirmation screen
+                runCatching {
+                    appCtx.startActivity(confirmIntent)
                 }
-
-                handedOffToTts = true
-                speakShortAlertSafe(appCtx, spokenAlert, wakeToken)
             } finally {
-                if (!handedOffToTts) {
-                    KeepAwakeController.setActive(appCtx, wakeToken, false)
-                }
-                pendingResult.finish()
-            }
-        }
-    }
-
-    private fun speakShortAlertSafe(context: Context, text: String, wakeToken: String) {
-        val mainHandler = Handler(Looper.getMainLooper())
-        mainHandler.post {
-            var ttsRef: TextToSpeech? = null
-            val releaseTtsAndLock = {
-                runCatching { ttsRef?.shutdown() }
-                KeepAwakeController.setActive(context, wakeToken, false)
-            }
-            val shutdownRunnable = Runnable {
-                releaseTtsAndLock()
-            }
-            try {
-                ttsRef = TextToSpeech(context) { status ->
-                    if (status == TextToSpeech.SUCCESS) {
-                        runCatching {
-                            ttsRef?.language = Locale.forLanguageTag("hi-IN")
-                            ttsRef?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                                override fun onStart(utteranceId: String?) = Unit
-                                override fun onDone(utteranceId: String?) {
-                                    mainHandler.post {
-                                        mainHandler.removeCallbacks(shutdownRunnable)
-                                        releaseTtsAndLock()
-                                    }
-                                }
-
-                                @Deprecated("Deprecated in Java")
-                                override fun onError(utteranceId: String?) {
-                                    mainHandler.post {
-                                        mainHandler.removeCallbacks(shutdownRunnable)
-                                        releaseTtsAndLock()
-                                    }
-                                }
-
-                                override fun onStop(utteranceId: String?, interrupted: Boolean) {
-                                    mainHandler.post {
-                                        mainHandler.removeCallbacks(shutdownRunnable)
-                                        releaseTtsAndLock()
-                                    }
-                                }
-                            })
-                            val res = ttsRef?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "daksh_sched_alert")
-                            if (res == TextToSpeech.ERROR) {
-                                mainHandler.removeCallbacks(shutdownRunnable)
-                                releaseTtsAndLock()
-                            }
-                        }.onFailure {
-                            mainHandler.removeCallbacks(shutdownRunnable)
-                            releaseTtsAndLock()
-                        }
-                    } else {
-                        mainHandler.removeCallbacks(shutdownRunnable)
-                        releaseTtsAndLock()
+                runCatching {
+                    if (wakeLock?.isHeld == true) {
+                        wakeLock.release()
                     }
                 }
-                mainHandler.postDelayed(shutdownRunnable, 12_000L)
-            } catch (_: Throwable) {
-                mainHandler.removeCallbacks(shutdownRunnable)
-                releaseTtsAndLock()
+                pendingResult.finish()
             }
         }
     }
@@ -196,8 +150,9 @@ class ScheduledActionReceiver : BroadcastReceiver() {
             "शेड्यूल किए गए काम",
             NotificationManager.IMPORTANCE_HIGH,
         ).apply {
-            description = "Daksh के समयबद्ध रिमाइंडर और एक्शन अलर्ट"
+            description = "Daksh के समयबद्ध कॉल और वीडियो कॉल कन्फ़र्मेशन अलर्ट"
             enableVibration(true)
+            lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
         }
         nm.createNotificationChannel(channel)
     }
@@ -206,5 +161,6 @@ class ScheduledActionReceiver : BroadcastReceiver() {
 
     companion object {
         private const val CHANNEL_ID = "daksh_scheduled_actions"
+        private const val RECEIVER_WAKE_LOCK_MS = 15_000L
     }
 }

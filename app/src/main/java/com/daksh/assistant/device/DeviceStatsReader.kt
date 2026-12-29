@@ -495,9 +495,9 @@ object DeviceStatsReader {
             torchStateMap[cameraId] = targetOn
             lastKnownTorchOn = targetOn
             if (targetOn) {
-                "जी $title, फ्लैशलाइट चालू कर दी।"
+                "फ्लैशलाइट चालू कर दी है।"
             } else {
-                "जी $title, फ्लैशलाइट बंद कर दी।"
+                "फ्लैशलाइट बंद कर दी है।"
             }
         } catch (_: Throwable) {
             "$title, अभी फ्लैशलाइट बदली नहीं जा सकी।"
@@ -540,19 +540,19 @@ object DeviceStatsReader {
                     val cur = am.getStreamVolume(stream)
                     val max = am.getStreamMaxVolume(stream).coerceAtLeast(1)
                     val pct = (cur * 100) / max
-                    "जी $title, वॉल्यूम बढ़ाकर $pct% कर दिया।"
+                    "वॉल्यूम बढ़ाकर $pct% कर दिया।"
                 }
                 VolumeAction.DOWN -> {
                     am.adjustStreamVolume(stream, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
                     val cur = am.getStreamVolume(stream)
                     val max = am.getStreamMaxVolume(stream).coerceAtLeast(1)
                     val pct = (cur * 100) / max
-                    "जी $title, वॉल्यूम कम करके $pct% कर दिया।"
+                    "वॉल्यूम कम करके $pct% कर दिया।"
                 }
                 VolumeAction.MAX -> {
                     val maxVol = am.getStreamMaxVolume(stream)
                     am.setStreamVolume(stream, maxVol, AudioManager.FLAG_SHOW_UI)
-                    "जी $title, वॉल्यूम फुल कर दिया।"
+                    "वॉल्यूम फुल कर दिया।"
                 }
                 VolumeAction.SILENT -> setSilentModeHindi(context, am, title)
             }
@@ -572,14 +572,14 @@ object DeviceStatsReader {
         val hasDndPolicy = nm?.isNotificationPolicyAccessGranted == true
         if (hasDndPolicy) {
             am.ringerMode = AudioManager.RINGER_MODE_SILENT
-            return "जी $title, फ़ोन साइलेंट मोड में कर दिया।"
+            return "फ़ोन साइलेंट मोड में कर दिया।"
         }
         val switchedToVibrate = runCatching {
             am.ringerMode = AudioManager.RINGER_MODE_VIBRATE
             am.ringerMode == AudioManager.RINGER_MODE_VIBRATE
         }.getOrDefault(false)
         if (switchedToVibrate) {
-            return "जी $title, रिंगर वाइब्रेट पर कर दिया (साइलेंट के लिए DND अनुमति जरूरी होती है)।"
+            return "रिंगर वाइब्रेट पर कर दिया (साइलेंट के लिए DND अनुमति जरूरी होती है)।"
         }
         return openVolumePanelHindi(context, title)
     }
@@ -590,14 +590,14 @@ object DeviceStatsReader {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             if (tryStartActivity(context, panelIntent)) {
-                return "जी $title, वॉल्यूम पैनल खोल दिया है।"
+                return "वॉल्यूम पैनल खोल दिया है।"
             }
         }
         val soundIntent = Intent(Settings.ACTION_SOUND_SETTINGS).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return if (tryStartActivity(context, soundIntent)) {
-            "जी $title, साउंड सेटिंग्स खोल दी।"
+            "साउंड सेटिंग्स खोल दी।"
         } else {
             "$title, वॉल्यूम पैनल नहीं खुल सका।"
         }
@@ -609,20 +609,20 @@ object DeviceStatsReader {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             if (tryStartActivity(context, panelIntent)) {
-                return "जी $title, इंटरनेट और Wi-Fi/डेटा पैनल खोल दिया है।"
+                return "इंटरनेट और Wi-Fi/डेटा पैनल खोल दिया है।"
             }
         }
         val wirelessFallback = Intent(Settings.ACTION_WIRELESS_SETTINGS).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         if (tryStartActivity(context, wirelessFallback)) {
-            return "जी $title, नेटवर्क कनेक्टिविटी सेटिंग्स खोल दी।"
+            return "नेटवर्क कनेक्टिविटी सेटिंग्स खोल दी।"
         }
         val wifiFallback = Intent(Settings.ACTION_WIFI_SETTINGS).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return if (tryStartActivity(context, wifiFallback)) {
-            "जी $title, Wi-Fi सेटिंग्स खोल दी।"
+            "Wi-Fi सेटिंग्स खोल दी।"
         } else {
             "$title, कनेक्टिविटी पैनल नहीं खुल सका।"
         }

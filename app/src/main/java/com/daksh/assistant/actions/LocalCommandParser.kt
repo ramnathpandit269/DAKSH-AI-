@@ -473,7 +473,7 @@ object LocalCommandParser {
         if (isGreeting(lower, norm)) {
             return LocalCommand(
                 action = DakshAction(
-                    replyHi = "जी $title, बताइए क्या काम है?",
+                    replyHi = "हाँ $title, बोलिए क्या बात है?",
                     action = GeminiBrainClient.ACTION_REPLY_ONLY,
                     target = "",
                     needsConfirm = false,
@@ -510,7 +510,7 @@ object LocalCommandParser {
         if (matchesTorchOff(lower, latin)) {
             return LocalCommand(
                 action = DakshAction(
-                    replyHi = "जी $title, टॉर्च बंद कर दी।",
+                    replyHi = "टॉर्च बंद कर दी।",
                     action = ACTION_TORCH_OFF,
                     target = "",
                     needsConfirm = false,
@@ -521,7 +521,7 @@ object LocalCommandParser {
         if (matchesTorchOn(lower, latin)) {
             return LocalCommand(
                 action = DakshAction(
-                    replyHi = "जी $title, टॉर्च चालू कर दी।",
+                    replyHi = "टॉर्च चालू कर दी।",
                     action = ACTION_TORCH_ON,
                     target = "",
                     needsConfirm = false,
@@ -534,7 +534,7 @@ object LocalCommandParser {
         if (matchesVolumeMax(lower, latin)) {
             return LocalCommand(
                 action = DakshAction(
-                    replyHi = "जी $title, आवाज़ फुल कर दी।",
+                    replyHi = "आवाज़ फुल कर दी।",
                     action = ACTION_VOLUME_MAX,
                     target = "",
                     needsConfirm = false,
@@ -545,7 +545,7 @@ object LocalCommandParser {
         if (matchesVolumeMute(lower, latin)) {
             return LocalCommand(
                 action = DakshAction(
-                    replyHi = "जी $title, आवाज़ म्यूट कर दी।",
+                    replyHi = "आवाज़ म्यूट कर दी।",
                     action = ACTION_VOLUME_MUTE,
                     target = "",
                     needsConfirm = false,
@@ -556,7 +556,7 @@ object LocalCommandParser {
         if (matchesVolumeUp(lower, latin)) {
             return LocalCommand(
                 action = DakshAction(
-                    replyHi = "जी $title, आवाज़ बढ़ा दी।",
+                    replyHi = "आवाज़ बढ़ा दी।",
                     action = ACTION_VOLUME_UP,
                     target = "",
                     needsConfirm = false,
@@ -567,7 +567,7 @@ object LocalCommandParser {
         if (matchesVolumeDown(lower, latin)) {
             return LocalCommand(
                 action = DakshAction(
-                    replyHi = "जी $title, आवाज़ कम कर दी।",
+                    replyHi = "आवाज़ कम कर दी।",
                     action = ACTION_VOLUME_DOWN,
                     target = "",
                     needsConfirm = false,
@@ -580,7 +580,7 @@ object LocalCommandParser {
         if (isDismissalTrigger(lower, latin)) {
             return LocalCommand(
                 action = DakshAction(
-                    replyHi = "जी $title, ठीक है।",
+                    replyHi = "ठीक है, $title।",
                     action = ACTION_DISMISS_FOLLOW_UP,
                     target = "",
                     needsConfirm = false,
@@ -593,7 +593,7 @@ object LocalCommandParser {
         if (isReadNotificationsCommand(lower, latin)) {
             return LocalCommand(
                 action = DakshAction(
-                    replyHi = "जी $title, पर्सनल मैसेज चेक कर रहा हूँ।",
+                    replyHi = "पर्सनल मैसेज चेक कर रहा हूँ।",
                     action = ACTION_READ_NOTIFICATIONS,
                     target = "",
                     needsConfirm = false,
@@ -606,7 +606,7 @@ object LocalCommandParser {
         detectGlobalAction(lower, latin)?.let { globalKey ->
             return LocalCommand(
                 action = DakshAction(
-                    replyHi = "जी $title, कर दिया।",
+                    replyHi = "हो गया।",
                     action = ACTION_GLOBAL_ACTION,
                     target = globalKey,
                     needsConfirm = false,
@@ -619,7 +619,7 @@ object LocalCommandParser {
         detectSettingsPanel(lower, latin)?.let { settingsKey ->
             return LocalCommand(
                 action = DakshAction(
-                    replyHi = "जी $title, सेटिंग्स खोल रहा हूँ।",
+                    replyHi = "सेटिंग्स खोल रहा हूँ।",
                     action = ACTION_OPEN_SETTINGS,
                     target = settingsKey,
                     needsConfirm = false,
@@ -631,10 +631,10 @@ object LocalCommandParser {
         // 6. Alarms, Timers, Reminders & Brightness
         detectBrightnessCommand(lower, latin)?.let { brightnessAction ->
             val reply = when (brightnessAction) {
-                ACTION_BRIGHTNESS_MAX -> "जी $title, ब्राइटनेस फुल कर रहा हूँ।"
-                ACTION_BRIGHTNESS_LOW -> "जी $title, ब्राइटनेस कम कर रहा हूँ।"
-                ACTION_BRIGHTNESS_UP -> "जी $title, ब्राइटनेस बढ़ा रहा हूँ।"
-                else -> "जी $title, ब्राइटनेस कम कर रहा हूँ।"
+                ACTION_BRIGHTNESS_MAX -> "ब्राइटनेस फुल कर रहा हूँ।"
+                ACTION_BRIGHTNESS_LOW -> "ब्राइटनेस कम कर रहा हूँ।"
+                ACTION_BRIGHTNESS_UP -> "ब्राइटनेस बढ़ा रहा हूँ।"
+                else -> "ब्राइटनेस कम कर रहा हूँ।"
             }
             return LocalCommand(
                 action = DakshAction(reply, brightnessAction, "", false),
@@ -644,7 +644,7 @@ object LocalCommandParser {
         if (matchesDismissAlarm(lower, latin)) {
             return LocalCommand(
                 action = DakshAction(
-                    replyHi = "जी $title, अलार्म बंद कर रहा हूँ।",
+                    replyHi = "अलार्म बंद कर रहा हूँ।",
                     action = ACTION_DISMISS_ALARM,
                     target = "",
                     needsConfirm = false,
@@ -655,7 +655,7 @@ object LocalCommandParser {
         if (matchesDismissTimer(lower, latin)) {
             return LocalCommand(
                 action = DakshAction(
-                    replyHi = "जी $title, टाइमर बंद कर रहा हूँ।",
+                    replyHi = "टाइमर बंद कर रहा हूँ।",
                     action = ACTION_DISMISS_TIMER,
                     target = "",
                     needsConfirm = false,
@@ -666,7 +666,7 @@ object LocalCommandParser {
         parseAlarm(lower, latin)?.let { (hour, minute) ->
             return LocalCommand(
                 action = DakshAction(
-                    replyHi = "जी $title, अलार्म सेट कर रहा हूँ।",
+                    replyHi = "अलार्म सेट कर रहा हूँ।",
                     action = ACTION_SET_ALARM,
                     target = "$hour:$minute",
                     needsConfirm = false,
@@ -677,7 +677,7 @@ object LocalCommandParser {
         parseTimerSeconds(lower, latin)?.let { seconds ->
             return LocalCommand(
                 action = DakshAction(
-                    replyHi = "जी $title, टाइमर लगा रहा हूँ।",
+                    replyHi = "टाइमर लगा रहा हूँ।",
                     action = ACTION_SET_TIMER,
                     target = seconds.toString(),
                     needsConfirm = false,
@@ -688,7 +688,7 @@ object LocalCommandParser {
         parseReminder(normalizedInput, lower, latin)?.let { (reminderTitle, startTimeMs) ->
             return LocalCommand(
                 action = DakshAction(
-                    replyHi = "जी $title, रिमाइंडर सेट करने के लिए कैलेंडर खोल रहा हूँ।",
+                    replyHi = "रिमाइंडर सेट करने के लिए कैलेंडर खोल रहा हूँ।",
                     action = ACTION_SET_REMINDER,
                     target = "$reminderTitle$REMINDER_SEPARATOR$startTimeMs",
                     needsConfirm = false,
@@ -706,9 +706,9 @@ object LocalCommandParser {
             return LocalCommand(
                 action = DakshAction(
                     replyHi = if (confirmBeforeSend) {
-                        "जी $title, $recipient के लिए व्हाट्सएप मैसेज तैयार कर रहा हूँ।"
+                        "$recipient के लिए व्हाट्सएप मैसेज तैयार कर रहा हूँ।"
                     } else {
-                        "जी $title, $recipient को व्हाट्सएप मैसेज भेज रहा हूँ।"
+                        "$recipient को व्हाट्सएप मैसेज भेज रहा हूँ।"
                     },
                     action = ACTION_WHATSAPP_MESSAGE,
                     target = "$recipient$WHATSAPP_TARGET_SEPARATOR$message",
@@ -724,9 +724,9 @@ object LocalCommandParser {
             return LocalCommand(
                 action = DakshAction(
                     replyHi = if (confirmBeforeSend) {
-                        "जी $title, मैसेज टाइप कर रहा हूँ, भेजने से पहले देख लीजिए।"
+                        "मैसेज टाइप कर रहा हूँ, भेजने से पहले देख लीजिए।"
                     } else {
-                        "जी $title, मैसेज टाइप करके भेज रहा हूँ।"
+                        "मैसेज टाइप करके भेज रहा हूँ।"
                     },
                     action = ACTION_WHATSAPP_TYPE_SEND,
                     target = message,
@@ -759,7 +759,7 @@ object LocalCommandParser {
             }
             return LocalCommand(
                 action = DakshAction(
-                    replyHi = "जी $title, $ordLabel आइटम खोल रहा हूँ।",
+                    replyHi = "$ordLabel आइटम खोल रहा हूँ।",
                     action = ACTION_IN_APP_CLICK_FIRST,
                     target = ordinal.toString(),
                     needsConfirm = false,
@@ -811,7 +811,7 @@ object LocalCommandParser {
         parseCallTarget(input, lower)?.let { target ->
             return LocalCommand(
                 action = DakshAction(
-                    replyHi = "जी $title, $target को कॉल लगा रहा हूँ।",
+                    replyHi = "$target को कॉल लगा रहा हूँ।",
                     action = GeminiBrainClient.ACTION_CALL,
                     target = target,
                     needsConfirm = false,
@@ -824,7 +824,7 @@ object LocalCommandParser {
         parseMapsQuery(normalizedInput, lower, latin)?.let { query ->
             return LocalCommand(
                 action = DakshAction(
-                    replyHi = "जी $title, Maps खोल रहा हूँ।",
+                    replyHi = "Maps खोल रहा हूँ।",
                     action = GeminiBrainClient.ACTION_MAPS,
                     target = query,
                     needsConfirm = false,
@@ -837,7 +837,7 @@ object LocalCommandParser {
         parseChromeQuery(normalizedInput, lower, latin)?.let { query ->
             return LocalCommand(
                 action = DakshAction(
-                    replyHi = "जी $title, Chrome में खोल रहा हूँ।",
+                    replyHi = "Chrome में खोल रहा हूँ।",
                     action = GeminiBrainClient.ACTION_CHROME,
                     target = query,
                     needsConfirm = false,
@@ -1589,6 +1589,7 @@ object LocalCommandParser {
     }
 
     private fun parseWhatsAppMessage(raw: String, lower: String, latin: String): Pair<String, String>? {
+        if (isStudyOrKnowledgeQuery(raw)) return null
         val mentionsWhatsApp = hasAny(lower, "व्हाट्सएप", "व्हाट्सऐप", "वाट्सएप", "वॉट्सऐप", "वॉट्सएप") ||
             hasAny(latin, "whatsapp", "whats app", "watsapp")
         val hasMsgIntent = hasAny(lower, "मैसेज", "मेसेज", "संदेश", "भेजो", "भेज दो") ||
@@ -2003,6 +2004,7 @@ object LocalCommandParser {
     }
 
     private fun parseInAppWhatsAppFollowUp(raw: String, lower: String, latin: String): String? {
+        if (isStudyOrKnowledgeQuery(raw)) return null
         val patterns = listOf(
             Regex(
                 """(?:इसको|इसे|इनको|उसे|उसको)\s*(?:मैसेज|मेसेज|संदेश|message|msg)?\s*(?:करो|कर दो|भेजो|भेज दो|लिखो|टाइप करो|type|karo|bhejo|send)?\s*(?:कि|ki|that|:|-)?\s*(.+)""",
@@ -2089,7 +2091,32 @@ object LocalCommandParser {
         return cleaned.takeIf { it.isNotBlank() }
     }
 
+    fun isStudyOrKnowledgeQuery(raw: String): Boolean {
+        val clean = raw.trim()
+        if (clean.isEmpty()) return false
+        val lower = clean.lowercase()
+        val latin = transliterateDevanagariToLatin(lower)
+        val explicitMessaging = hasAny(lower, "व्हाट्सएप", "व्हाट्सऐप", "वाट्सएप", "मैसेज भेजो", "मेसेज भेजो", "मैसेज करो", "मेसेज करो") ||
+            hasAny(latin, "whatsapp", "send message", "msg karo", "message karo")
+        if (explicitMessaging) return false
+        val hasStudyTerm = hasAny(
+            lower,
+            "सूत्र", "फार्मूला", "फ़ॉर्मूला", "त्रिकोणमिति", "बीजगणित", "ज्यामिति",
+            "समीकरण", "प्रमेय", "अवकलन", "समाकलन", "परिभाषा", "नियम", "इतिहास",
+            "सिलेबस", "नोट्स", "उदाहरण", "अंतर", "सिद्धान्त", "सिद्धांत", "भौतिक", "रसायन", "गणित",
+        ) || hasAny(
+            latin,
+            "formula", "formulas", "trigonometry", "algebra", "geometry", "calculus",
+            "equation", "theorem", "definition", "syllabus", "notes", "derivation",
+            "integration", "differentiation", "physics", "chemistry", "maths", "math",
+            "biology", "history", "geography", "difference between", "sutra", "trikonmiti",
+            "explain", "samjhao", "samjhaiye", "python", "kotlin", "java", "javascript", "sql", "html", "css",
+        )
+        return hasStudyTerm
+    }
+
     fun isPureQuestionWithoutActionVerb(lower: String, latin: String): Boolean {
+        if (isStudyOrKnowledgeQuery(lower)) return true
         val hasQuestionCue = hasAny(
             lower,
             "क्या है", "क्या होता", "क्या होती", "कैसे काम", "क्यों ", "किसने बनाया",
@@ -2550,9 +2577,9 @@ object LocalCommandParser {
         val parsed = DownloadsShareHelper.parseShareRequest(rawInput) ?: return null
         val title = UserPrefs.getUserTitle()
         val reply = if (parsed.recipientHint.isNotBlank()) {
-            "जी $title, डाउनलोड फ़ाइल निकालकर ${parsed.recipientHint} के लिए WhatsApp पर तैयार कर रहा हूँ।"
+            "डाउनलोड फ़ाइल निकालकर ${parsed.recipientHint} के लिए WhatsApp पर तैयार कर रहा हूँ।"
         } else {
-            "जी $title, डाउनलोड फ़ाइल निकालकर WhatsApp में शेयर कर रहा हूँ।"
+            "डाउनलोड फ़ाइल निकालकर WhatsApp में शेयर कर रहा हूँ।"
         }
         return LocalCommand(
             action = DakshAction(

@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.rounded.Add
@@ -99,6 +100,7 @@ enum class SettingsSubPage {
     MENU,
     API_KEYS_MODEL,
     VOICE_PROVIDER,
+    MEDIA_GENERATION_API,
     BUBBLE_AVATAR,
     TOOLS_PLUGINS,
     NOTIFICATION_AUTO_REPLY,
@@ -329,6 +331,35 @@ internal fun MultiGeminiKeyManagerPanel(
                     ),
                 )
             }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        OutlinedButton(
+            onClick = { openAiStudioApiKeyPage(context) },
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.50f)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("settings_get_gemini_api_key_button"),
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                contentDescription = "Open Google AI Studio API Keys",
+                tint = accentColor,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "Get API Key (aistudio.google.com)",
+                style = MaterialTheme.typography.labelLarge.copy(
+                    fontWeight = FontWeight.Bold,
+                ),
+                color = accentColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
 
         Spacer(modifier = Modifier.height(12.dp))
@@ -849,5 +880,19 @@ private fun openBatterySettings(context: Context) {
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
             )
         }
+    }
+}
+
+internal fun openAiStudioApiKeyPage(context: Context) {
+    runCatching {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(ApiKeyManager.AI_STUDIO_API_KEY_URL))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+    }.onFailure {
+        Toast.makeText(
+            context,
+            "Unable to open browser. Visit aistudio.google.com/app/apikey",
+            Toast.LENGTH_SHORT,
+        ).show()
     }
 }

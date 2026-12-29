@@ -145,15 +145,28 @@ object SmartModelRouter {
         val cleaned = userText.trim()
         if (cleaned.isEmpty()) return false
         val lower = cleaned.lowercase()
+        if (STUDY_OR_SEARCH_KEYWORDS.any { lower.contains(it) }) return false
+        if (HEAVY_KEYWORDS.any { lower.contains(it) }) return false
+        if (ACTION_OR_APP_HIJACK_GUARD.any { lower.contains(it) }) return false
+        if (CASUAL_CHAT_EXACT_OR_PHRASE.any { lower.contains(it) }) {
+            return !DETAIL_QUESTION_KEYWORDS.any { lower.contains(it) }
+        }
         if (lower.contains("?") || lower.contains("।?")) return false
         if (DETAIL_QUESTION_KEYWORDS.any { lower.contains(it) }) return false
-        if (ACTION_OR_APP_HIJACK_GUARD.any { lower.contains(it) }) return false
         val words = cleaned.split(Regex("\\s+")).filter { it.isNotBlank() }
-        if (words.size > 3) return false
+        if (words.size > 4) return false
         return LIGHT_CHAT_EXACT_OR_TOKEN.any { token ->
             lower == token || lower.startsWith("$token ") || lower.endsWith(" $token")
         }
     }
+
+    private val CASUAL_CHAT_EXACT_OR_PHRASE = listOf(
+        "खाना खाया", "खाना खा लिया", "खाना खाये", "खाना खाए", "नाश्ता किया", "चाय पी",
+        "सो गए", "जाग रहे", "क्या कर रहे", "क्या कर रही", "कैसे हो", "कैसी हो", "क्या हाल",
+        "मजे में", "सब बढ़िया", "तबीयत कैसी", "तुम कौन हो", "तुम ठीक हो", "याद है मैं",
+        "khana khaya", "khana kha liya", "kya kar rahe", "kya kar rahi", "kaise ho", "kaisi ho",
+        "kya haal", "ka haal ba", "theek ho", "how are you", "what are you doing", "had dinner", "had lunch",
+    )
 
     private val ACTION_OR_APP_HIJACK_GUARD = listOf(
         "खोल", "ओपन", "बुक", "ऑर्डर", "सर्च", "ढूंढ", "खोज", "चला", "प्ले", "कॉल", "मैसेज", "भेज", "करो",

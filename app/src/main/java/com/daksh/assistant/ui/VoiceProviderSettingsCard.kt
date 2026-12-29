@@ -1,10 +1,5 @@
 package com.daksh.assistant.ui
 
-import android.content.ActivityNotFoundException
-import android.content.ClipboardManager
-import android.content.Context
-import android.content.Intent
-import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -15,7 +10,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -24,27 +18,26 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.ContentPaste
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Key
-import androidx.compose.material.icons.outlined.OpenInNew
-import androidx.compose.material.icons.outlined.Save
-import androidx.compose.material.icons.outlined.Visibility
-import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Female
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Male
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RecordVoiceOver
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -58,6 +51,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -75,21 +69,19 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.daksh.assistant.data.ApiKeyEntry
+import com.daksh.assistant.data.ApiKeyManager
+import com.daksh.assistant.data.ApiProvider
 import com.daksh.assistant.data.PersonaRegistry
 import com.daksh.assistant.data.PersonaVoiceGender
 import com.daksh.assistant.ui.theme.AmberWash
 import com.daksh.assistant.ui.theme.DangerWash
-import com.daksh.assistant.ui.theme.EmeraldBorder
 import com.daksh.assistant.ui.theme.EmeraldGlowWash
 import com.daksh.assistant.ui.theme.EmeraldPrimary
 import com.daksh.assistant.ui.theme.EmeraldSubtleBorder
@@ -100,107 +92,117 @@ import com.daksh.assistant.ui.theme.PanelElevated
 import com.daksh.assistant.ui.theme.SignalAmber
 import com.daksh.assistant.ui.theme.SignalDanger
 import com.daksh.assistant.ui.theme.SignalEmerald
+import com.daksh.assistant.ui.theme.TealCyan
 import com.daksh.assistant.ui.theme.TextMuted
 import com.daksh.assistant.ui.theme.TextPrimary
 import com.daksh.assistant.ui.theme.TextSecondary
 import com.daksh.assistant.ui.theme.VoidBlack
-import com.daksh.assistant.voice.ElevenLabsPreviewPlayer
 import com.daksh.assistant.voice.ElevenLabsSynthesisResult
-import com.daksh.assistant.voice.ElevenLabsTtsClient
-import com.daksh.assistant.voice.ElevenLabsVoice
+import com.daksh.assistant.voice.ElevenLabsVoiceClient
+import com.daksh.assistant.voice.GeminiSynthesisResult
+import com.daksh.assistant.voice.GeminiTtsClient
+import com.daksh.assistant.voice.GeminiVoicePreviewPlayer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private enum class VoiceGenderFilter {
-    ALL,
     MALE,
     FEMALE,
+    ALL,
 }
+
+private enum class VoiceCatalogProvider {
+    ELEVENLABS,
+    GEMINI,
+}
+
+private data class DisplayVoiceItem(
+    val id: String,
+    val displayName: String,
+    val gender: PersonaVoiceGender,
+    val styleNote: String,
+    val provider: VoiceCatalogProvider,
+)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun VoiceProviderSettingsPanel(
-    accentColor: Color = EmeraldPrimary,
+    accentColor: Color = TealCyan,
 ) {
     val context = LocalContext.current
-    val focusManager = LocalFocusManager.current
     val scope = rememberCoroutineScope()
 
-    val humanVoiceEnabled by ElevenLabsTtsClient.humanVoiceEnabledFlow.collectAsStateWithLifecycle()
-    val feelingsModeEnabled by ElevenLabsTtsClient.feelingsModeEnabledFlow.collectAsStateWithLifecycle()
-    val savedKey by ElevenLabsTtsClient.savedKeyFlow.collectAsStateWithLifecycle()
-    val hasSavedKey by ElevenLabsTtsClient.hasSavedKeyFlow.collectAsStateWithLifecycle()
-    val voices by ElevenLabsTtsClient.voicesFlow.collectAsStateWithLifecycle()
-    val selectedVoiceId by ElevenLabsTtsClient.selectedVoiceIdFlow.collectAsStateWithLifecycle()
-    val selectedVoiceName by ElevenLabsTtsClient.selectedVoiceNameFlow.collectAsStateWithLifecycle()
+    val elevenEnabled by ElevenLabsVoiceClient.enabledFlow.collectAsStateWithLifecycle()
+    val elevenMaleVoiceId by ElevenLabsVoiceClient.maleVoiceIdFlow.collectAsStateWithLifecycle()
+    val elevenFemaleVoiceId by ElevenLabsVoiceClient.femaleVoiceIdFlow.collectAsStateWithLifecycle()
+
+    val geminiEnabled by GeminiTtsClient.nativeVoiceEnabledFlow.collectAsStateWithLifecycle()
+    val expressiveModeEnabled by GeminiTtsClient.expressiveModeEnabledFlow.collectAsStateWithLifecycle()
+    val geminiMaleVoice by GeminiTtsClient.maleVoiceNameFlow.collectAsStateWithLifecycle()
+    val geminiFemaleVoice by GeminiTtsClient.femaleVoiceNameFlow.collectAsStateWithLifecycle()
+
+    val allManagedKeys by ApiKeyManager.keysFlow.collectAsStateWithLifecycle()
+    val elevenKeys = remember(allManagedKeys) {
+        allManagedKeys.filter { it.provider == ApiProvider.ELEVENLABS }
+    }
+    val geminiKeys = remember(allManagedKeys) {
+        allManagedKeys.filter { it.provider == ApiProvider.GEMINI }
+    }
+    val hasElevenReady = remember(elevenEnabled, elevenKeys) {
+        elevenEnabled && elevenKeys.any { it.isEnabled && it.keyValue.isNotBlank() }
+    }
+    val hasGeminiReady = remember(geminiEnabled, geminiKeys) {
+        geminiEnabled && (geminiKeys.any { it.isEnabled && it.keyValue.isNotBlank() } ||
+            GeminiTtsClient.hasAnyGeminiKey(context))
+    }
 
     val activePersona by PersonaRegistry.activePersonaFlow.collectAsStateWithLifecycle()
     val voiceMap by PersonaRegistry.voiceMapFlow.collectAsStateWithLifecycle()
     val activeGender = remember(activePersona, voiceMap) {
         voiceMap[activePersona.id] ?: activePersona.defaultVoice
     }
-    val activeGenderLabel = if (activeGender == PersonaVoiceGender.FEMALE) "Female" else "Male"
+    val activeGenderLabel = if (activeGender == PersonaVoiceGender.FEMALE) "FEMALE" else "MALE"
 
-    var apiKeyInput by rememberSaveable { mutableStateOf("") }
-    var keySyncedOnce by rememberSaveable { mutableStateOf(false) }
-    var isKeyVisible by rememberSaveable { mutableStateOf(false) }
-    var isSavingKey by remember { mutableStateOf(false) }
-    var isVerifying by remember { mutableStateOf(false) }
-    var statusSuccess by remember { mutableStateOf<Boolean?>(null) }
-    var statusText by remember { mutableStateOf<String?>(null) }
-    var genderFilter by rememberSaveable {
+    var catalogProvider by rememberSaveable {
         mutableStateOf(
-            if (activeGender == PersonaVoiceGender.FEMALE) VoiceGenderFilter.FEMALE else VoiceGenderFilter.MALE,
+            if (elevenEnabled) VoiceCatalogProvider.ELEVENLABS else VoiceCatalogProvider.GEMINI,
         )
     }
+    var genderFilter by rememberSaveable { mutableStateOf(VoiceGenderFilter.MALE) }
+    var addDialogProvider by remember { mutableStateOf<ApiProvider?>(null) }
+    var testingKeyIds by remember { mutableStateOf<Set<String>>(emptySet()) }
 
-    var loadingPreviewVoiceId by remember { mutableStateOf<String?>(null) }
-    var playingPreviewVoiceId by remember { mutableStateOf<String?>(null) }
-    val previewPlayer = remember(context) { ElevenLabsPreviewPlayer(context) }
+    var previewStatusSuccess by remember { mutableStateOf<Boolean?>(null) }
+    var previewStatusText by remember { mutableStateOf<String?>(null) }
+    var loadingPreviewKey by remember { mutableStateOf<String?>(null) }
+    var playingPreviewKey by remember { mutableStateOf<String?>(null) }
+    val previewPlayer = remember(context) { GeminiVoicePreviewPlayer(context) }
 
-    val maleVoices = remember(voices) {
-        voices.filter { it.gender == "male" }
-    }
-    val femaleVoices = remember(voices) {
-        voices.filter { it.gender == "female" }
-    }
-    val displayedVoices = remember(voices, maleVoices, femaleVoices, genderFilter) {
+    val catalogItems = remember(catalogProvider, genderFilter) {
+        val source = when (catalogProvider) {
+            VoiceCatalogProvider.ELEVENLABS -> ElevenLabsVoiceClient.AVAILABLE_VOICES.map {
+                DisplayVoiceItem(it.voiceId, it.displayName, it.gender, it.styleNote, VoiceCatalogProvider.ELEVENLABS)
+            }
+            VoiceCatalogProvider.GEMINI -> GeminiTtsClient.AVAILABLE_VOICES.map {
+                DisplayVoiceItem(it.voiceName, it.displayName, it.gender, it.styleNote, VoiceCatalogProvider.GEMINI)
+            }
+        }
         when (genderFilter) {
-            VoiceGenderFilter.MALE -> maleVoices.ifEmpty { voices }
-            VoiceGenderFilter.FEMALE -> femaleVoices.ifEmpty { voices }
-            VoiceGenderFilter.ALL -> voices
+            VoiceGenderFilter.MALE -> source.filter { it.gender == PersonaVoiceGender.MALE }
+            VoiceGenderFilter.FEMALE -> source.filter { it.gender == PersonaVoiceGender.FEMALE }
+            VoiceGenderFilter.ALL -> source
         }
     }
 
     LaunchedEffect(Unit) {
         PersonaRegistry.init(context)
-        ElevenLabsTtsClient.initPrefs(context)
+        ElevenLabsVoiceClient.initPrefs(context)
+        GeminiTtsClient.initPrefs(context)
         scope.launch(Dispatchers.IO) {
-            ElevenLabsTtsClient.warmUpIo(context)
-        }
-    }
-
-    LaunchedEffect(activeGender) {
-        genderFilter = if (activeGender == PersonaVoiceGender.FEMALE) {
-            VoiceGenderFilter.FEMALE
-        } else {
-            VoiceGenderFilter.MALE
-        }
-        if (voices.isNotEmpty()) {
-            ElevenLabsTtsClient.onAvatarGenderChanged(context, activeGender)
-        }
-    }
-
-    LaunchedEffect(voices) {
-        if (voices.isNotEmpty()) {
-            ElevenLabsTtsClient.onAvatarGenderChanged(context, activeGender)
-        }
-    }
-
-    LaunchedEffect(savedKey) {
-        if (!keySyncedOnce && savedKey.isNotBlank()) {
-            apiKeyInput = savedKey
-            keySyncedOnce = true
+            runCatching { ApiKeyManager.init(context.applicationContext) }
+            runCatching { ElevenLabsVoiceClient.warmUpIo(context) }
+            runCatching { GeminiTtsClient.warmUpIo(context) }
         }
     }
 
@@ -210,12 +212,822 @@ internal fun VoiceProviderSettingsPanel(
         }
     }
 
-    HudPanel(
+    Column(
         modifier = Modifier.fillMaxWidth(),
-        borderColor = accentColor.copy(alpha = 0.35f),
-        accentColor = accentColor,
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // Section Header + Active Mode Pill
+        // 1. Strict Fallback Order + Live Floating Bubble Sync Card
+        HudPanel(
+            modifier = Modifier.fillMaxWidth(),
+            borderColor = accentColor.copy(alpha = 0.40f),
+            accentColor = accentColor,
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.RecordVoiceOver,
+                        contentDescription = "Voice Provider",
+                        tint = accentColor,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Text(
+                        text = "Voice Fallback Chain",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        color = TextPrimary,
+                    )
+                }
+                val activeTier = when {
+                    hasElevenReady -> "ELEVENLABS" to SignalEmerald
+                    hasGeminiReady -> "GEMINI TTS" to TealCyan
+                    else -> "ANDROID TTS" to SignalAmber
+                }
+                StatusPillBadge(label = activeTier.first, color = activeTier.second)
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Visual 1 -> 2 -> 3 chain strip
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                FallbackTierChip(
+                    step = "1. ElevenLabs",
+                    active = hasElevenReady,
+                    enabled = elevenEnabled,
+                    accentColor = SignalEmerald,
+                )
+                Text("→", color = TextMuted, modifier = Modifier.align(Alignment.CenterVertically))
+                FallbackTierChip(
+                    step = "2. Gemini Voice",
+                    active = !hasElevenReady && hasGeminiReady,
+                    enabled = geminiEnabled,
+                    accentColor = TealCyan,
+                )
+                Text("→", color = TextMuted, modifier = Modifier.align(Alignment.CenterVertically))
+                FallbackTierChip(
+                    step = "3. Android TTS (hi-IN)",
+                    active = !hasElevenReady && !hasGeminiReady,
+                    enabled = true,
+                    accentColor = SignalAmber,
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            HorizontalDivider(color = EmeraldSubtleBorder)
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Floating Bubble Persona Sync Banner
+            val syncedElevenName = ElevenLabsVoiceClient.getVoiceDisplayName(
+                if (activeGender == PersonaVoiceGender.FEMALE) elevenFemaleVoiceId else elevenMaleVoiceId,
+            )
+            val syncedGeminiName = if (activeGender == PersonaVoiceGender.FEMALE) geminiFemaleVoice else geminiMaleVoice
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(PanelElevated.copy(alpha = 0.78f))
+                    .border(1.dp, accentColor.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .testTag("voice_persona_sync_banner"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Sync,
+                    contentDescription = "Floating bubble persona sync",
+                    tint = accentColor,
+                    modifier = Modifier.size(20.dp),
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = "Floating Bubble Sync: ${activePersona.codeName} ($activeGenderLabel)",
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
+                        color = TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "Active $activeGenderLabel voices → ElevenLabs: $syncedElevenName · Gemini: $syncedGeminiName · Android hi-IN",
+                        style = MaterialTheme.typography.labelSmall.copy(lineHeight = 15.sp),
+                        color = TextSecondary,
+                    )
+                }
+            }
+        }
+
+        // 2. ElevenLabs Section (Toggle + Sequential Multi-Key Pool)
+        HudPanel(
+            modifier = Modifier.fillMaxWidth(),
+            borderColor = if (elevenEnabled) SignalEmerald.copy(alpha = 0.45f) else EmeraldSubtleBorder,
+            accentColor = SignalEmerald,
+        ) {
+            VoiceToggleRow(
+                title = "ElevenLabs Voice",
+                subtitle = if (elevenEnabled) {
+                    if (elevenKeys.any { it.isEnabled }) {
+                        "ON · Cycles Key 1 → Key 2 → Key 3 on 429/quota (${ElevenLabsVoiceClient.MODEL_FLASH})"
+                    } else {
+                        "ON · Add an ElevenLabs API key below (falling back to Gemini / Offline TTS)"
+                    }
+                } else {
+                    "OFF · Skipped directly to Gemini Voice"
+                },
+                badgeText = if (elevenEnabled) "ON" else "OFF",
+                checked = elevenEnabled,
+                enabled = true,
+                accentColor = SignalEmerald,
+                testTag = "voice_provider_elevenlabs_switch",
+                onCheckedChange = { enabled ->
+                    if (!enabled) {
+                        previewPlayer.stop(deleteFile = true)
+                        playingPreviewKey = null
+                        loadingPreviewKey = null
+                    }
+                    ElevenLabsVoiceClient.setEnabled(context, enabled)
+                },
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            VoiceKeyPoolSection(
+                title = "ElevenLabs API Keys (${elevenKeys.size})",
+                helperText = "Sequential rotation: Key 1 → Key 2 → Key 3 → Key 1 on quota or timeout.",
+                emptyText = "No ElevenLabs keys saved yet. Tap Add Key to store Key 1, Key 2, Key 3 securely.",
+                keys = elevenKeys,
+                testingIds = testingKeyIds,
+                accentColor = SignalEmerald,
+                addButtonTestTag = "voice_add_elevenlabs_key_button",
+                onAddClick = { addDialogProvider = ApiProvider.ELEVENLABS },
+                onToggleKey = { id, isOn ->
+                    scope.launch(Dispatchers.IO) { ApiKeyManager.toggleKeyEnabled(id, isOn) }
+                },
+                onTestKey = { entry ->
+                    testingKeyIds = testingKeyIds + entry.id
+                    scope.launch {
+                        val res = withContext(Dispatchers.IO) { ApiKeyManager.testKey(entry.id) }
+                        testingKeyIds = testingKeyIds - entry.id
+                        Toast.makeText(context, "${entry.label}: ${res.message}", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onDeleteKey = { id ->
+                    scope.launch(Dispatchers.IO) { ApiKeyManager.deleteKey(id) }
+                },
+            )
+        }
+
+        // 3. Gemini Native Voice Section (Toggle + Expressive + AI Studio Link + Shared Key Pool)
+        HudPanel(
+            modifier = Modifier.fillMaxWidth(),
+            borderColor = if (geminiEnabled) TealCyan.copy(alpha = 0.45f) else EmeraldSubtleBorder,
+            accentColor = TealCyan,
+        ) {
+            VoiceToggleRow(
+                title = "Gemini Native Voice",
+                subtitle = if (geminiEnabled) {
+                    "ON · ${GeminiTtsClient.TTS_MODEL} → ${GeminiTtsClient.TTS_MODEL_LITE} (hi-IN fallback)"
+                } else {
+                    "OFF · Falls back directly to Android TTS (hi-IN)"
+                },
+                badgeText = if (geminiEnabled) "ON" else "OFF",
+                checked = geminiEnabled,
+                enabled = true,
+                accentColor = TealCyan,
+                testTag = "voice_provider_gemini_switch",
+                onCheckedChange = { enabled ->
+                    if (!enabled) {
+                        previewPlayer.stop(deleteFile = true)
+                        playingPreviewKey = null
+                        loadingPreviewKey = null
+                    }
+                    GeminiTtsClient.setNativeVoiceEnabled(context, enabled)
+                },
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            VoiceToggleRow(
+                title = "Expressive Emotion Tone",
+                subtitle = "Adapts warmth, firmness, and pacing to your active avatar and mood.",
+                badgeText = if (expressiveModeEnabled) "ON" else "OFF",
+                checked = expressiveModeEnabled,
+                enabled = geminiEnabled,
+                accentColor = SignalAmber,
+                leadingIcon = Icons.Rounded.AutoAwesome,
+                testTag = "voice_provider_expressive_switch",
+                onCheckedChange = { GeminiTtsClient.setExpressiveModeEnabled(context, it) },
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            OutlinedButton(
+                onClick = { openAiStudioApiKeyPage(context) },
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, TealCyan.copy(alpha = 0.55f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("voice_get_gemini_api_key_button"),
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                    contentDescription = "Open Google AI Studio API Keys",
+                    tint = TealCyan,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Get API Key (aistudio.google.com)",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                    color = TealCyan,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            VoiceKeyPoolSection(
+                title = "Gemini Voice / LLM API Keys (${geminiKeys.size})",
+                helperText = "Shared pool with Brain LLM. Rotates Key 1 → Key 2 → Key 3 → Key 1 automatically.",
+                emptyText = "No Gemini keys saved yet. Tap Add Key or get a key from Google AI Studio above.",
+                keys = geminiKeys,
+                testingIds = testingKeyIds,
+                accentColor = TealCyan,
+                addButtonTestTag = "voice_add_gemini_key_button",
+                onAddClick = { addDialogProvider = ApiProvider.GEMINI },
+                onToggleKey = { id, isOn ->
+                    scope.launch(Dispatchers.IO) { ApiKeyManager.toggleKeyEnabled(id, isOn) }
+                },
+                onTestKey = { entry ->
+                    testingKeyIds = testingKeyIds + entry.id
+                    scope.launch {
+                        val res = withContext(Dispatchers.IO) { ApiKeyManager.testKey(entry.id) }
+                        testingKeyIds = testingKeyIds - entry.id
+                        Toast.makeText(context, "${entry.label}: ${res.message}", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onDeleteKey = { id ->
+                    scope.launch(Dispatchers.IO) { ApiKeyManager.deleteKey(id) }
+                },
+            )
+        }
+
+        // 4. Dual Male & Female Bookmarked Voices + Preview Picker
+        HudPanel(
+            modifier = Modifier.fillMaxWidth(),
+            borderColor = accentColor.copy(alpha = 0.35f),
+            accentColor = accentColor,
+        ) {
+            Text(
+                text = "Dual Male & Female Voice Bookmarks",
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                color = TextPrimary,
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "Save both a Male and a Female voice independently. Male personas automatically use your saved Male voice; Female personas use your saved Female voice.",
+                style = MaterialTheme.typography.bodySmall.copy(lineHeight = 17.sp),
+                color = TextMuted,
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Side-by-side Male & Female Saved Summary Cards
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                SavedGenderBookmarkCard(
+                    label = "MALE SLOT",
+                    icon = Icons.Rounded.Male,
+                    elevenVoiceName = ElevenLabsVoiceClient.getVoiceDisplayName(elevenMaleVoiceId),
+                    geminiVoiceName = geminiMaleVoice,
+                    isActivePersonaGender = activeGender == PersonaVoiceGender.MALE,
+                    accentColor = TealCyan,
+                    modifier = Modifier.weight(1f),
+                    testTag = "voice_bookmark_male_card",
+                )
+                SavedGenderBookmarkCard(
+                    label = "FEMALE SLOT",
+                    icon = Icons.Rounded.Female,
+                    elevenVoiceName = ElevenLabsVoiceClient.getVoiceDisplayName(elevenFemaleVoiceId),
+                    geminiVoiceName = geminiFemaleVoice,
+                    isActivePersonaGender = activeGender == PersonaVoiceGender.FEMALE,
+                    accentColor = NeonMint,
+                    modifier = Modifier.weight(1f),
+                    testTag = "voice_bookmark_female_card",
+                )
+            }
+
+            if (!previewStatusText.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(10.dp))
+                val ok = previewStatusSuccess == true
+                val bannerColor = if (ok) SignalEmerald else SignalDanger
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (ok) EmeraldGlowWash else DangerWash)
+                        .border(1.dp, bannerColor.copy(alpha = 0.50f), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 12.dp, vertical = 9.dp)
+                        .testTag("voice_preview_status_banner"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = if (ok) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
+                        contentDescription = previewStatusText,
+                        tint = bannerColor,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = previewStatusText.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = TextPrimary,
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+            HorizontalDivider(color = EmeraldSubtleBorder)
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Provider tabs (ElevenLabs / Gemini)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                VoiceSelectorChip(
+                    label = "ElevenLabs Voices",
+                    selected = catalogProvider == VoiceCatalogProvider.ELEVENLABS,
+                    accentColor = SignalEmerald,
+                    testTag = "voice_tab_elevenlabs",
+                    modifier = Modifier.weight(1f),
+                    onClick = { catalogProvider = VoiceCatalogProvider.ELEVENLABS },
+                )
+                VoiceSelectorChip(
+                    label = "Gemini Voices",
+                    selected = catalogProvider == VoiceCatalogProvider.GEMINI,
+                    accentColor = TealCyan,
+                    testTag = "voice_tab_gemini",
+                    modifier = Modifier.weight(1f),
+                    onClick = { catalogProvider = VoiceCatalogProvider.GEMINI },
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Gender Filter Chips
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                VoiceSelectorChip(
+                    label = "Male",
+                    selected = genderFilter == VoiceGenderFilter.MALE,
+                    accentColor = accentColor,
+                    testTag = "voice_filter_male",
+                    onClick = { genderFilter = VoiceGenderFilter.MALE },
+                )
+                VoiceSelectorChip(
+                    label = "Female",
+                    selected = genderFilter == VoiceGenderFilter.FEMALE,
+                    accentColor = accentColor,
+                    testTag = "voice_filter_female",
+                    onClick = { genderFilter = VoiceGenderFilter.FEMALE },
+                )
+                VoiceSelectorChip(
+                    label = "All",
+                    selected = genderFilter == VoiceGenderFilter.ALL,
+                    accentColor = accentColor,
+                    testTag = "voice_filter_all",
+                    onClick = { genderFilter = VoiceGenderFilter.ALL },
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                catalogItems.forEach { item ->
+                    val itemKey = "${item.provider.name}:${item.id}"
+                    val isBookmarked = when (item.provider) {
+                        VoiceCatalogProvider.ELEVENLABS ->
+                            if (item.gender == PersonaVoiceGender.FEMALE) item.id == elevenFemaleVoiceId else item.id == elevenMaleVoiceId
+                        VoiceCatalogProvider.GEMINI ->
+                            if (item.gender == PersonaVoiceGender.FEMALE) item.id == geminiFemaleVoice else item.id == geminiMaleVoice
+                    }
+                    val genderTag = if (item.gender == PersonaVoiceGender.FEMALE) "Female" else "Male"
+
+                    VoiceCatalogRow(
+                        item = item,
+                        isSaved = isBookmarked,
+                        isLoadingPreview = loadingPreviewKey == itemKey,
+                        isPlayingPreview = playingPreviewKey == itemKey,
+                        accentColor = if (item.provider == VoiceCatalogProvider.ELEVENLABS) SignalEmerald else TealCyan,
+                        onSave = {
+                            when (item.provider) {
+                                VoiceCatalogProvider.ELEVENLABS -> {
+                                    ElevenLabsVoiceClient.saveVoiceForGender(context, item.gender, item.id)
+                                }
+                                VoiceCatalogProvider.GEMINI -> {
+                                    val opt = GeminiTtsClient.AVAILABLE_VOICES.firstOrNull { it.voiceName == item.id }
+                                    if (opt != null) GeminiTtsClient.selectVoiceManual(context, opt)
+                                }
+                            }
+                            Toast.makeText(
+                                context,
+                                "$genderTag ${if (item.provider == VoiceCatalogProvider.ELEVENLABS) "ElevenLabs" else "Gemini"} voice saved: ${item.displayName}",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        },
+                        onTogglePreview = {
+                            if (playingPreviewKey == itemKey) {
+                                previewPlayer.stop(deleteFile = true)
+                                playingPreviewKey = null
+                                return@VoiceCatalogRow
+                            }
+                            if (loadingPreviewKey != null) return@VoiceCatalogRow
+                            previewPlayer.stop(deleteFile = true)
+                            playingPreviewKey = null
+                            previewStatusText = null
+                            previewStatusSuccess = null
+                            loadingPreviewKey = itemKey
+
+                            scope.launch {
+                                when (item.provider) {
+                                    VoiceCatalogProvider.ELEVENLABS -> {
+                                        val res = ElevenLabsVoiceClient.synthesizeToAudioFile(
+                                            context = context,
+                                            text = ElevenLabsVoiceClient.SAMPLE_PREVIEW_TEXT,
+                                            genderOverride = item.gender,
+                                            voiceIdOverride = item.id,
+                                            isPreview = true,
+                                        )
+                                        loadingPreviewKey = null
+                                        when (res) {
+                                            is ElevenLabsSynthesisResult.Success -> {
+                                                previewStatusSuccess = true
+                                                previewStatusText = "Playing ${item.displayName} via ElevenLabs (${res.usedKeyLabel})."
+                                                previewPlayer.playFile(
+                                                    file = res.audioFile,
+                                                    onStarted = { playingPreviewKey = itemKey },
+                                                    onEnded = { if (playingPreviewKey == itemKey) playingPreviewKey = null },
+                                                    onError = { err ->
+                                                        if (playingPreviewKey == itemKey) playingPreviewKey = null
+                                                        previewStatusSuccess = false
+                                                        previewStatusText = "Preview failed: $err"
+                                                    },
+                                                )
+                                            }
+                                            is ElevenLabsSynthesisResult.Failure -> {
+                                                val codeHint = res.httpCode?.let { "HTTP $it: " }.orEmpty()
+                                                previewStatusSuccess = false
+                                                previewStatusText = "ElevenLabs preview unavailable: $codeHint${res.detail.take(80)}"
+                                            }
+                                        }
+                                    }
+                                    VoiceCatalogProvider.GEMINI -> {
+                                        val res = GeminiTtsClient.synthesizeToAudioFile(
+                                            context = context,
+                                            text = GeminiTtsClient.SAMPLE_PREVIEW_TEXT,
+                                            moodSourceText = GeminiTtsClient.SAMPLE_PREVIEW_TEXT,
+                                            voiceNameOverride = item.id,
+                                            isPreview = true,
+                                        )
+                                        loadingPreviewKey = null
+                                        when (res) {
+                                            is GeminiSynthesisResult.Success -> {
+                                                previewStatusSuccess = true
+                                                previewStatusText = "Playing ${item.displayName} via Gemini Voice."
+                                                previewPlayer.playFile(
+                                                    file = res.audioFile,
+                                                    onStarted = { playingPreviewKey = itemKey },
+                                                    onEnded = { if (playingPreviewKey == itemKey) playingPreviewKey = null },
+                                                    onError = { err ->
+                                                        if (playingPreviewKey == itemKey) playingPreviewKey = null
+                                                        previewStatusSuccess = false
+                                                        previewStatusText = "Preview failed: $err"
+                                                    },
+                                                )
+                                            }
+                                            is GeminiSynthesisResult.Failure -> {
+                                                val codeHint = res.httpCode?.let { "HTTP $it: " }.orEmpty()
+                                                previewStatusSuccess = false
+                                                previewStatusText = "Gemini preview unavailable: $codeHint${res.detail.take(80)}"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    val dialogProvider = addDialogProvider
+    if (dialogProvider != null) {
+        val currentCount = if (dialogProvider == ApiProvider.ELEVENLABS) elevenKeys.size else geminiKeys.size
+        AddVoiceApiKeyDialog(
+            provider = dialogProvider,
+            suggestedLabel = "Key ${currentCount + 1}",
+            onDismiss = { addDialogProvider = null },
+            onSave = { label, rawKey ->
+                addDialogProvider = null
+                scope.launch {
+                    val created = withContext(Dispatchers.IO) {
+                        ApiKeyManager.init(context.applicationContext)
+                        ApiKeyManager.addKey(dialogProvider, label, rawKey)
+                    }
+                    Toast.makeText(
+                        context,
+                        if (created != null) "${dialogProvider.displayName} ${created.label} saved" else "Enter a valid API key",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun StatusPillBadge(label: String, color: Color) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(color.copy(alpha = 0.16f))
+            .border(1.dp, color.copy(alpha = 0.50f), RoundedCornerShape(8.dp))
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = JetBrainsMonoFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 10.sp,
+            ),
+            color = color,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun FallbackTierChip(
+    step: String,
+    active: Boolean,
+    enabled: Boolean,
+    accentColor: Color,
+) {
+    val color = when {
+        active -> accentColor
+        enabled -> TextSecondary
+        else -> TextMuted
+    }
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (active) accentColor.copy(alpha = 0.18f) else PanelElevated)
+            .border(
+                width = 1.dp,
+                color = if (active) accentColor.copy(alpha = 0.70f) else EmeraldSubtleBorder,
+                shape = RoundedCornerShape(8.dp),
+            )
+            .padding(horizontal = 8.dp, vertical = 5.dp),
+    ) {
+        Text(
+            text = step,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = JetBrainsMonoFontFamily,
+                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                fontSize = 10.sp,
+            ),
+            color = color,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun SavedGenderBookmarkCard(
+    label: String,
+    icon: ImageVector,
+    elevenVoiceName: String,
+    geminiVoiceName: String,
+    isActivePersonaGender: Boolean,
+    accentColor: Color,
+    modifier: Modifier = Modifier,
+    testTag: String,
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (isActivePersonaGender) accentColor.copy(alpha = 0.12f) else PanelElevated.copy(alpha = 0.72f))
+            .border(
+                width = if (isActivePersonaGender) 1.5.dp else 1.dp,
+                color = if (isActivePersonaGender) accentColor.copy(alpha = 0.72f) else EmeraldSubtleBorder,
+                shape = RoundedCornerShape(12.dp),
+            )
+            .padding(10.dp)
+            .testTag(testTag),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (isActivePersonaGender) accentColor else TextSecondary,
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 10.sp,
+                ),
+                color = if (isActivePersonaGender) accentColor else TextSecondary,
+                maxLines = 1,
+            )
+        }
+        Text(
+            text = "11L: $elevenVoiceName",
+            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+            color = TextPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = "Gemini: $geminiVoiceName",
+            style = MaterialTheme.typography.labelSmall,
+            color = TextSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (isActivePersonaGender) {
+            Text(
+                text = "ACTIVE BUBBLE",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                ),
+                color = SignalEmerald,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun VoiceKeyPoolSection(
+    title: String,
+    helperText: String,
+    emptyText: String,
+    keys: List<ApiKeyEntry>,
+    testingIds: Set<String>,
+    accentColor: Color,
+    addButtonTestTag: String,
+    onAddClick: () -> Unit,
+    onToggleKey: (String, Boolean) -> Unit,
+    onTestKey: (ApiKeyEntry) -> Unit,
+    onDeleteKey: (String) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                color = TextPrimary,
+            )
+            Text(
+                text = helperText,
+                style = MaterialTheme.typography.labelSmall.copy(lineHeight = 14.sp),
+                color = TextMuted,
+            )
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Button(
+            onClick = onAddClick,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = accentColor,
+                contentColor = VoidBlack,
+            ),
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .testTag(addButtonTestTag),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Add,
+                contentDescription = "Add API key",
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+                text = "Add Key",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                maxLines = 1,
+            )
+        }
+    }
+
+    Spacer(modifier = Modifier.height(10.dp))
+
+    if (keys.isEmpty()) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(PanelElevated.copy(alpha = 0.55f))
+                .border(1.dp, EmeraldSubtleBorder, RoundedCornerShape(10.dp))
+                .padding(12.dp),
+        ) {
+            Text(
+                text = emptyText,
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary,
+            )
+        }
+    } else {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            keys.forEach { entry ->
+                VoiceKeyItemRow(
+                    entry = entry,
+                    isTesting = entry.id in testingIds,
+                    accentColor = accentColor,
+                    onToggleEnabled = { onToggleKey(entry.id, it) },
+                    onTest = { onTestKey(entry) },
+                    onDelete = { onDeleteKey(entry.id) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VoiceKeyItemRow(
+    entry: ApiKeyEntry,
+    isTesting: Boolean,
+    accentColor: Color,
+    onToggleEnabled: (Boolean) -> Unit,
+    onTest: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val now = remember(entry.cooldownUntilMs, entry.lastStatus, entry.isEnabled, entry.lastTestedAtMs) {
+        System.currentTimeMillis()
+    }
+    val remainingSec = ((entry.cooldownUntilMs - now) / 1000L).coerceAtLeast(0L)
+    val isInvalid = entry.lastStatus.contains("INVALID", ignoreCase = true) ||
+        entry.lastStatus.contains("401") ||
+        entry.lastStatus.contains("403")
+    val is429 = entry.lastStatus.contains("429")
+    val isCooling = entry.isEnabled && entry.cooldownUntilMs > now && !isInvalid && !is429
+
+    val (statusText, statusColor, statusBg) = when {
+        !entry.isEnabled -> Triple("OFF", TextMuted, PanelElevated)
+        isInvalid -> Triple("INVALID KEY", SignalDanger, DangerWash)
+        is429 -> Triple("429 LIMIT", SignalAmber, AmberWash)
+        isCooling -> Triple("COOLDOWN ${remainingSec}s", SignalAmber, AmberWash)
+        entry.lastStatus.startsWith("ACTIVE") -> Triple("ACTIVE ✅", SignalEmerald, EmeraldGlowWash)
+        else -> Triple("READY", NeonMint, PanelElevated)
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(PanelElevated.copy(alpha = 0.72f))
+            .border(1.dp, EmeraldSubtleBorder, RoundedCornerShape(10.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -227,635 +1039,182 @@ internal fun VoiceProviderSettingsPanel(
                 modifier = Modifier.weight(1f),
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.RecordVoiceOver,
-                    contentDescription = "Voice Provider",
+                    imageVector = Icons.Outlined.Key,
+                    contentDescription = null,
                     tint = accentColor,
-                    modifier = Modifier.size(20.dp),
+                    modifier = Modifier.size(16.dp),
                 )
-                Text(
-                    text = "Voice Provider",
-                    style = MaterialTheme.typography.titleMedium.copy(
-                        fontWeight = FontWeight.Bold,
-                    ),
-                    color = TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            val badgeText = when {
-                humanVoiceEnabled && feelingsModeEnabled -> "FEELINGS v3"
-                humanVoiceEnabled -> "ELEVENLABS"
-                else -> "OFFLINE"
-            }
-            val badgeColor = when {
-                humanVoiceEnabled && feelingsModeEnabled -> SignalAmber
-                humanVoiceEnabled -> SignalEmerald
-                else -> TextSecondary
+                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text(
+                        text = entry.label,
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
+                        color = TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = entry.maskedKey,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontSize = 10.5.sp,
+                        ),
+                        color = TextMuted,
+                        maxLines = 1,
+                    )
+                }
             }
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(
-                        if (humanVoiceEnabled) badgeColor.copy(alpha = 0.16f) else PanelElevated,
-                    )
-                    .border(
-                        width = 1.dp,
-                        color = if (humanVoiceEnabled) badgeColor.copy(alpha = 0.55f) else EmeraldSubtleBorder,
-                        shape = RoundedCornerShape(8.dp),
-                    )
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(statusBg)
+                    .border(1.dp, statusColor.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                    .padding(horizontal = 7.dp, vertical = 3.dp),
             ) {
                 Text(
-                    text = badgeText,
+                    text = statusText,
                     style = MaterialTheme.typography.labelSmall.copy(
                         fontFamily = JetBrainsMonoFontFamily,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 10.sp,
+                        fontSize = 9.5.sp,
                     ),
-                    color = badgeColor,
+                    color = statusColor,
                 )
             }
         }
 
-        Spacer(modifier = Modifier.height(6.dp))
-        Text(
-            text = "Both switches default to OFF to conserve credits. Offline Android / Sherpa-ONNX TTS stays active whenever ElevenLabs is OFF or unreachable.",
-            style = MaterialTheme.typography.bodySmall.copy(lineHeight = 18.sp),
-            color = TextMuted,
-        )
-
-        Spacer(modifier = Modifier.height(12.dp))
-
-        // Master Toggle (Default = OFF)
-        LinkedVoiceToggleRow(
-            title = "Enable ElevenLabs Human Voice",
-            subtitle = if (humanVoiceEnabled) {
-                if (feelingsModeEnabled) {
-                    "Active model: eleven_v3 (expressive delivery)"
-                } else {
-                    "Active model: eleven_multilingual_v2 (natural Hindi)"
-                }
-            } else {
-                "OFF — Using free Offline Android / Sherpa-ONNX TTS"
-            },
-            badgeText = if (humanVoiceEnabled) "ON" else "OFF",
-            checked = humanVoiceEnabled,
-            enabled = true,
-            accentColor = SignalEmerald,
-            testTag = "voice_provider_human_voice_switch",
-            onCheckedChange = { enabled ->
-                if (!enabled) {
-                    previewPlayer.stop(deleteFile = true)
-                    playingPreviewVoiceId = null
-                    loadingPreviewVoiceId = null
-                }
-                ElevenLabsTtsClient.setHumanVoiceEnabled(context, enabled)
-            },
-        )
-
-        Spacer(modifier = Modifier.height(8.dp))
-
-        // Child Toggle (Default = OFF, disabled & greyed out when Master is OFF)
-        LinkedVoiceToggleRow(
-            title = "Feelings & Emotion Mode (Demo)",
-            subtitle = "Uses expressive voice model (higher credit usage).",
-            badgeText = if (feelingsModeEnabled) "v3" else "OFF",
-            checked = feelingsModeEnabled,
-            enabled = humanVoiceEnabled,
-            accentColor = SignalAmber,
-            leadingIcon = Icons.Rounded.AutoAwesome,
-            testTag = "voice_provider_feelings_switch",
-            onCheckedChange = { enabled ->
-                ElevenLabsTtsClient.setFeelingsModeEnabled(context, enabled)
-            },
-        )
-
-        Spacer(modifier = Modifier.height(14.dp))
-        HorizontalDivider(color = EmeraldSubtleBorder)
-        Spacer(modifier = Modifier.height(12.dp))
-
-        // ElevenLabs API Key Section (BYOK)
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text(
-                text = "ELEVENLABS API KEY",
-                style = MaterialTheme.typography.labelMedium.copy(
-                    fontFamily = JetBrainsMonoFontFamily,
-                    fontWeight = FontWeight.Bold,
-                ),
-                color = accentColor,
-            )
-            if (hasSavedKey) {
-                Text(
-                    text = "Saved",
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontFamily = JetBrainsMonoFontFamily,
-                        fontWeight = FontWeight.SemiBold,
-                    ),
-                    color = SignalEmerald,
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(8.dp))
-
-        OutlinedTextField(
-            value = apiKeyInput,
-            onValueChange = { apiKeyInput = it },
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("elevenlabs_api_key_input"),
-            singleLine = true,
-            label = {
-                Text(
-                    text = "ElevenLabs API Key (sk_...)",
-                    style = MaterialTheme.typography.labelMedium,
-                )
-            },
-            leadingIcon = {
-                Icon(
-                    imageVector = Icons.Outlined.Key,
-                    contentDescription = "ElevenLabs API Key",
-                    tint = accentColor,
-                )
-            },
-            trailingIcon = {
-                IconButton(
-                    onClick = { isKeyVisible = !isKeyVisible },
-                    modifier = Modifier.testTag("elevenlabs_key_visibility_toggle"),
-                ) {
-                    Icon(
-                        imageVector = if (isKeyVisible) {
-                            Icons.Outlined.VisibilityOff
-                        } else {
-                            Icons.Outlined.Visibility
-                        },
-                        contentDescription = if (isKeyVisible) "Hide API key" else "Show API key",
-                        tint = TextSecondary,
-                    )
-                }
-            },
-            visualTransformation = if (isKeyVisible) {
-                VisualTransformation.None
-            } else {
-                PasswordVisualTransformation()
-            },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-            shape = RoundedCornerShape(12.dp),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = accentColor,
-                unfocusedBorderColor = EmeraldSubtleBorder,
-                focusedContainerColor = InputSurface,
-                unfocusedContainerColor = InputSurface,
-                focusedTextColor = TextPrimary,
-                unfocusedTextColor = TextPrimary,
-                focusedLabelColor = accentColor,
-                unfocusedLabelColor = TextMuted,
-            ),
-        )
-
-        Spacer(modifier = Modifier.height(10.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            OutlinedButton(
-                onClick = {
-                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    val clipText = clipboard?.primaryClip
-                        ?.takeIf { it.itemCount > 0 }
-                        ?.getItemAt(0)
-                        ?.coerceToText(context)
-                        ?.toString()
-                        ?.trim()
-                        .orEmpty()
-                    if (clipText.isNotEmpty()) {
-                        apiKeyInput = clipText
-                        Toast.makeText(context, "API key pasted.", Toast.LENGTH_SHORT).show()
-                    } else {
-                        Toast.makeText(context, "Clipboard is empty.", Toast.LENGTH_SHORT).show()
-                    }
-                },
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 48.dp)
-                    .testTag("elevenlabs_paste_button"),
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, EmeraldBorder),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = TextPrimary),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.ContentPaste,
-                    contentDescription = "Paste API Key",
-                    modifier = Modifier.size(18.dp),
-                    tint = accentColor,
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "Paste",
-                    style = MaterialTheme.typography.labelLarge.copy(
-                        fontFamily = JetBrainsMonoFontFamily,
-                        fontWeight = FontWeight.SemiBold,
-                    ),
-                )
-            }
-
-            Button(
-                onClick = {
-                    focusManager.clearFocus()
-                    isSavingKey = true
-                    scope.launch {
-                        val savedOk = ElevenLabsTtsClient.saveApiKeyIo(context, apiKeyInput)
-                        isSavingKey = false
-                        if (savedOk) {
-                            keySyncedOnce = true
-                            val msg = if (apiKeyInput.isBlank()) {
-                                "ElevenLabs API key cleared."
-                            } else {
-                                "ElevenLabs API key saved securely."
-                            }
-                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                        } else {
-                            Toast.makeText(context, "Unable to save API key.", Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                },
-                enabled = !isSavingKey,
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 48.dp)
-                    .testTag("elevenlabs_save_button"),
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = accentColor,
-                    contentColor = VoidBlack,
-                ),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-            ) {
-                if (isSavingKey) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp,
-                        color = VoidBlack,
-                    )
-                } else {
-                    Icon(
-                        imageVector = Icons.Outlined.Save,
-                        contentDescription = "Save API Key",
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "Save",
-                    style = MaterialTheme.typography.labelLarge.copy(
-                        fontFamily = JetBrainsMonoFontFamily,
-                        fontWeight = FontWeight.Bold,
-                    ),
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(10.dp))
-
-        // Short English Key Restriction Hint
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(AmberWash.copy(alpha = 0.72f))
-                .border(1.dp, SignalAmber.copy(alpha = 0.42f), RoundedCornerShape(12.dp))
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Text(
-                text = "KEY PERMISSIONS",
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontFamily = JetBrainsMonoFontFamily,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 10.sp,
-                ),
-                color = SignalAmber,
-            )
-            Text(
-                text = "When restricting your key, enable only: Text to Speech (Access) and Voices (Read).",
-                style = MaterialTheme.typography.bodySmall.copy(
-                    lineHeight = 18.sp,
-                    fontWeight = FontWeight.Medium,
-                ),
-                color = TextPrimary,
-            )
-        }
-
-        Spacer(modifier = Modifier.height(10.dp))
-
-        // Direct Get ElevenLabs API Key + Verify & Load Voices buttons
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            OutlinedButton(
-                onClick = {
-                    val intent = Intent(
-                        Intent.ACTION_VIEW,
-                        Uri.parse(ElevenLabsTtsClient.ELEVENLABS_KEYS_URL),
-                    ).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    try {
-                        context.startActivity(intent)
-                    } catch (_: ActivityNotFoundException) {
-                        Toast.makeText(
-                            context,
-                            "No browser app available to open link.",
-                            Toast.LENGTH_SHORT,
-                        ).show()
-                    } catch (_: Exception) {
-                        Toast.makeText(
-                            context,
-                            "Unable to open browser link.",
-                            Toast.LENGTH_SHORT,
-                        ).show()
-                    }
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .testTag("elevenlabs_get_free_key_button"),
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, NeonMint.copy(alpha = 0.55f)),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = NeonMint),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.OpenInNew,
-                    contentDescription = "Get ElevenLabs API Key",
-                    modifier = Modifier.size(17.dp),
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = "Get ElevenLabs API Key",
-                    style = MaterialTheme.typography.labelLarge.copy(
-                        fontWeight = FontWeight.Bold,
-                    ),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-
-            Button(
-                onClick = {
-                    focusManager.clearFocus()
-                    isVerifying = true
-                    statusText = null
-                    statusSuccess = null
-                    scope.launch {
-                        val res = ElevenLabsTtsClient.verifyAndLoadVoices(
-                            context = context,
-                            overrideApiKey = apiKeyInput,
-                        )
-                        isVerifying = false
-                        statusSuccess = res.success
-                        statusText = res.statusText
-                        if (res.success) {
-                            keySyncedOnce = true
-                            genderFilter = if (activeGender == PersonaVoiceGender.FEMALE) {
-                                VoiceGenderFilter.FEMALE
-                            } else {
-                                VoiceGenderFilter.MALE
-                            }
-                        }
-                    }
-                },
-                enabled = !isVerifying,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .testTag("elevenlabs_verify_voices_button"),
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = NeonMint,
-                    contentColor = VoidBlack,
-                ),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-            ) {
-                if (isVerifying) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp,
-                        color = VoidBlack,
-                    )
-                } else {
-                    Icon(
-                        imageVector = Icons.Rounded.Refresh,
-                        contentDescription = "Verify & Load Voices",
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = if (isVerifying) "Verifying..." else "Verify & Load Voices",
-                    style = MaterialTheme.typography.labelLarge.copy(
-                        fontWeight = FontWeight.Bold,
-                    ),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-
-        if (!statusText.isNullOrBlank()) {
-            Spacer(modifier = Modifier.height(10.dp))
-            val ok = statusSuccess == true
-            val bannerAccent = if (ok) SignalEmerald else SignalDanger
-            val bannerWash = if (ok) EmeraldGlowWash else DangerWash
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(bannerWash)
-                    .border(1.dp, bannerAccent.copy(alpha = 0.50f), RoundedCornerShape(10.dp))
-                    .padding(horizontal = 12.dp, vertical = 9.dp)
-                    .testTag("elevenlabs_verify_status_banner"),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Icon(
-                    imageVector = if (ok) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
-                    contentDescription = statusText,
-                    tint = bannerAccent,
-                    modifier = Modifier.size(18.dp),
-                )
-                Text(
-                    text = statusText.orEmpty(),
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        fontWeight = FontWeight.SemiBold,
-                    ),
-                    color = TextPrimary,
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(14.dp))
-        HorizontalDivider(color = EmeraldSubtleBorder)
-        Spacer(modifier = Modifier.height(12.dp))
-
-        // Male / Female Voice Matching & Preview Section
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Text(
-                text = "Avatar Voice Match: ${activePersona.codeName} ($activeGenderLabel)",
-                style = MaterialTheme.typography.titleSmall.copy(
-                    fontWeight = FontWeight.Bold,
-                ),
-                color = TextPrimary,
-            )
-            Text(
-                text = if (selectedVoiceName.isNotBlank()) {
-                    "Selected Voice: $selectedVoiceName · Tap ▶ to preview or Select to save locally."
-                } else {
-                    "Verify your API key to load voices and auto-match ${activePersona.codeName}."
-                },
-                style = MaterialTheme.typography.labelSmall,
-                color = TextMuted,
-            )
-        }
-
-        if (voices.isNotEmpty()) {
-            Spacer(modifier = Modifier.height(10.dp))
-
-            // Manual Male / Female / All Filter Chips
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                VoiceFilterChip(
-                    label = "Male (${maleVoices.size})",
-                    selected = genderFilter == VoiceGenderFilter.MALE,
-                    accentColor = accentColor,
-                    testTag = "elevenlabs_filter_male",
-                    onClick = { genderFilter = VoiceGenderFilter.MALE },
-                )
-                VoiceFilterChip(
-                    label = "Female (${femaleVoices.size})",
-                    selected = genderFilter == VoiceGenderFilter.FEMALE,
-                    accentColor = accentColor,
-                    testTag = "elevenlabs_filter_female",
-                    onClick = { genderFilter = VoiceGenderFilter.FEMALE },
-                )
-                VoiceFilterChip(
-                    label = "All (${voices.size})",
-                    selected = genderFilter == VoiceGenderFilter.ALL,
-                    accentColor = accentColor,
-                    testTag = "elevenlabs_filter_all_voices",
-                    onClick = { genderFilter = VoiceGenderFilter.ALL },
-                )
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            // Compact Scrollable Voice List
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 260.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                displayedVoices.forEach { voice ->
-                    ElevenLabsVoiceRow(
-                        voice = voice,
-                        isSelected = voice.voiceId == selectedVoiceId,
-                        isLoadingPreview = loadingPreviewVoiceId == voice.voiceId,
-                        isPlayingPreview = playingPreviewVoiceId == voice.voiceId,
-                        accentColor = accentColor,
-                        onSelectVoice = {
-                            ElevenLabsTtsClient.selectVoiceManual(context, voice)
-                            Toast.makeText(
-                                context,
-                                "Voice saved locally: ${voice.name}",
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                        },
-                        onTogglePreview = {
-                            if (playingPreviewVoiceId == voice.voiceId) {
-                                previewPlayer.stop(deleteFile = true)
-                                playingPreviewVoiceId = null
-                                return@ElevenLabsVoiceRow
-                            }
-                            if (loadingPreviewVoiceId != null) return@ElevenLabsVoiceRow
-                            previewPlayer.stop(deleteFile = true)
-                            playingPreviewVoiceId = null
-                            loadingPreviewVoiceId = voice.voiceId
-                            scope.launch {
-                                val synth = ElevenLabsTtsClient.synthesizeToTempFile(
-                                    context = context,
-                                    text = ElevenLabsTtsClient.SAMPLE_PREVIEW_TEXT,
-                                    voiceId = voice.voiceId,
-                                    overrideApiKey = apiKeyInput,
-                                    moodSourceText = ElevenLabsTtsClient.SAMPLE_PREVIEW_TEXT,
-                                    isPreview = true,
-                                )
-                                loadingPreviewVoiceId = null
-                                when (synth) {
-                                    is ElevenLabsSynthesisResult.Success -> {
-                                        previewPlayer.playFile(
-                                            file = synth.audioFile,
-                                            onStarted = {
-                                                playingPreviewVoiceId = voice.voiceId
-                                            },
-                                            onEnded = {
-                                                if (playingPreviewVoiceId == voice.voiceId) {
-                                                    playingPreviewVoiceId = null
-                                                }
-                                            },
-                                            onError = { errMsg ->
-                                                if (playingPreviewVoiceId == voice.voiceId) {
-                                                    playingPreviewVoiceId = null
-                                                }
-                                                Toast.makeText(
-                                                    context,
-                                                    "Preview failed: $errMsg",
-                                                    Toast.LENGTH_SHORT,
-                                                ).show()
-                                            },
-                                        )
-                                    }
-                                    is ElevenLabsSynthesisResult.Failure -> {
-                                        val codeHint = synth.httpCode?.let { "HTTP $it: " }.orEmpty()
-                                        Toast.makeText(
-                                            context,
-                                            "Preview error: $codeHint${synth.detail.take(65)}",
-                                            Toast.LENGTH_SHORT,
-                                        ).show()
-                                    }
-                                }
-                            }
-                        },
+                OutlinedButton(
+                    onClick = onTest,
+                    enabled = !isTesting,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.45f)),
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    if (isTesting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                            color = accentColor,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Bolt,
+                            contentDescription = "Test ${entry.label}",
+                            tint = accentColor,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "Test",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        color = TextPrimary,
                     )
                 }
+                Switch(
+                    checked = entry.isEnabled,
+                    onCheckedChange = onToggleEnabled,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = VoidBlack,
+                        checkedTrackColor = accentColor,
+                        uncheckedThumbColor = TextSecondary,
+                        uncheckedTrackColor = InputSurface,
+                    ),
+                )
+            }
+
+            IconButton(onClick = onDelete) {
+                Icon(
+                    imageVector = Icons.Outlined.DeleteOutline,
+                    contentDescription = "Delete ${entry.label}",
+                    tint = SignalDanger.copy(alpha = 0.85f),
+                )
             }
         }
-
-        Spacer(modifier = Modifier.height(10.dp))
-        Text(
-            text = "Voice ID saved locally. Live audio uses internet; offline fallback stays active.",
-            style = MaterialTheme.typography.labelSmall.copy(lineHeight = 16.sp),
-            color = TextMuted,
-        )
     }
 }
 
 @Composable
-private fun LinkedVoiceToggleRow(
+private fun AddVoiceApiKeyDialog(
+    provider: ApiProvider,
+    suggestedLabel: String,
+    onDismiss: () -> Unit,
+    onSave: (label: String, keyValue: String) -> Unit,
+) {
+    var label by remember { mutableStateOf(suggestedLabel) }
+    var keyValue by remember { mutableStateOf("") }
+    val accent = if (provider == ApiProvider.ELEVENLABS) SignalEmerald else TealCyan
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = PanelElevated,
+        title = {
+            Text(
+                text = "Add ${provider.displayName} Key",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                color = accent,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = label,
+                    onValueChange = { label = it },
+                    label = { Text("Label (e.g. Key 1, Key 2)") },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = accent,
+                        unfocusedBorderColor = EmeraldSubtleBorder,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = keyValue,
+                    onValueChange = { keyValue = it },
+                    label = { Text("${provider.displayName} API Key (${provider.keyHint})") },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = accent,
+                        unfocusedBorderColor = EmeraldSubtleBorder,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(label.trim(), keyValue.trim()) },
+                enabled = keyValue.trim().length >= 10,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = accent,
+                    contentColor = VoidBlack,
+                ),
+            ) {
+                Text("Save")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = TextSecondary)
+            }
+        },
+    )
+}
+
+@Composable
+private fun VoiceToggleRow(
     title: String,
     subtitle: String,
     badgeText: String,
@@ -908,35 +1267,16 @@ private fun LinkedVoiceToggleRow(
                 }
                 Text(
                     text = title,
-                    style = MaterialTheme.typography.bodyMedium.copy(
-                        fontWeight = FontWeight.Bold,
-                    ),
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
                     color = if (enabled) TextPrimary else TextMuted,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(if (enabled && checked) accentColor.copy(alpha = 0.18f) else PanelElevated)
-                        .border(
-                            width = 1.dp,
-                            color = if (enabled && checked) accentColor.copy(alpha = 0.50f) else EmeraldSubtleBorder,
-                            shape = RoundedCornerShape(6.dp),
-                        )
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                ) {
-                    Text(
-                        text = badgeText,
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontFamily = JetBrainsMonoFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 9.5.sp,
-                        ),
-                        color = if (enabled && checked) accentColor else TextSecondary,
-                    )
-                }
+                StatusPillBadge(
+                    label = badgeText,
+                    color = if (enabled && checked) accentColor else TextSecondary,
+                )
             }
             Text(
                 text = subtitle,
@@ -964,15 +1304,16 @@ private fun LinkedVoiceToggleRow(
 }
 
 @Composable
-private fun VoiceFilterChip(
+private fun VoiceSelectorChip(
     label: String,
     selected: Boolean,
     accentColor: Color,
     testTag: String,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
     Box(
-        modifier = Modifier
+        modifier = modifier
             .minimumInteractiveComponentSize()
             .clip(RoundedCornerShape(10.dp))
             .background(if (selected) accentColor.copy(alpha = 0.18f) else PanelElevated)
@@ -982,7 +1323,7 @@ private fun VoiceFilterChip(
                 shape = RoundedCornerShape(10.dp),
             )
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .padding(horizontal = 12.dp, vertical = 9.dp)
             .testTag(testTag),
         contentAlignment = Alignment.Center,
     ) {
@@ -999,37 +1340,36 @@ private fun VoiceFilterChip(
 }
 
 @Composable
-private fun ElevenLabsVoiceRow(
-    voice: ElevenLabsVoice,
-    isSelected: Boolean,
+private fun VoiceCatalogRow(
+    item: DisplayVoiceItem,
+    isSaved: Boolean,
     isLoadingPreview: Boolean,
     isPlayingPreview: Boolean,
     accentColor: Color,
-    onSelectVoice: () -> Unit,
+    onSave: () -> Unit,
     onTogglePreview: () -> Unit,
 ) {
+    val genderLabel = if (item.gender == PersonaVoiceGender.FEMALE) "Female" else "Male"
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .background(
-                if (isSelected) accentColor.copy(alpha = 0.13f) else InputSurface.copy(alpha = 0.9f),
-            )
+            .background(if (isSaved) accentColor.copy(alpha = 0.13f) else InputSurface.copy(alpha = 0.9f))
             .border(
                 width = 1.dp,
-                color = if (isSelected) accentColor.copy(alpha = 0.72f) else EmeraldSubtleBorder,
+                color = if (isSaved) accentColor.copy(alpha = 0.72f) else EmeraldSubtleBorder,
                 shape = RoundedCornerShape(12.dp),
             )
-            .clickable(onClick = onSelectVoice)
+            .clickable(onClick = onSave)
             .padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 8.dp)
-            .testTag("elevenlabs_voice_row_${voice.voiceId}"),
+            .testTag("voice_row_${item.provider.name}_${item.id}"),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Icon(
-            imageVector = if (isSelected) Icons.Rounded.CheckCircle else Icons.Rounded.GraphicEq,
-            contentDescription = if (isSelected) "Selected voice" else voice.name,
-            tint = if (isSelected) SignalEmerald else TextMuted,
+            imageVector = if (isSaved) Icons.Rounded.CheckCircle else Icons.Rounded.GraphicEq,
+            contentDescription = if (isSaved) "Saved $genderLabel voice" else item.displayName,
+            tint = if (isSaved) SignalEmerald else TextMuted,
             modifier = Modifier.size(18.dp),
         )
 
@@ -1042,10 +1382,8 @@ private fun ElevenLabsVoiceRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = voice.name,
-                    style = MaterialTheme.typography.bodyMedium.copy(
-                        fontWeight = FontWeight.Bold,
-                    ),
+                    text = item.displayName,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
                     color = TextPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -1058,7 +1396,7 @@ private fun ElevenLabsVoiceRow(
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                 ) {
                     Text(
-                        text = voice.genderLabel,
+                        text = genderLabel,
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontFamily = JetBrainsMonoFontFamily,
                             fontSize = 9.5.sp,
@@ -1070,7 +1408,7 @@ private fun ElevenLabsVoiceRow(
                 }
             }
             Text(
-                text = voice.subtitleLabel,
+                text = item.styleNote,
                 style = MaterialTheme.typography.labelSmall,
                 color = TextMuted,
                 maxLines = 1,
@@ -1078,22 +1416,15 @@ private fun ElevenLabsVoiceRow(
             )
         }
 
-        // Preview ▶ button with guaranteed >= 48dp IconButton touch target
         IconButton(
             onClick = onTogglePreview,
-            modifier = Modifier.testTag("elevenlabs_voice_preview_${voice.voiceId}"),
+            modifier = Modifier.testTag("voice_preview_${item.provider.name}_${item.id}"),
         ) {
             Box(
                 modifier = Modifier
                     .size(32.dp)
                     .clip(CircleShape)
-                    .background(
-                        if (isPlayingPreview) {
-                            SignalAmber.copy(alpha = 0.22f)
-                        } else {
-                            accentColor.copy(alpha = 0.18f)
-                        },
-                    )
+                    .background(if (isPlayingPreview) SignalAmber.copy(alpha = 0.22f) else accentColor.copy(alpha = 0.18f))
                     .border(
                         width = 1.dp,
                         color = if (isPlayingPreview) SignalAmber else accentColor.copy(alpha = 0.65f),
@@ -1110,11 +1441,7 @@ private fun ElevenLabsVoiceRow(
                 } else {
                     Icon(
                         imageVector = if (isPlayingPreview) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
-                        contentDescription = if (isPlayingPreview) {
-                            "Stop ${voice.name} preview"
-                        } else {
-                            "Preview ${voice.name}"
-                        },
+                        contentDescription = if (isPlayingPreview) "Stop preview" else "Preview ${item.displayName}",
                         tint = if (isPlayingPreview) SignalAmber else accentColor,
                         modifier = Modifier.size(18.dp),
                     )
@@ -1122,29 +1449,26 @@ private fun ElevenLabsVoiceRow(
             }
         }
 
-        // Explicit Select / Save action pill (>= 48dp interactive touch target)
         Box(
             modifier = Modifier
                 .minimumInteractiveComponentSize()
                 .clip(RoundedCornerShape(8.dp))
-                .background(
-                    if (isSelected) SignalEmerald.copy(alpha = 0.18f) else accentColor.copy(alpha = 0.16f),
-                )
+                .background(if (isSaved) SignalEmerald.copy(alpha = 0.18f) else accentColor.copy(alpha = 0.16f))
                 .border(
                     width = 1.dp,
-                    color = if (isSelected) SignalEmerald.copy(alpha = 0.65f) else accentColor.copy(alpha = 0.45f),
+                    color = if (isSaved) SignalEmerald.copy(alpha = 0.65f) else accentColor.copy(alpha = 0.45f),
                     shape = RoundedCornerShape(8.dp),
                 )
-                .clickable(onClick = onSelectVoice)
+                .clickable(onClick = onSave)
                 .padding(horizontal = 10.dp, vertical = 7.dp)
-                .testTag("elevenlabs_voice_select_${voice.voiceId}"),
+                .testTag("voice_save_${item.provider.name}_${item.id}"),
             contentAlignment = Alignment.Center,
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                if (isSelected) {
+                if (isSaved) {
                     Icon(
                         imageVector = Icons.Rounded.Check,
                         contentDescription = "Saved",
@@ -1153,13 +1477,13 @@ private fun ElevenLabsVoiceRow(
                     )
                 }
                 Text(
-                    text = if (isSelected) "Saved" else "Select",
+                    text = if (isSaved) "Saved" else "Save",
                     style = MaterialTheme.typography.labelSmall.copy(
                         fontFamily = JetBrainsMonoFontFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 10.5.sp,
                     ),
-                    color = if (isSelected) SignalEmerald else accentColor,
+                    color = if (isSaved) SignalEmerald else accentColor,
                     maxLines = 1,
                 )
             }

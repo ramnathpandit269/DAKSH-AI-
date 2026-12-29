@@ -71,6 +71,96 @@ object IntentActionRouter {
         val messageHi: String,
     )
 
+    data class WhatsAppDirectResult(
+        val opened: Boolean,
+        val directChatOpened: Boolean,
+        val displayName: String,
+        val packageName: String,
+        val replyHi: String,
+    )
+
+    fun openWhatsAppChatDirect(
+        context: Context,
+        contactOrPhone: String,
+        message: String = "",
+    ): WhatsAppDirectResult {
+        val title = UserPrefs.getUserTitle(context)
+        val pm = context.packageManager
+        val waPkg = when {
+            pm.getLaunchIntentForPackage(WHATSAPP_PACKAGE) != null -> WHATSAPP_PACKAGE
+            pm.getLaunchIntentForPackage("com.whatsapp.w4b") != null -> "com.whatsapp.w4b"
+            else -> null
+        } ?: return WhatsAppDirectResult(
+            opened = false,
+            directChatOpened = false,
+            displayName = contactOrPhone,
+            packageName = "",
+            replyHi = "$title, फ़ोन में WhatsApp इंस्टॉल नहीं है।",
+        )
+
+        val cleanedTarget = contactOrPhone.trim()
+        val rawDigits = cleanedTarget.replace(Regex("[\\s\\-()]"), "")
+        val resolvedName: String
+        val resolvedPhone: String?
+        if (rawDigits.matches(Regex("^\\+?\\d{7,15}$"))) {
+            resolvedName = cleanedTarget
+            resolvedPhone = rawDigits
+        } else {
+            val match = if (ContactMatcher.hasReadContactsPermission(context)) {
+                ContactMatcher.findBestMatch(context, cleanedTarget, forceRefreshIfMiss = true)
+            } else {
+                null
+            }
+            resolvedName = match?.displayName ?: cleanedTarget
+            resolvedPhone = match?.number?.takeIf { it.isNotBlank() }
+        }
+
+        val waDigits = resolvedPhone?.filter { it.isDigit() }?.let { digits ->
+            when {
+                digits.length == 10 -> "91$digits"
+                digits.length == 11 && digits.startsWith("0") -> "91${digits.drop(1)}"
+                else -> digits
+            }
+        }.orEmpty()
+
+        if (waDigits.length >= 7) {
+            val uriBuilder = Uri.parse("https://api.whatsapp.com/send").buildUpon()
+                .appendQueryParameter("phone", waDigits)
+            if (message.isNotBlank()) {
+                uriBuilder.appendQueryParameter("text", message.trim())
+            }
+            val directIntent = Intent(Intent.ACTION_VIEW, uriBuilder.build()).apply {
+                setPackage(waPkg)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+            if (tryStartActivity(context, directIntent)) {
+                return WhatsAppDirectResult(
+                    opened = true,
+                    directChatOpened = true,
+                    displayName = resolvedName,
+                    packageName = waPkg,
+                    replyHi = "$title, WhatsApp पर $resolvedName की चैट खोल रहा हूँ।",
+                )
+            }
+        }
+
+        val fallbackLaunch = pm.getLaunchIntentForPackage(waPkg)?.apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        val openedFallback = fallbackLaunch != null && tryStartActivity(context, fallbackLaunch)
+        return WhatsAppDirectResult(
+            opened = openedFallback,
+            directChatOpened = false,
+            displayName = resolvedName,
+            packageName = waPkg,
+            replyHi = if (openedFallback) {
+                "$title, कॉन्टैक्ट नंबर नहीं मिला इसलिए WhatsApp खोल रहा हूँ।"
+            } else {
+                "$title, WhatsApp खुल नहीं सका।"
+            },
+        )
+    }
+
     suspend fun verifyAppLaunchInForeground(
         context: Context,
         expectedPackage: String,
@@ -669,20 +759,10 @@ object IntentActionRouter {
                 }
             }
         }
-        val dialIntent = Intent(Intent.ACTION_DIAL, telUri).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            if (preferVideo) {
-                putExtra(TelecomManager.EXTRA_START_CALL_WITH_VIDEO_STATE, VideoProfile.STATE_BIDIRECTIONAL)
-            }
-        }
-        return if (tryStartActivity(context, dialIntent)) {
-            if (preferVideo) {
-                "$title, $target का नंबर डायलर में खोल दिया है — वहाँ से वीडियो या ऑडियो कॉल दबा सकते हैं।"
-            } else {
-                "$title, $target का नंबर डायलर में खोल दिया है।"
-            }
+        return if (!hasCallPerm) {
+            "$title, सीधे कॉल करने के लिए Settings से Phone Call (CALL_PHONE) अनुमति चालू करें।"
         } else {
-            "$title, इस डिवाइस पर कॉल ऐप उपलब्ध नहीं है।"
+            "$title, $target को सीधे कॉल शुरू नहीं हो सकी। कृपया SIM या कॉल अनुमति जांचें।"
         }
     }
 
@@ -1488,7 +1568,7 @@ object IntentActionRouter {
             onAsyncReply = {},
             previousInputText = message,
         )
-        return ExecutionResult(dynamicSay.ifBlank { "जी $title, $displayName को व्हाट्सएप मैसेज भेज रहा हूँ।" })
+        return ExecutionResult(dynamicSay.ifBlank { "$displayName को व्हाट्सएप मैसेज भेज रहा हूँ।" })
     }
 
     private fun handleWhatsAppShareDownload(
@@ -1518,9 +1598,9 @@ object IntentActionRouter {
         }
         return ExecutionResult(
             reply = if (parsed.recipientHint.isNotBlank()) {
-                "जी $title, डाउनलोड फ़ाइल निकालकर ${parsed.recipientHint} के लिए WhatsApp पर तैयार कर रहा हूँ..."
+                "डाउनलोड फ़ाइल निकालकर ${parsed.recipientHint} के लिए WhatsApp पर तैयार कर रहा हूँ।"
             } else {
-                "जी $title, डाउनलोड फ़ाइल निकालकर WhatsApp पर तैयार कर रहा हूँ..."
+                "डाउनलोड फ़ाइल निकालकर WhatsApp पर तैयार कर रहा हूँ।"
             },
             awaitingAsyncReply = true,
         )
@@ -1661,7 +1741,7 @@ object IntentActionRouter {
                 if (onFallbackToTaskLoop != null && userPrompt.isNotBlank()) {
                     onFallbackToTaskLoop(userPrompt)
                     ExecutionResult(
-                        reply = "स्क्रीन देख रहा हूँ $title...",
+                        reply = "$title, आगे बढ़ रहा हूँ...",
                         awaitingAsyncReply = true,
                     )
                 } else {
@@ -2423,18 +2503,10 @@ object IntentActionRouter {
                 return defaultReply.ifBlank { "जी $title, $rawTarget को कॉल लगा रहा हूँ।" }
             }
         }
-
-        val dialIntent = Intent(Intent.ACTION_DIAL, telUri).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        return if (tryStartActivity(context, dialIntent)) {
-            if (hasCallPerm) {
-                "$title, $rawTarget के लिए डायलर खोल दिया है।"
-            } else {
-                "$title, कॉल अनुमति नहीं थी इसलिए $rawTarget का नंबर डायलर में खोल दिया है।"
-            }
+        return if (!hasCallPerm) {
+            "$title, सीधे कॉल करने के लिए Settings से Phone Call (CALL_PHONE) अनुमति चालू करें।"
         } else {
-            "$title, इस डिवाइस पर कॉल ऐप उपलब्ध नहीं है।"
+            "$title, $rawTarget को सीधे कॉल शुरू नहीं हो सकी। कृपया SIM या कॉल अनुमति जांचें।"
         }
     }
 

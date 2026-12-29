@@ -74,6 +74,8 @@ class DakshTaskLoop(
     private val callButtonClickedThisTask = AtomicBoolean(false)
     @Volatile
     private var currentCallContactHint: String = ""
+    @Volatile
+    private var activeTaskKey: String = ""
     private var consecutiveNoChangeCount: Int = 0
     @Volatile
     private var searchSubmittedThisTask: Boolean = false
@@ -133,6 +135,7 @@ class DakshTaskLoop(
         startTimelineAtStep: Int = 1,
         lockedActionType: String = ActiveSessionContext.ACTION_LOCK_NONE,
         reasonOpened: String = "",
+        taskKey: String = "",
         onHudUpdate: (String) -> Unit,
         onNeedUserInput: ((question: String) -> Unit)? = null,
         onTaskFinished: ((completedCleanly: Boolean) -> Unit)? = null,
@@ -140,7 +143,13 @@ class DakshTaskLoop(
         val cleanedGoal = goal.trim()
         if (cleanedGoal.isEmpty()) return
 
+        val normalizedKey = taskKey.trim()
+        if (normalizedKey.isNotEmpty() && !activeTaskKeys.add(normalizedKey)) {
+            return
+        }
+
         stopTask()
+        activeTaskKey = normalizedKey
         isTaskCancelled = false
         isCancelled.set(false)
         activeInstances.add(this)
@@ -205,6 +214,11 @@ class DakshTaskLoop(
                 )
             } finally {
                 activeInstances.remove(this@DakshTaskLoop)
+                val keyToRelease = activeTaskKey
+                if (keyToRelease.isNotEmpty()) {
+                    activeTaskKeys.remove(keyToRelease)
+                    activeTaskKey = ""
+                }
                 if (completedCleanlyThisRun) {
                     ActiveSessionContext.clearTaskProgressKeepFollowUp()
                 } else {
@@ -220,6 +234,11 @@ class DakshTaskLoop(
     fun stopTask() {
         isCancelled.set(true)
         activeInstances.remove(this)
+        val keyToRelease = activeTaskKey
+        if (keyToRelease.isNotEmpty()) {
+            activeTaskKeys.remove(keyToRelease)
+            activeTaskKey = ""
+        }
         isPausedForSteer.set(false)
         pendingSteeringInstructions.clear()
         pendingUserInputDeferred?.cancel()
@@ -281,6 +300,9 @@ class DakshTaskLoop(
         var homeRecoveryAttempts: Int = 0
         var lastCopiedText: String = ""
         var lastClickOrTypeFailed: Boolean = false
+        val loopStartMs: Long = System.currentTimeMillis()
+        var totalRetryCount: Int = 0
+        var verifiedProgressCount: Int = 0
     }
 
     private sealed class BrainStepResult {
@@ -370,6 +392,7 @@ class DakshTaskLoop(
                     displayApp = displayApp,
                     title = title,
                     initialPersona = initialPersona,
+                    lockedActionType = state.lockedActionType,
                     activeGoal = state.activeGoal,
                     nextTimelineStepStart = state.nextTimelineStep,
                     history = history,
@@ -386,7 +409,7 @@ class DakshTaskLoop(
                     AgentTimelineStore.upsertStep(introStep, AgentStepStatus.COMPLETED, "Flash-3.5", initialDynamicSay)
                 }
                 postHud(onHudUpdate, initialDynamicSay)
-                emitLiveStage("INIT", "स्क्रीन देख रहा हूँ...", "स्क्रीन देख रहा हूँ")
+                emitLiveStage("INIT", "अगला कदम तय कर रहा हूँ...", null)
             }
 
             val initialService = DakshAccessibilityService.instance
@@ -429,6 +452,33 @@ class DakshTaskLoop(
                     markStopped(taskId, step - 1, "Cancelled")
                     return
                 }
+                if (System.currentTimeMillis() - state.loopStartMs >= MAX_LOOP_DURATION_MS ||
+                    state.totalRetryCount >= MAX_RETRY_ATTEMPTS
+                ) {
+                    val livePkg = DakshAccessibilityService.instance?.getForegroundPackage().orEmpty()
+                        .ifBlank { state.currentFgPkg }
+                    val capMsg = ScreenHelper.buildExactStopMessageHi(
+                        userTitle = title,
+                        currentPackage = livePkg,
+                        expectedApp = displayApp,
+                        lastFailedAction = state.lastFailedTargetLabel,
+                        lastErrorNote = state.lastErrorNote,
+                        isMaxSteps = true,
+                    )
+                    stopLoopWithCleanSpeech(
+                        taskId = taskId,
+                        step = step - 1,
+                        reason = "Stopped: loop timeout or retry cap reached",
+                        spokenMsg = capMsg,
+                        reportToAgentTimeline = reportToAgentTimeline,
+                        timelineStepNo = state.nextTimelineStep,
+                        stepBadge = state.lastModelTag.ifBlank { "Flash-3.5" },
+                        timelineFinalMsg = capMsg,
+                        onHudUpdate = onHudUpdate,
+                        onTaskFinished = onTaskFinished,
+                    )
+                    return
+                }
                 currentStepNumber = step
                 val timelineStepNo = state.nextTimelineStep
                 voice.stopListening()
@@ -455,7 +505,7 @@ class DakshTaskLoop(
                         stepNumber = timelineStepNo,
                         status = AgentStepStatus.RUNNING,
                         modelBadge = expectedBadge,
-                        narration = "स्क्रीन पढ़कर अगला कदम तय कर रहा हूँ...",
+                        narration = "अगला कदम तय कर रहा हूँ...",
                     )
                 }
 
@@ -491,6 +541,22 @@ class DakshTaskLoop(
                 state.currentFgPkg = fgPkg
                 ActiveSessionContext.updateAppOrSite(appOrSite = fgPkg)
                 ActiveSessionContext.updateScreenSummary(screenDump.lineSequence().take(4).joinToString(" | "))
+
+                detectNonAutomatablePortalReasonHi(fgPkg, screenDump, state.activeGoal)?.let { portalMsg ->
+                    stopLoopWithCleanSpeech(
+                        taskId = taskId,
+                        step = step,
+                        reason = "Stopped: manual portal/OTP/captcha detected",
+                        spokenMsg = portalMsg,
+                        reportToAgentTimeline = reportToAgentTimeline,
+                        timelineStepNo = timelineStepNo,
+                        stepBadge = expectedBadge,
+                        timelineFinalMsg = portalMsg,
+                        onHudUpdate = onHudUpdate,
+                        onTaskFinished = onTaskFinished,
+                    )
+                    return
+                }
 
                 if (initialTargetApp.isNotBlank() &&
                     ScreenHelper.isLauncherPackage(fgPkg) &&
@@ -684,6 +750,7 @@ class DakshTaskLoop(
                 if (verifyExec.actionVerifyMode && (!verifyExec.actionSucceeded || !verifyOutcome.verifiedChanged)) {
                     state.lastClickOrTypeFailed = true
                     state.sameScreenFailCount += 1
+                    state.totalRetryCount += 1
                     shouldAdvanceTimelineStep = false
                     if (state.lastFailedTargetLabel.isBlank()) {
                         state.lastFailedTargetLabel = decision.target.ifBlank { decision.text }.ifBlank { decision.action }
@@ -692,12 +759,18 @@ class DakshTaskLoop(
                         state.lastErrorNote = "FAILED: ${decision.action.uppercase()} '${decision.target}' did NOT change the screen (${ScreenHelper.friendlyScreenNameHi(verifyOutcome.afterPkg)}). DO NOT REPEAT it."
                     }
                 } else if (verifyExec.actionSucceeded) {
+                    if (verifyOutcome.verifiedChanged) {
+                        state.verifiedProgressCount += 1
+                    }
                     if (reportToAgentTimeline) {
                         AgentTimelineStore.upsertStep(timelineStepNo, AgentStepStatus.COMPLETED, stepBadge, hudSay)
                     }
                 }
 
-                if (state.sameActionFailCount >= MAX_SAME_ACTION_FAILURES || consecutiveNoChangeCount >= MAX_CONSECUTIVE_NO_CHANGE) {
+                if (state.sameActionFailCount >= MAX_SAME_ACTION_FAILURES ||
+                    consecutiveNoChangeCount >= MAX_CONSECUTIVE_NO_CHANGE ||
+                    state.totalRetryCount >= MAX_RETRY_ATTEMPTS
+                ) {
                     val exactStop = ScreenHelper.buildExactStopMessageHi(
                         userTitle = title,
                         currentPackage = verifyOutcome.afterPkg.ifBlank { state.currentFgPkg },
@@ -780,7 +853,7 @@ class DakshTaskLoop(
             emitLiveStage("SEARCH", "सर्च कर रहा हूँ...", "सर्च कर रहा हूँ")
             val searchOk = performInAppSearchAwait(initialService, cleanedInline)
             if (searchOk) {
-                emitLiveStage("WAIT_LOAD", "लोड होने का इंतज़ार है...", null)
+                emitLiveStage("WAIT_LOAD", "सर्च खुल रहा है...", null)
                 delay(initialPersona.appLaunchSettleMs.coerceAtLeast(ScreenHelper.POST_ACTION_VERIFY_WAIT_MS))
                 val postSvc = DakshAccessibilityService.instance
                 val postFg = postSvc?.getForegroundPackage().orEmpty()
@@ -921,12 +994,12 @@ class DakshTaskLoop(
             isAccessibilityStuck = isAccessibilityStuck,
         )
         if (needVisionFallback) {
-            emitLiveStage("VISION", "स्क्रीन देख रहा हूँ...", "स्क्रीन देख रहा हूँ")
+            emitLiveStage("VISION", "पेज चेक कर रहा हूँ...", null)
         } else {
             emitLiveStage(
                 stageKey = "READ_UI",
-                pillText = "स्क्रीन देख रहा हूँ...",
-                voiceCue = if (step == 1) "स्क्रीन देख रहा हूँ" else null,
+                pillText = "अगला कदम तय कर रहा हूँ...",
+                voiceCue = null,
             )
         }
         val fallbackJpeg = if (needVisionFallback) {
@@ -969,8 +1042,8 @@ class DakshTaskLoop(
             onModelUsed = { tag -> state.lastModelTag = tag },
             onStatus = { status ->
                 if (status == GeminiBrainClient.STATUS_RETRYING) {
-                    state.onHudUpdate("नेट धीमा है, फिर से प्रयास...")
-                    emitLiveStage("WAIT_LOAD", "लोड होने का इंतज़ार है...", "इंतज़ार कर रहा हूँ")
+                    state.onHudUpdate("नेट थोड़ा धीमा है, फिर से कोशिश कर रहा हूँ...")
+                    emitLiveStage("WAIT_LOAD", "फिर से कोशिश कर रहा हूँ...", null)
                 }
             },
             onResult = { raw ->
@@ -992,29 +1065,41 @@ class DakshTaskLoop(
 
         state.consecutiveFailures += 1
         state.sameScreenFailCount += 1
+        state.totalRetryCount += 1
         state.lastClickOrTypeFailed = true
         state.taskEscalationLevel = (state.taskEscalationLevel + 1).coerceAtMost(2)
         state.lastErrorNote = "Previous model response was empty or invalid JSON."
         updateMemory(state.taskId, step, formatWithModelTag("Invalid step JSON (retry)", state.lastModelTag), TaskMemoryStore.STATUS_THINKING)
-        emitLiveStage("WAIT_LOAD", "लोड होने का इंतज़ार है...", null)
+        emitLiveStage("WAIT_LOAD", "फिर से कोशिश कर रहा हूँ...", null)
         if (state.reportToAgentTimeline) {
             AgentTimelineStore.upsertStep(
                 stepNumber = timelineStepNo,
                 status = AgentStepStatus.RUNNING,
                 modelBadge = badgeForEscalation(state.taskEscalationLevel),
-                narration = "जवाब साफ़ नहीं मिला, बेहतर मॉडल से दोबारा कोशिश कर रहा हूँ...",
+                narration = "जवाब साफ़ नहीं मिला, फिर से कोशिश कर रहा हूँ...",
             )
         }
-        if (state.consecutiveFailures >= MAX_SAME_ACTION_FAILURES) {
+        if (state.consecutiveFailures >= MAX_SAME_ACTION_FAILURES ||
+            state.totalRetryCount >= MAX_RETRY_ATTEMPTS ||
+            System.currentTimeMillis() - state.loopStartMs >= MAX_LOOP_DURATION_MS
+        ) {
+            val stopMsg = ScreenHelper.buildExactStopMessageHi(
+                userTitle = state.title,
+                currentPackage = state.currentFgPkg.ifBlank { service.getForegroundPackage() },
+                expectedApp = state.displayApp,
+                lastFailedAction = state.lastFailedTargetLabel,
+                lastErrorNote = state.lastErrorNote,
+                isMaxSteps = true,
+            )
             stopLoopWithCleanSpeech(
                 taskId = state.taskId,
                 step = step,
                 reason = formatWithModelTag("Failed after retries", state.lastModelTag),
-                spokenMsg = "${state.title}, आगे का कदम तय नहीं हो सका। कृपया दोबारा कोशिश करें।",
+                spokenMsg = stopMsg,
                 reportToAgentTimeline = state.reportToAgentTimeline,
                 timelineStepNo = timelineStepNo,
                 stepBadge = stepBadge,
-                timelineFinalMsg = null,
+                timelineFinalMsg = stopMsg,
                 onHudUpdate = state.onHudUpdate,
                 onTaskFinished = state.onTaskFinished,
             )
@@ -1064,7 +1149,14 @@ class DakshTaskLoop(
                     return StepExecResult.ContinueLoop
                 }
                 val liveFgNow = DakshAccessibilityService.instance?.getForegroundPackage().orEmpty().ifBlank { state.currentFgPkg }
-                val invalidDoneOnLauncherOrFailure = consecutiveNoChangeCount > 0 ||
+                val hasVerifiedProgress = state.verifiedProgressCount > 0 ||
+                    searchSubmittedThisTask ||
+                    callButtonClickedThisTask.get() ||
+                    (state.initialTargetApp.isNotBlank() &&
+                        !ScreenHelper.isLauncherPackage(liveFgNow) &&
+                        liveFgNow != appContext.packageName)
+                val invalidDoneOnLauncherOrFailure = !hasVerifiedProgress ||
+                    consecutiveNoChangeCount > 0 ||
                     state.lastClickOrTypeFailed ||
                     (state.initialTargetApp.isNotBlank() &&
                         (ScreenHelper.isLauncherPackage(liveFgNow) || liveFgNow == appContext.packageName))
@@ -1090,7 +1182,7 @@ class DakshTaskLoop(
                     )
                     return StepExecResult.StopLoop
                 }
-                val doneSummary = decision.say.ifBlank { "काम पूरा हो गया, ${state.title}!" }
+                val doneSummary = decision.say.ifBlank { "${ScreenHelper.friendlyScreenNameHi(liveFgNow)} पर काम पूरा हो गया।" }
                 completedCleanlyThisRun = true
                 if (liveFgNow.isNotBlank() &&
                     !ScreenHelper.isLauncherPackage(liveFgNow) &&
@@ -1201,7 +1293,7 @@ class DakshTaskLoop(
                         actionSucceeded = false
                         recordUiActionFailure(actionSig, decision.target.ifBlank { decision.text }, res.errorNote, state)
                         shouldAdvanceTimelineStep = false
-                        emitLiveStage("WAIT_LOAD", "स्क्रीन देख रहा हूँ...", null)
+                        emitLiveStage("WAIT_LOAD", "विकल्प देख रहा हूँ...", null)
                         attemptAlternateRecovery(service, state.sameActionFailCount, state.initialTargetApp, allowDownScroll = true)
                     }
                     is UiActionOutcome.BlockedResumed -> {
@@ -1277,7 +1369,7 @@ class DakshTaskLoop(
                         actionSucceeded = false
                         recordUiActionFailure(actionSig, decision.target.ifBlank { decision.text }, res.errorNote, state)
                         shouldAdvanceTimelineStep = false
-                        emitLiveStage("WAIT_LOAD", "स्क्रीन देख रहा हूँ...", null)
+                        emitLiveStage("WAIT_LOAD", "विकल्प देख रहा हूँ...", null)
                         attemptAlternateRecovery(service, state.sameActionFailCount, state.initialTargetApp, allowDownScroll = false)
                     }
                     is UiActionOutcome.BlockedResumed -> {
@@ -1450,7 +1542,7 @@ class DakshTaskLoop(
 
             ACTION_WAIT -> {
                 actionVerifyMode = false
-                emitLiveStage("WAIT_LOAD", "लोड होने का इंतज़ार है...", "इंतज़ार कर रहा हूँ")
+                emitLiveStage("WAIT_LOAD", "आगे बढ़ रहा हूँ...", null)
                 delay(WAIT_ACTION_DELAY_MS)
                 updateMemory(state.taskId, step, "WAIT", TaskMemoryStore.STATUS_ACTING)
             }
@@ -1470,6 +1562,7 @@ class DakshTaskLoop(
     ) {
         state.consecutiveFailures += 1
         state.sameScreenFailCount += 1
+        state.totalRetryCount += 1
         state.lastClickOrTypeFailed = true
         state.lastFailedTargetLabel = targetLabel
         state.taskEscalationLevel = (state.taskEscalationLevel + 1).coerceAtMost(2)
@@ -1495,10 +1588,14 @@ class DakshTaskLoop(
         state.lastErrorNote = errorNote
         state.sameActionFailCount += 1
         state.consecutiveFailures += 1
+        state.totalRetryCount += 1
         consecutiveNoChangeCount += 1
         state.lastClickOrTypeFailed = true
         state.lastFailedTargetLabel = targetLabel
-        if (state.sameActionFailCount >= MAX_SAME_ACTION_FAILURES || consecutiveNoChangeCount >= MAX_CONSECUTIVE_NO_CHANGE) {
+        if (state.sameActionFailCount >= MAX_SAME_ACTION_FAILURES ||
+            consecutiveNoChangeCount >= MAX_CONSECUTIVE_NO_CHANGE ||
+            state.totalRetryCount >= MAX_RETRY_ATTEMPTS
+        ) {
             val exactStop = ScreenHelper.buildExactStopMessageHi(
                 userTitle = state.title,
                 currentPackage = state.currentFgPkg.ifBlank { service.getForegroundPackage() },
@@ -1535,6 +1632,7 @@ class DakshTaskLoop(
         displayApp: String,
         title: String,
         initialPersona: PersonaConfig,
+        lockedActionType: String = ActiveSessionContext.ACTION_LOCK_NONE,
         activeGoal: String,
         nextTimelineStepStart: Int,
         history: MutableList<String>,
@@ -1571,7 +1669,7 @@ class DakshTaskLoop(
                 ),
                 userPrompt = goal,
             )
-            emitLiveStage("WAIT_LOAD", "लोड होने का इंतज़ार है...", null)
+            emitLiveStage("WAIT_LOAD", "पेज खुल रहा है...", null)
             delay(ScreenHelper.POST_ACTION_VERIFY_WAIT_MS)
             val launchService = DakshAccessibilityService.instance
             if (launchService != null) {
@@ -1633,7 +1731,7 @@ class DakshTaskLoop(
                 delay(350L)
             }
         } else {
-            val preNarration = initialDynamicSay.ifBlank { "जी $title, $displayApp खोल रहा हूँ..." }
+            val preNarration = initialDynamicSay.ifBlank { "$displayApp खोल रहा हूँ..." }
             if (reportToAgentTimeline) {
                 AgentTimelineStore.upsertStep(openStepNo, AgentStepStatus.RUNNING, "Flash-3.5", preNarration)
             }
@@ -1648,6 +1746,22 @@ class DakshTaskLoop(
             val launchResult = if (isExplicitPlayStoreTarget && goal.isNotBlank()) {
                 val cleanPlayQuery = LocalCommandParser.stripPlayStoreNoiseWords(goal).ifBlank { normalizedInitApp }
                 IntentActionRouter.openPlayStoreSearch(appContext, cleanPlayQuery)
+            } else if (
+                lockedActionType == ActiveSessionContext.ACTION_LOCK_VIDEO_CALL &&
+                (normalizedInitApp.contains("whatsapp", ignoreCase = true) ||
+                    normalizedInitApp.equals("com.whatsapp", ignoreCase = true) ||
+                    normalizedInitApp.equals("com.whatsapp.w4b", ignoreCase = true)) &&
+                currentCallContactHint.isNotBlank()
+            ) {
+                val waDirect = IntentActionRouter.openWhatsAppChatDirect(appContext, currentCallContactHint)
+                IntentActionRouter.AppLaunchResult(
+                    reply = waDirect.replyHi,
+                    openedInstalledApp = waDirect.opened,
+                    openedPlayStoreSearch = false,
+                    blockedSensitive = false,
+                    targetName = waDirect.displayName.ifBlank { displayApp },
+                    packageName = waDirect.packageName,
+                )
             } else {
                 IntentActionRouter.launchAppOrPlayStore(appContext, initialTargetApp)
             }
@@ -1681,7 +1795,7 @@ class DakshTaskLoop(
                 return null
             }
 
-            emitLiveStage("WAIT_LOAD", "लोड होने का इंतज़ार है...", null)
+            emitLiveStage("WAIT_LOAD", "$targetLabel खुल रहा है...", null)
             delay(ScreenHelper.POST_ACTION_VERIFY_WAIT_MS)
             val appService = DakshAccessibilityService.instance
             if (appService != null) {
@@ -1745,9 +1859,9 @@ class DakshTaskLoop(
                 launchMsg
             } else {
                 if (!inlineQuery.isNullOrBlank()) {
-                    "$targetLabel खुल गया है, $title। अब $inlineQuery सर्च कर रहा हूँ।"
+                    "$targetLabel खुल गया है। अब $inlineQuery सर्च कर रहा हूँ।"
                 } else {
-                    "$targetLabel खुल गया है, $title। अब स्क्रीन देख रहा हूँ।"
+                    "$targetLabel खुल गया है।"
                 }
             }
             val openMemoryLog = if (launchResult.openedPlayStoreSearch) {
@@ -2885,13 +2999,11 @@ class DakshTaskLoop(
 
     private fun pickLivelyChatter(step: Int, hasFallbackImage: Boolean, title: String): String {
         if (hasFallbackImage) {
-            return "स्क्रीन पर बटन कम दिख रहे हैं $title, एक नज़र फ़ोटो से देख रहा हूँ!"
+            return "पेज का लेआउट चेक कर रहा हूँ।"
         }
         val lines = listOf(
-            "बस एक सेकंड $title, स्क्रीन देख रहा हूँ...",
-            "मज़ेदार काम है $title, अगला कदम चल रहा हूँ!",
-            "फ़ास्ट स्पीड में काम चालू है $title...",
-            "मैं देख रहा हूँ $title, बस होने ही वाला है!",
+            "अगला स्टेप कर रहा हूँ...",
+            "काम आगे बढ़ा रहा हूँ...",
         )
         return lines[(step - 1).coerceAtLeast(0) % lines.size]
     }
@@ -3260,11 +3372,50 @@ class DakshTaskLoop(
         val say: String,
     )
 
+    private fun detectNonAutomatablePortalReasonHi(
+        fgPkg: String,
+        screenDump: String,
+        goal: String,
+    ): String? {
+        val combined = "${fgPkg.lowercase()} ${screenDump.lowercase()}"
+        val goalLower = goal.lowercase()
+        return when {
+            combined.contains("captcha") ||
+                combined.contains("not a robot") ||
+                combined.contains("verify you are human") ||
+                combined.contains("security code") ->
+                "स्क्रीन पर Captcha या मानव-सत्यापन दिख रहा है — इसे आप खुद भरकर आगे बढ़ें।"
+            combined.contains("enter otp") ||
+                combined.contains("one time password") ||
+                combined.contains("enter verification code") ||
+                combined.contains("ओटीपी दर्ज") ->
+                "यहाँ OTP डालना ज़रूरी है — सुरक्षा के लिए आप खुद OTP दर्ज कर दें।"
+            combined.contains("enter password") ||
+                combined.contains("sign in to continue") ||
+                combined.contains("लॉगिन करें") ->
+                "यहाँ लॉगिन या पासवर्ड डालना ज़रूरी है — आप खुद साइन-इन कर दें।"
+            combined.contains(".gov.in") ||
+                combined.contains("digilocker") ||
+                combined.contains("parivahan") ||
+                combined.contains("uidai") ||
+                combined.contains("aadhaar") ||
+                combined.contains("incometax") ||
+                combined.contains("irctc") ||
+                goalLower.contains("aadhaar") ||
+                goalLower.contains("digilocker") ||
+                goalLower.contains("parivahan") ->
+                "यह सरकारी या वेरिफिकेशन पोर्टल है जिसमें मैन्युअल एंट्री लगती है — कृपया ज़रूरी जानकारी खुद भरें।"
+            else -> null
+        }
+    }
+
     companion object {
         private const val PLAY_STORE_PACKAGE = "com.android.vending"
         private const val MAX_STEPS = ScreenHelper.DEFAULT_MAX_STEPS
-        private const val MAX_SAME_ACTION_FAILURES = 4
-        private const val MAX_CONSECUTIVE_NO_CHANGE = 4
+        private const val MAX_LOOP_DURATION_MS = 15_000L
+        private const val MAX_RETRY_ATTEMPTS = 3
+        private const val MAX_SAME_ACTION_FAILURES = 2
+        private const val MAX_CONSECUTIVE_NO_CHANGE = 2
         private const val SCREEN_POLL_INTERVAL_MS = ScreenHelper.SCREEN_CHANGE_POLL_MS
         private const val ADAPTIVE_CLICK_MAX_WAIT_MS = ScreenHelper.SCREEN_CHANGE_MAX_WAIT_MS
         private const val ADAPTIVE_LAUNCH_MAX_WAIT_MS = 4500L
@@ -3279,6 +3430,7 @@ class DakshTaskLoop(
         var isTaskCancelled: Boolean = false
 
         private val activeInstances = ConcurrentHashMap.newKeySet<DakshTaskLoop>()
+        private val activeTaskKeys = ConcurrentHashMap.newKeySet<String>()
         private val killListeners = CopyOnWriteArraySet<() -> Unit>()
 
         fun registerKillListener(listener: () -> Unit) {
@@ -3296,6 +3448,7 @@ class DakshTaskLoop(
             activeInstances.toList().forEach { loop ->
                 runCatching { loop.stopTask() }
             }
+            activeTaskKeys.clear()
             DakshAccessibilityService.instance?.cancelPendingActions()
             ActiveSessionContext.clear()
             com.daksh.assistant.actions.PendingTaskManager.clear()

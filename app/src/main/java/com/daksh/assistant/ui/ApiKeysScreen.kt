@@ -399,6 +399,7 @@ private fun ApiKeyCard(
         ApiProvider.GEMINI -> EmeraldPrimary
         ApiProvider.GROQ -> NeonMint
         ApiProvider.FIREWORKS -> SignalAmber
+        ApiProvider.ELEVENLABS -> com.daksh.assistant.ui.theme.TealCyan
     }
     val statusColor = when {
         !entry.isEnabled -> TextMuted

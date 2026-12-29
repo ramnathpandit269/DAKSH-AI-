@@ -1845,6 +1845,17 @@ class FloatingDakshService : Service() {
 
                         when (decision.intent) {
                             "whatsapp_send" -> {
+                                if (LocalCommandParser.isStudyOrKnowledgeQuery(transcript) ||
+                                    SmartModelRouter.isCasualGreeting(transcript)
+                                ) {
+                                    PendingTaskManager.clear()
+                                    streamOverlayDetailedChat(
+                                        transcript = transcript,
+                                        screenHint = screenHint,
+                                        preloadedHistory = recentHistory,
+                                    )
+                                    return@launch
+                                }
                                 if (!isToolEnabled(DakshTool.WHATSAPP_TOOLS)) {
                                     replyToolDisabledOverlay(DakshTool.WHATSAPP_TOOLS)
                                     return@launch
@@ -1873,6 +1884,17 @@ class FloatingDakshService : Service() {
                             }
 
                             "provide_number" -> {
+                                if (LocalCommandParser.isStudyOrKnowledgeQuery(transcript) ||
+                                    SmartModelRouter.isCasualGreeting(transcript)
+                                ) {
+                                    PendingTaskManager.clear()
+                                    streamOverlayDetailedChat(
+                                        transcript = transcript,
+                                        screenHint = screenHint,
+                                        preloadedHistory = recentHistory,
+                                    )
+                                    return@launch
+                                }
                                 val pending = PendingTaskManager.getActive()
                                 if (pending != null && !isToolEnabled(DakshTool.WHATSAPP_TOOLS)) {
                                     replyToolDisabledOverlay(DakshTool.WHATSAPP_TOOLS)

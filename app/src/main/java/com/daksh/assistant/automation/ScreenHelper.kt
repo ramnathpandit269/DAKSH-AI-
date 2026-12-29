@@ -15,7 +15,7 @@ object ScreenHelper {
 
     const val DEFAULT_MAX_NODES = 65
     const val DEFAULT_MAX_REPEATS = 2
-    const val DEFAULT_MAX_STEPS = 6
+    const val DEFAULT_MAX_STEPS = 5
     const val DUPLICATE_ACTION_WINDOW_MS = 3_000L
     const val SCREEN_CHANGE_MAX_WAIT_MS = 1_500L
     const val SCREEN_CHANGE_POLL_MS = 250L
@@ -67,23 +67,23 @@ object ScreenHelper {
         val cleanFailed = lastFailedAction.trim().take(48)
 
         if (isLauncherPackage(currentPackage) && cleanExpected.isNotEmpty()) {
-            return "जी $safeTitle, अभी फ़ोन की Home Screen खुली है — $cleanExpected ऐप खुल नहीं पाया।"
+            return "अभी फ़ोन की Home Screen खुली है — $cleanExpected ऐप अपने आप नहीं खुल पाया, आप उसे टैप करके खोल दें।"
         }
         val missingHint = lastErrorNote.contains("not found", ignoreCase = true) ||
             lastErrorNote.contains("मिला नहीं", ignoreCase = true)
         if (cleanFailed.isNotEmpty() && missingHint) {
-            return "जी $safeTitle, अभी $screenLabel स्क्रीन खुली है, लेकिन '$cleanFailed' स्क्रीन पर नहीं मिला।"
+            return "अभी $screenLabel स्क्रीन खुली है, लेकिन '$cleanFailed' बटन स्क्रीन पर नहीं मिला — इसे आप खुद टैप कर दें।"
         }
         if (cleanFailed.isNotEmpty()) {
-            return "जी $safeTitle, अभी $screenLabel स्क्रीन खुली है, लेकिन '$cleanFailed' पर काम करने के बाद भी स्क्रीन आगे नहीं बढ़ी।"
+            return "अभी $screenLabel स्क्रीन खुली है, लेकिन '$cleanFailed' पर क्लिक करने के बाद भी स्क्रीन आगे नहीं बढ़ी।"
         }
         if (missingHint) {
-            return "जी $safeTitle, अभी $screenLabel स्क्रीन खुली है, लेकिन ज़रूरी बटन या सर्च बॉक्स स्क्रीन पर नहीं मिला।"
+            return "अभी $screenLabel स्क्रीन खुली है, लेकिन ज़रूरी बटन या बॉक्स नहीं मिला — इसे आप खुद चुन लें।"
         }
         if (isMaxSteps) {
-            return "जी $safeTitle, अभी $screenLabel स्क्रीन खुली है — तय स्टेप्स में यह काम पूरा नहीं हो पाया।"
+            return "अभी $screenLabel स्क्रीन खुली है — तय कोशिशों में काम पूरा नहीं हो सका, बाकी हिस्सा आप खुद टैप कर दें।"
         }
-        return "जी $safeTitle, अभी $screenLabel स्क्रीन खुली है, लेकिन 2 कोशिशों के बाद भी स्क्रीन आगे नहीं बढ़ी।"
+        return "अभी $screenLabel स्क्रीन खुली है — स्क्रीन आगे नहीं बढ़ रही, कृपया अगला स्टेप खुद टैप कर दें।"
     }
 
     data class UiElement(

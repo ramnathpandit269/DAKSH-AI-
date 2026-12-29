@@ -8,12 +8,16 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-enum class ScheduledActionType(val labelHi: String, val buttonLabelHi: String) {
-    YOUTUBE_PLAY("YouTube प्ले", "YouTube पर चलाएं"),
-    CALL_CONTACT("कॉल", "कॉल करें"),
-    WHATSAPP_VIDEO_CALL("WhatsApp वीडियो कॉल", "WhatsApp खोलें"),
-    WHATSAPP_MESSAGE_REMINDER("WhatsApp मैसेज", "WhatsApp में खोलें"),
-    REMINDER("रिमाइंडर", "Daksh खोलें"),
+enum class ScheduledActionType(
+    val labelHi: String,
+    val buttonLabelHi: String,
+    val actionTypeCode: String,
+) {
+    YOUTUBE_PLAY("YouTube प्ले", "YouTube पर चलाएं", "YOUTUBE_PLAY"),
+    CALL_CONTACT("कॉल", "कॉल करें", "PHONE_CALL"),
+    WHATSAPP_VIDEO_CALL("WhatsApp वीडियो कॉल", "WhatsApp वीडियो कॉल", "WHATSAPP_VIDEO_CALL"),
+    WHATSAPP_MESSAGE_REMINDER("WhatsApp मैसेज", "WhatsApp मैसेज", "SEND_MESSAGE"),
+    REMINDER("रिमाइंडर", "Daksh खोलें", "REMINDER"),
 }
 
 data class ScheduledAction(
@@ -27,6 +31,8 @@ data class ScheduledAction(
     val createdAtMillis: Long,
     val contactName: String = "",
     val messageBody: String = "",
+    val retryCount: Int = 0,
+    val taskLockId: String = "",
 )
 
 /**
@@ -37,7 +43,7 @@ data class ScheduledAction(
 object ScheduledActionStore {
 
     private const val DB_NAME = "daksh_scheduled_actions.db"
-    private const val DB_VERSION = 2
+    private const val DB_VERSION = 3
     private const val TABLE = "scheduled_actions"
 
     private const val COL_ID = "id"
@@ -50,10 +56,15 @@ object ScheduledActionStore {
     private const val COL_CREATED_AT = "created_at_ms"
     private const val COL_CONTACT_NAME = "contact_name"
     private const val COL_MESSAGE_BODY = "message_body"
+    private const val COL_RETRY_COUNT = "retry_count"
+    private const val COL_TASK_LOCK_ID = "task_lock_id"
 
     const val STATUS_PENDING = "PENDING"
     const val STATUS_FIRED = "FIRED"
+    const val STATUS_EXECUTING = "EXECUTING"
+    const val STATUS_COMPLETED = "COMPLETED"
     const val STATUS_CANCELLED = "CANCELLED"
+    const val MAX_RETRIES = 3
 
     private val _pendingActionsFlow = MutableStateFlow<List<ScheduledAction>>(emptyList())
     val pendingActionsFlow: StateFlow<List<ScheduledAction>> = _pendingActionsFlow.asStateFlow()
@@ -82,7 +93,9 @@ object ScheduledActionStore {
                     $COL_STATUS TEXT NOT NULL,
                     $COL_CREATED_AT INTEGER NOT NULL,
                     $COL_CONTACT_NAME TEXT NOT NULL DEFAULT '',
-                    $COL_MESSAGE_BODY TEXT NOT NULL DEFAULT ''
+                    $COL_MESSAGE_BODY TEXT NOT NULL DEFAULT '',
+                    $COL_RETRY_COUNT INTEGER NOT NULL DEFAULT 0,
+                    $COL_TASK_LOCK_ID TEXT NOT NULL DEFAULT ''
                 )
                 """.trimIndent(),
             )
@@ -99,6 +112,14 @@ object ScheduledActionStore {
                     db.execSQL("ALTER TABLE $TABLE ADD COLUMN $COL_MESSAGE_BODY TEXT NOT NULL DEFAULT ''")
                 }
             }
+            if (oldVersion < 3) {
+                runCatching {
+                    db.execSQL("ALTER TABLE $TABLE ADD COLUMN $COL_RETRY_COUNT INTEGER NOT NULL DEFAULT 0")
+                }
+                runCatching {
+                    db.execSQL("ALTER TABLE $TABLE ADD COLUMN $COL_TASK_LOCK_ID TEXT NOT NULL DEFAULT ''")
+                }
+            }
         }
     }
 
@@ -111,8 +132,10 @@ object ScheduledActionStore {
         originalCommand: String,
         contactName: String = "",
         messageBody: String = "",
+        taskLockId: String = "",
     ): ScheduledAction {
         val now = System.currentTimeMillis()
+        val effectiveLockId = taskLockId.ifBlank { "sched_${type.actionTypeCode}_${now}" }
         val db = helper(context).writableDatabase
         val cv = ContentValues().apply {
             put(COL_TYPE, type.name)
@@ -124,6 +147,8 @@ object ScheduledActionStore {
             put(COL_CREATED_AT, now)
             put(COL_CONTACT_NAME, contactName)
             put(COL_MESSAGE_BODY, messageBody)
+            put(COL_RETRY_COUNT, 0)
+            put(COL_TASK_LOCK_ID, effectiveLockId)
         }
         val id = db.insert(TABLE, null, cv)
         val created = ScheduledAction(
@@ -137,6 +162,8 @@ object ScheduledActionStore {
             createdAtMillis = now,
             contactName = contactName,
             messageBody = messageBody,
+            retryCount = 0,
+            taskLockId = effectiveLockId,
         )
         refreshPendingFlowInternal(db)
         return created
@@ -149,6 +176,110 @@ object ScheduledActionStore {
             db.update(TABLE, cv, "$COL_ID = ?", arrayOf(id.toString()))
             refreshPendingFlowInternal(db)
         }
+    }
+
+    fun markStatusIfPending(context: Context, id: Long, newStatus: String): Boolean {
+        return runCatching {
+            val db = helper(context).writableDatabase
+            val cv = ContentValues().apply { put(COL_STATUS, newStatus) }
+            val updated = db.update(
+                TABLE,
+                cv,
+                "$COL_ID = ? AND $COL_STATUS = ?",
+                arrayOf(id.toString(), STATUS_PENDING),
+            )
+            if (updated > 0) {
+                refreshPendingFlowInternal(db)
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Atomically claims a PENDING task for execution/confirmation if retryCount < maxRetries.
+     * Prevents duplicate alarm triggers and infinite retry loops.
+     */
+    fun tryClaimForExecution(
+        context: Context,
+        id: Long,
+        maxRetries: Int = MAX_RETRIES,
+    ): Boolean {
+        return runCatching {
+            val db = helper(context).writableDatabase
+            var claimed = false
+            db.beginTransaction()
+            try {
+                db.query(
+                    TABLE,
+                    arrayOf(COL_STATUS, COL_RETRY_COUNT),
+                    "$COL_ID = ?",
+                    arrayOf(id.toString()),
+                    null,
+                    null,
+                    null,
+                    "1",
+                ).use { c ->
+                    if (c.moveToFirst()) {
+                        val status = c.getString(0)
+                        val retries = c.getInt(1)
+                        if (status == STATUS_PENDING && retries < maxRetries) {
+                            val cv = ContentValues().apply {
+                                put(COL_STATUS, STATUS_FIRED)
+                                put(COL_RETRY_COUNT, retries + 1)
+                            }
+                            claimed = db.update(
+                                TABLE,
+                                cv,
+                                "$COL_ID = ? AND $COL_STATUS = ?",
+                                arrayOf(id.toString(), STATUS_PENDING),
+                            ) > 0
+                        }
+                    }
+                }
+                if (claimed) {
+                    db.setTransactionSuccessful()
+                }
+            } finally {
+                db.endTransaction()
+            }
+            if (claimed) {
+                refreshPendingFlowInternal(db)
+            }
+            claimed
+        }.getOrDefault(false)
+    }
+
+    fun incrementRetryCount(context: Context, id: Long): Int {
+        return runCatching {
+            val db = helper(context).writableDatabase
+            var nextCount = 0
+            db.beginTransaction()
+            try {
+                db.query(
+                    TABLE,
+                    arrayOf(COL_RETRY_COUNT),
+                    "$COL_ID = ?",
+                    arrayOf(id.toString()),
+                    null,
+                    null,
+                    null,
+                    "1",
+                ).use { c ->
+                    if (c.moveToFirst()) {
+                        nextCount = c.getInt(0) + 1
+                    }
+                }
+                val cv = ContentValues().apply { put(COL_RETRY_COUNT, nextCount) }
+                db.update(TABLE, cv, "$COL_ID = ?", arrayOf(id.toString()))
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+            refreshPendingFlowInternal(db)
+            nextCount
+        }.getOrDefault(MAX_RETRIES)
     }
 
     fun deleteById(context: Context, id: Long) {
@@ -232,11 +363,16 @@ object ScheduledActionStore {
             .getOrDefault(ScheduledActionType.REMINDER)
         val contactIdx = c.getColumnIndex(COL_CONTACT_NAME)
         val messageIdx = c.getColumnIndex(COL_MESSAGE_BODY)
+        val retryIdx = c.getColumnIndex(COL_RETRY_COUNT)
+        val lockIdx = c.getColumnIndex(COL_TASK_LOCK_ID)
+        val id = c.getLong(c.getColumnIndexOrThrow(COL_ID))
         val target = c.getString(c.getColumnIndexOrThrow(COL_TARGET))
         val contactName = if (contactIdx >= 0) c.getString(contactIdx).orEmpty() else ""
         val messageBody = if (messageIdx >= 0) c.getString(messageIdx).orEmpty() else ""
+        val retryCount = if (retryIdx >= 0) c.getInt(retryIdx) else 0
+        val taskLockId = if (lockIdx >= 0) c.getString(lockIdx).orEmpty() else ""
         return ScheduledAction(
-            id = c.getLong(c.getColumnIndexOrThrow(COL_ID)),
+            id = id,
             type = parsedType,
             target = target,
             displayLabel = c.getString(c.getColumnIndexOrThrow(COL_LABEL)),
@@ -254,6 +390,8 @@ object ScheduledActionStore {
                 }
             },
             messageBody = messageBody,
+            retryCount = retryCount,
+            taskLockId = taskLockId.ifBlank { "sched_${parsedType.actionTypeCode}_$id" },
         )
     }
 }
