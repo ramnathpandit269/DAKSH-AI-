@@ -32,7 +32,7 @@ data class ElevenLabsVoiceOption(
 )
 
 sealed interface ElevenLabsSynthesisResult {
-    data class Success(val audioFile: File, val usedKeyLabel: String) : ElevenLabsSynthesisResult
+    data class Success(val audioFile: File, val usedKeyLabel: String? = null) : ElevenLabsSynthesisResult
     data class Failure(val httpCode: Int?, val detail: String) : ElevenLabsSynthesisResult
 }
 

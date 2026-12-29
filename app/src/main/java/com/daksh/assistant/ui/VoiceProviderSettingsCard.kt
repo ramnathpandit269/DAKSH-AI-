@@ -685,7 +685,7 @@ internal fun VoiceProviderSettingsPanel(
                                         when (res) {
                                             is ElevenLabsSynthesisResult.Success -> {
                                                 previewStatusSuccess = true
-                                                previewStatusText = "Playing ${item.displayName} via ElevenLabs (${res.usedKeyLabel})."
+                                                previewStatusText = "Playing ${item.displayName} via ElevenLabs."
                                                 previewPlayer.playFile(
                                                     file = res.audioFile,
                                                     onStarted = { playingPreviewKey = itemKey },
