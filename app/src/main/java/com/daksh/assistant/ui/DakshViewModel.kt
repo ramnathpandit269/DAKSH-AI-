@@ -23,6 +23,7 @@ import com.daksh.assistant.brain.GeminiBrainClient
 import com.daksh.assistant.brain.NetworkUtils
 import com.daksh.assistant.brain.SmartModelRouter
 import com.daksh.assistant.data.ApiKeyManager
+import com.daksh.assistant.data.ApiProvider
 import com.daksh.assistant.data.ConnectionLogStore
 import com.daksh.assistant.data.ConnectionResult
 import com.daksh.assistant.data.DakshTool
@@ -42,6 +43,7 @@ import com.daksh.assistant.data.db.DakshDatabase
 import com.daksh.assistant.device.DeviceStatsReader
 import com.daksh.assistant.media.PhotoPromptFlow
 import com.daksh.assistant.media.ReferencePhotoManager
+import com.daksh.assistant.memory.AutoMemoryManager
 import com.daksh.assistant.memory.TaskMemoryStore
 import com.daksh.assistant.memory.WorkflowMemoryStore
 import com.daksh.assistant.notifications.NotificationRadarService
@@ -209,6 +211,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             runCatching {
                 val (savedKey, savedModel) = prefsManager.warmUp()
                 com.daksh.assistant.voice.ElevenLabsTtsClient.warmUpIo(getApplication(), prefsManager)
+                AutoMemoryManager.warmUpIo(getApplication())
                 val encrypted = prefsManager.isEncrypted
                 val hasKey = savedKey.isNotBlank()
                 ApiKeyManager.init(getApplication(), savedKey)
@@ -499,6 +502,9 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 apiKey = trimmedKey,
                 model = current.selectedModel,
             )
+            withContext(Dispatchers.IO) {
+                ApiKeyManager.recordExternalTestResult(ApiProvider.GEMINI, trimmedKey, result)
+            }
             _uiState.update { state ->
                 state.copy(
                     isTesting = false,
@@ -920,6 +926,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(voiceError = null) }
 
         taskMemoryStore.logChat(TaskMemoryStore.ROLE_USER, prompt)
+        persistChatToRoom(ChatMessage.ROLE_USER, prompt)
         AgentTimelineStore.startSession(goal = prompt, defaultModelBadge = "Flash-3.5")
         AgentTimelineStore.registerActiveController(
             onStop = { onAgentStopClicked() },
@@ -936,10 +943,61 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             is SkillRegistry.SkillDecision.DismissActiveTask -> {
                 if (taskLoop.isRunning()) taskLoop.stopTask()
                 taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, initialRoute.command.action.replyHi)
+                persistChatToRoom(ChatMessage.ROLE_ASSISTANT, initialRoute.command.action.replyHi)
                 AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, "Stop", initialRoute.command.action.replyHi)
                 AgentTimelineStore.finishSession(completedCleanly = true)
                 keepTtsOnStopUntilMs = System.currentTimeMillis() + 4000L
                 voiceEngine.speakFinal(initialRoute.command.action.replyHi) {
+                    FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                }
+                return
+            }
+
+            is SkillRegistry.SkillDecision.DismissFollowUp -> {
+                ActiveSessionContext.clearFollowUp()
+                if (taskLoop.isRunning()) taskLoop.stopTask()
+                taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, initialRoute.command.action.replyHi)
+                persistChatToRoom(ChatMessage.ROLE_ASSISTANT, initialRoute.command.action.replyHi)
+                AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, "Done", initialRoute.command.action.replyHi)
+                AgentTimelineStore.finishSession(completedCleanly = true)
+                keepTtsOnStopUntilMs = System.currentTimeMillis() + 4000L
+                voiceEngine.speakFinal(initialRoute.command.action.replyHi) {
+                    FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                }
+                return
+            }
+
+            is SkillRegistry.SkillDecision.SameScreenFollowUp -> {
+                ActiveSessionContext.refreshFollowUpWindow()
+                val execResult = IntentActionRouter.executeWithCallback(
+                    context = getApplication(),
+                    action = initialRoute.command.action,
+                    userPrompt = prompt,
+                    onAsyncReply = { asyncReply ->
+                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, asyncReply)
+                        persistChatToRoom(ChatMessage.ROLE_ASSISTANT, asyncReply)
+                        AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, "Screen", asyncReply)
+                        AgentTimelineStore.finishSession(completedCleanly = true)
+                        keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                        voiceEngine.speakFinal(asyncReply) {
+                            FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
+                        }
+                    },
+                    onFallbackToTaskLoop = { fallbackGoal ->
+                        launchAgentTaskLoop(
+                            goal = fallbackGoal,
+                            initialTargetApp = "",
+                            initialDynamicSay = "",
+                            startStep = 1,
+                        )
+                    },
+                )
+                taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, execResult.reply)
+                persistChatToRoom(ChatMessage.ROLE_ASSISTANT, execResult.reply)
+                AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, "Screen", execResult.reply)
+                AgentTimelineStore.finishSession(completedCleanly = true)
+                keepTtsOnStopUntilMs = System.currentTimeMillis() + 5000L
+                voiceEngine.speakFinal(execResult.reply) {
                     FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
                 }
                 return
@@ -1271,6 +1329,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         agentRunnerJob = viewModelScope.launch {
             var handedOffToAsync = false
             try {
+                val recentHistory = loadRoomContextHistoryIo(prompt)
                 if (enableLiveWebSearch) {
                     AgentTimelineStore.upsertStep(
                         stepNumber = 1,
@@ -1283,6 +1342,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                         screenContextHint = "",
                         forceDetailedChat = true,
                         enableGoogleSearch = true,
+                        conversationHistory = recentHistory,
                         onStatus = {},
                         onStreamReply = { partial ->
                             if (partial.isNotBlank()) {
@@ -1294,6 +1354,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                                 "${UserPrefs.getUserTitle(getApplication())}, अभी जानकारी नहीं मिल सकी।"
                             }
                             taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, finalReply)
+                            persistChatToRoom(ChatMessage.ROLE_ASSISTANT, finalReply)
                             AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, "Web Search", finalReply)
                             AgentTimelineStore.finishSession(completedCleanly = true)
                             keepTtsOnStopUntilMs = System.currentTimeMillis() + 12_000L
@@ -1316,6 +1377,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                     userText = prompt,
                     pendingContext = null,
                     screenContextHint = screenHint,
+                    conversationHistory = recentHistory,
                     strictHighQuota = false,
                     onModelUsed = { tag -> routerBadge = tag },
                 )
@@ -1439,8 +1501,17 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                     if (launchedOk) {
                         ensureCompactFloatingOrbIfPossible()
                         _externalAppLaunchEvents.tryEmit(Unit)
+                        val verified = IntentActionRouter.verifyAppLaunchInForeground(
+                            context = getApplication(),
+                            expectedPackage = "",
+                            targetLabel = targetApp,
+                        )
+                        if (verified.verified) {
+                            IntentActionRouter.recordWorkflowAlias(getApplication(), prompt, targetApp)
+                        }
                     }
                     taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, reply)
+                    persistChatToRoom(ChatMessage.ROLE_ASSISTANT, reply)
                     AgentTimelineStore.upsertStep(
                         stepNumber = 1,
                         status = if (launchedOk) AgentStepStatus.COMPLETED else AgentStepStatus.BLOCKED,
@@ -1613,6 +1684,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                             screenContextHint = screenHint,
                             forceDetailedChat = true,
                             enableGoogleSearch = GeminiBrainClient.isLiveInfoQuery(prompt) && isToolEnabled(DakshTool.GOOGLE_LIVE_SEARCH),
+                            conversationHistory = recentHistory,
                             onStatus = {},
                             onStreamReply = { partial ->
                                 if (partial.isNotBlank()) {
@@ -1622,6 +1694,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                             onResult = { action ->
                                 val finalReply = action.replyHi.ifBlank { saySummary }
                                 taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, finalReply)
+                                persistChatToRoom(ChatMessage.ROLE_ASSISTANT, finalReply)
                                 AgentTimelineStore.upsertStep(2, AgentStepStatus.COMPLETED, "Flash-3.5", finalReply)
                                 AgentTimelineStore.finishSession(completedCleanly = true)
                                 keepTtsOnStopUntilMs = System.currentTimeMillis() + 12_000L
@@ -1979,33 +2052,83 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         val cleaned = content.trim()
         if (cleaned.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val repo = getChatRepositoryIo()
-                val currentId = _activeChatId.value
-                val sessionId = if (currentId.isNullOrBlank()) {
-                    val created = repo.ensureActiveSession()
-                    _activeChatId.value = created.chatId
-                    observeActiveSessionMessages(repo, created.chatId)
-                    created.chatId
-                } else {
-                    currentId
+            persistChatToRoomIo(role, cleaned)
+        }
+    }
+
+    private suspend fun persistChatToRoomIo(role: String, content: String) = withContext(Dispatchers.IO) {
+        val cleaned = content.trim()
+        if (cleaned.isEmpty()) return@withContext
+        runCatching {
+            val repo = getChatRepositoryIo()
+            val currentId = _activeChatId.value
+            val sessionId = if (currentId.isNullOrBlank()) {
+                val created = repo.ensureActiveSession()
+                _activeChatId.value = created.chatId
+                observeActiveSessionMessages(repo, created.chatId)
+                created.chatId
+            } else {
+                currentId
+            }
+            val (_, isFirstUserMessage) = repo.insertMessage(sessionId, role, cleaned)
+            if (role == ChatMessage.ROLE_USER) {
+                AutoMemoryManager.extractAndSaveFromUserTextIo(getApplication(), cleaned)
+            }
+            if (isFirstUserMessage) {
+                val fallbackTitle = cleaned.split(Regex("\\s+")).take(4).joinToString(" ").take(42)
+                if (fallbackTitle.isNotBlank()) {
+                    repo.updateTitle(sessionId, fallbackTitle)
                 }
-                val (_, isFirstUserMessage) = repo.insertMessage(sessionId, role, cleaned)
-                if (isFirstUserMessage) {
-                    val fallbackTitle = cleaned.split(Regex("\\s+")).take(4).joinToString(" ").take(42)
-                    if (fallbackTitle.isNotBlank()) {
-                        repo.updateTitle(sessionId, fallbackTitle)
-                    }
-                    if (NetworkUtils.isOnline(getApplication()) && brainClient.hasApiKey()) {
-                        val aiTitle = brainClient.generateChatTitle(cleaned)
-                        if (!aiTitle.isNullOrBlank()) {
-                            repo.updateTitle(sessionId, aiTitle)
-                        }
+                if (NetworkUtils.isOnline(getApplication()) && brainClient.hasApiKey()) {
+                    val aiTitle = brainClient.generateChatTitle(cleaned)
+                    if (!aiTitle.isNullOrBlank()) {
+                        repo.updateTitle(sessionId, aiTitle)
                     }
                 }
             }
         }
     }
+
+    private suspend fun loadRoomContextHistoryIo(excludeLatestUserText: String): List<Pair<String, String>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val repo = getChatRepositoryIo()
+                val activeId = _activeChatId.value?.takeIf { it.isNotBlank() }
+                    ?: repo.ensureActiveSession().also { created ->
+                        _activeChatId.value = created.chatId
+                        observeActiveSessionMessages(repo, created.chatId)
+                    }.chatId
+                val chrono = repo.getContextMessages(activeId, limit = ChatRepository.DEFAULT_CONTEXT_WINDOW)
+                val cleanLatest = excludeLatestUserText.trim()
+                val trimmed = if (cleanLatest.isNotEmpty() &&
+                    chrono.isNotEmpty() &&
+                    chrono.last().first.equals(ChatMessage.ROLE_USER, ignoreCase = true) &&
+                    chrono.last().second.trim().equals(cleanLatest, ignoreCase = true)
+                ) {
+                    chrono.dropLast(1)
+                } else {
+                    chrono
+                }
+                if (trimmed.isNotEmpty()) {
+                    trimmed.takeLast(ChatRepository.DEFAULT_CONTEXT_WINDOW)
+                } else {
+                    taskMemoryStore.getRecentChats(limit = 16)
+                        .asReversed()
+                        .map { it.role to it.text }
+                        .let { list ->
+                            if (cleanLatest.isNotEmpty() && list.isNotEmpty() &&
+                                list.last().first.equals("user", ignoreCase = true) &&
+                                list.last().second.trim().equals(cleanLatest, ignoreCase = true)
+                            ) {
+                                list.dropLast(1)
+                            } else {
+                                list
+                            }
+                        }
+                        .takeLast(ChatRepository.DEFAULT_CONTEXT_WINDOW)
+                }
+            }.getOrDefault(emptyList())
+        }
 
     fun onNewChatClicked() {
         // Immediately clear the visible chat stream and input so the UI responds instantaneously.
@@ -2253,6 +2376,17 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         // Single Strict First-Match-Wins Router: (a) stats/controls -> (b) schedules -> (c) direct app/actions -> (d) LLM/Search
         val awaitingFresh = prompt.isNotEmpty() && awaitingPhotoPromptDetails &&
             (System.currentTimeMillis() - awaitingPhotoPromptSinceMs) <= 3 * 60_000L
+        if (!awaitingFresh && prompt.isNotEmpty() && GeminiBrainClient.isReferencePhotoPrompt(prompt)) {
+            if (taskLoop.isRunning()) taskLoop.stopTask()
+            DakshAccessibilityService.instance?.cancelPendingActions()
+            voiceEngine.stopAndResetAudioBuffer()
+            streamReferencePhotoVisionResponse(
+                prompt = prompt,
+                speakResponses = speakResponses,
+                fromLiveLoop = fromLiveLoop,
+            )
+            return
+        }
         if (!awaitingFresh && prompt.isNotEmpty() && PhotoPromptFlow.isPhotoGenerationRequest(prompt)) {
             if (taskLoop.isRunning()) taskLoop.stopTask()
             DakshAccessibilityService.instance?.cancelPendingActions()
@@ -2285,13 +2419,23 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             val sceneDesc = PhotoPromptFlow.cleanSceneDescription(prompt)
             val userTitle = UserPrefs.getUserTitle(getApplication())
             viewModelScope.launch {
-                val hasSavedFace = withContext(Dispatchers.IO) {
-                    ReferencePhotoManager.getSavedPhotos(getApplication()).isNotEmpty()
+                val savedPhotos = withContext(Dispatchers.IO) {
+                    ReferencePhotoManager.getSavedPhotos(getApplication())
+                }
+                val hasSavedFace = savedPhotos.isNotEmpty()
+                val referenceBytes = if (includeFace && hasSavedFace) {
+                    withContext(Dispatchers.IO) {
+                        savedPhotos.firstOrNull()?.takeIf { it.exists() }?.let { file ->
+                            runCatching { file.readBytes() }.getOrNull()
+                        }
+                    }
+                } else {
+                    null
                 }
                 val craftedPrompt = try {
                     if (NetworkUtils.isOnline(getApplication()) && brainClient.hasApiKey()) {
                         withContext(Dispatchers.IO) {
-                            brainClient.draftPhotoPrompt(sceneDesc, includeFace)
+                            brainClient.draftPhotoPrompt(sceneDesc, includeFace, referenceBytes)
                         }?.takeIf { it.isNotBlank() }
                     } else {
                         null
@@ -2325,6 +2469,18 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         )
         when (route) {
             is SkillRegistry.SkillDecision.DismissActiveTask -> {
+                executeLocalCommandResult(route.command, prompt, speakResponses, fromLiveLoop)
+                return
+            }
+
+            is SkillRegistry.SkillDecision.DismissFollowUp -> {
+                ActiveSessionContext.clearFollowUp()
+                executeLocalCommandResult(route.command, prompt, speakResponses, fromLiveLoop)
+                return
+            }
+
+            is SkillRegistry.SkillDecision.SameScreenFollowUp -> {
+                ActiveSessionContext.refreshFollowUpWindow()
                 executeLocalCommandResult(route.command, prompt, speakResponses, fromLiveLoop)
                 return
             }
@@ -2636,6 +2792,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         brainAskJob = viewModelScope.launch {
             var handedOffToLoopOrAsync = false
             try {
+            val recentHistory = loadRoomContextHistoryIo(prompt)
             val isLiveInfo = GeminiBrainClient.isLiveInfoQuery(prompt)
             if (directChatMode) {
                 if (isLiveInfo && !isToolEnabled(DakshTool.GOOGLE_LIVE_SEARCH)) {
@@ -2648,6 +2805,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                     speakResponses = speakResponses,
                     fromLiveLoop = false,
                     enableGoogleSearch = isLiveInfo && isToolEnabled(DakshTool.GOOGLE_LIVE_SEARCH),
+                    preloadedHistory = recentHistory,
                 )
                 return@launch
             }
@@ -2659,6 +2817,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                         speakResponses = speakResponses,
                         fromLiveLoop = fromLiveLoop,
                         enableGoogleSearch = true,
+                        preloadedHistory = recentHistory,
                     )
                     return@launch
                 } else {
@@ -2672,6 +2831,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 userText = prompt,
                 pendingContext = pendingHint,
                 screenContextHint = screenHint,
+                conversationHistory = recentHistory,
             )
             if (decision == null) {
                 val errSummary = brainClient.lastErrorSummary
@@ -2709,6 +2869,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                         dynamicSay = decision.say,
                         onAsyncReply = { asyncReply ->
                             taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, asyncReply)
+                            persistChatToRoom(ChatMessage.ROLE_ASSISTANT, asyncReply)
                             _uiState.update {
                                 it.copy(
                                     isAskingBrain = false,
@@ -2808,6 +2969,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                                 dynamicSay = decision.say,
                                 onAsyncReply = { asyncReply ->
                                     taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, asyncReply)
+                                    persistChatToRoom(ChatMessage.ROLE_ASSISTANT, asyncReply)
                                     _uiState.update {
                                         it.copy(
                                             isAskingBrain = false,
@@ -2895,6 +3057,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                         userPrompt = prompt,
                         onAsyncReply = { asyncReply ->
                             taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, asyncReply)
+                            persistChatToRoom(ChatMessage.ROLE_ASSISTANT, asyncReply)
                             _uiState.update {
                                 it.copy(
                                     isAskingBrain = false,
@@ -2953,8 +3116,17 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                         val targetApp = decision.app.ifBlank { decision.query.ifBlank { prompt } }
                         val reply = IntentActionRouter.executeOpenAppFromAi(getApplication(), targetApp, decision.say)
                         val launchedOk = !reply.contains("इंस्टॉल नहीं") && !reply.contains("खुल नहीं सका") && !reply.contains("साफ़ नहीं मिला")
+                        var finalOpenReply = reply
                         if (launchedOk) {
                             IntentActionRouter.recordWorkflowAlias(getApplication(), prompt, targetApp)
+                            val verified = IntentActionRouter.verifyAppLaunchInForeground(
+                                context = getApplication(),
+                                expectedPackage = "",
+                                targetLabel = targetApp,
+                            )
+                            if (verified.messageHi.isNotBlank()) {
+                                finalOpenReply = verified.messageHi
+                            }
                             if (handOff) {
                                 liveLoopRestartJob?.cancel()
                                 liveLoopRestartJob = null
@@ -2964,7 +3136,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                             _externalAppLaunchEvents.tryEmit(Unit)
                         }
                         finishSimpleViewModelReply(
-                            DakshAction(reply, LocalCommandParser.ACTION_OPEN_APP, targetApp, false),
+                            DakshAction(finalOpenReply, LocalCommandParser.ACTION_OPEN_APP, targetApp, false),
                             speakResponses,
                             fromLiveLoop,
                             launchedOk && handOff,
@@ -3314,6 +3486,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                         screenHint = screenHint,
                         speakResponses = speakResponses,
                         fromLiveLoop = fromLiveLoop,
+                        preloadedHistory = recentHistory,
                     )
                 }
             }
@@ -3357,6 +3530,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
     private fun logErrorToHistory(label: String, detail: String) {
         ConnectionLogStore.append("$label: $detail")
         taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, detail)
+        persistChatToRoom(ChatMessage.ROLE_ASSISTANT, detail)
         val id = taskMemoryStore.startTask(label)
         if (id > 0L) {
             taskMemoryStore.updateStep(
@@ -3412,6 +3586,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             rawTranscript = prompt,
             onAsyncReply = { asyncReply ->
                 taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, asyncReply)
+                persistChatToRoom(ChatMessage.ROLE_ASSISTANT, asyncReply)
                 _uiState.update {
                     it.copy(
                         isAskingBrain = false,
@@ -3538,6 +3713,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, localCmd.action.replyHi)
+            persistChatToRoom(ChatMessage.ROLE_ASSISTANT, localCmd.action.replyHi)
             if (speakResponses) {
                 voiceEngine.speakFinal(localCmd.action.replyHi) {
                     FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
@@ -3579,6 +3755,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             userPrompt = prompt,
             onAsyncReply = { asyncReply ->
                 taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, asyncReply)
+                persistChatToRoom(ChatMessage.ROLE_ASSISTANT, asyncReply)
                 _uiState.update {
                     it.copy(
                         isAskingBrain = false,
@@ -3643,12 +3820,183 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    private fun streamReferencePhotoVisionResponse(
+        prompt: String,
+        speakResponses: Boolean,
+        fromLiveLoop: Boolean,
+    ) {
+        val isOnlineWithKey = NetworkUtils.isOnline(getApplication()) && brainClient.hasApiKey()
+        if (!isOnlineWithKey) {
+            finishSimpleViewModelReply(
+                action = DakshAction(
+                    "Internet or Gemini API key is required to analyze your saved reference photo.",
+                    GeminiBrainClient.ACTION_REPLY_ONLY,
+                    "",
+                    false,
+                ),
+                speakResponses = speakResponses,
+                fromLiveLoop = fromLiveLoop,
+                handOffToFloatingBubble = false,
+            )
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                isAskingBrain = true,
+                brainStatus = GeminiBrainClient.STATUS_THINKING,
+                brainAction = null,
+                voiceError = null,
+            )
+        }
+        if (speakResponses) {
+            voiceEngine.speakThinkingFillerNow()
+        }
+
+        brainAskJob = viewModelScope.launch {
+            try {
+                val photoBytes = withContext(Dispatchers.IO) {
+                    ReferencePhotoManager.getSavedPhotos(getApplication())
+                        .take(2)
+                        .mapNotNull { file ->
+                            runCatching { file.takeIf { it.exists() }?.readBytes() }.getOrNull()
+                        }
+                }
+                if (photoBytes.isEmpty()) {
+                    val userTitle = UserPrefs.getUserTitle(getApplication())
+                    finishSimpleViewModelReply(
+                        action = DakshAction(
+                            "No saved reference photo was found on your device, $userTitle. Please add one in Settings → Reference Photo first.",
+                            GeminiBrainClient.ACTION_REPLY_ONLY,
+                            "",
+                            false,
+                        ),
+                        speakResponses = speakResponses,
+                        fromLiveLoop = fromLiveLoop,
+                        handOffToFloatingBubble = false,
+                    )
+                    return@launch
+                }
+
+                val recentHistory = loadRoomContextHistoryIo(prompt)
+                var hasCodeBlock = false
+                var latestCleanPartial = ""
+                var streamedSentenceCount = 0
+                if (speakResponses) {
+                    voiceEngine.beginStreamingSpeech()
+                }
+                brainClient.askDakshWithReferencePhoto(
+                    userText = prompt,
+                    jpegBytesList = photoBytes,
+                    conversationHistory = recentHistory,
+                    onStatus = { status ->
+                        _uiState.update { it.copy(brainStatus = status) }
+                    },
+                    onStreamReply = { partialReply ->
+                        val cleanPartial = GeminiBrainClient.cleanLatexToUnicode(partialReply)
+                        latestCleanPartial = cleanPartial
+                        if (cleanPartial.contains("```")) {
+                            hasCodeBlock = true
+                        }
+                        _uiState.update {
+                            it.copy(
+                                brainStatus = null,
+                                brainAction = DakshAction(
+                                    replyHi = cleanPartial,
+                                    action = GeminiBrainClient.ACTION_REPLY_ONLY,
+                                    target = "",
+                                    needsConfirm = false,
+                                ),
+                            )
+                        }
+                    },
+                    onSentenceChunk = { sentence, _ ->
+                        if (speakResponses && !hasCodeBlock && !latestCleanPartial.contains("```")) {
+                            streamedSentenceCount += 1
+                            wakeBurstJob?.cancel()
+                            wakeBurstJob = null
+                            _uiState.update { it.copy(isWakeBurst = false) }
+                            keepTtsOnStopUntilMs = System.currentTimeMillis() + 180_000L
+                            voiceEngine.speakStreamSentence(GeminiBrainClient.cleanLatexToUnicode(sentence))
+                        } else if (latestCleanPartial.contains("```")) {
+                            hasCodeBlock = true
+                        }
+                    },
+                    onErrorNotice = { spokenHi, logDetail ->
+                        ConnectionLogStore.append("REF PHOTO notice: $logDetail")
+                        if (speakResponses) {
+                            keepTtsOnStopUntilMs = System.currentTimeMillis() + 6000L
+                            voiceEngine.speakNarration(spokenHi)
+                        }
+                    },
+                    onResult = { action ->
+                        val finalReply = GeminiBrainClient.cleanLatexToUnicode(action.replyHi)
+                        val containsCodeFence = hasCodeBlock || finalReply.contains("```")
+                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, finalReply)
+                        persistChatToRoom(ChatMessage.ROLE_ASSISTANT, finalReply)
+                        _uiState.update {
+                            it.copy(
+                                isAskingBrain = false,
+                                brainStatus = null,
+                                brainAction = action.copy(replyHi = finalReply),
+                            )
+                        }
+                        if (speakResponses) {
+                            if (!containsCodeFence && streamedSentenceCount > 0) {
+                                keepTtsOnStopUntilMs = System.currentTimeMillis() + 180_000L
+                                voiceEngine.finishStreamingSpeech {
+                                    finishViewModelFollowUp(fromLiveLoop = fromLiveLoop, handOffToFloatingBubble = false)
+                                }
+                            } else {
+                                keepTtsOnStopUntilMs = System.currentTimeMillis() + 180_000L
+                                voiceEngine.speakFinal(finalReply) {
+                                    finishViewModelFollowUp(fromLiveLoop = fromLiveLoop, handOffToFloatingBubble = false)
+                                }
+                            }
+                        } else {
+                            finishViewModelFollowUp(fromLiveLoop = fromLiveLoop, handOffToFloatingBubble = false)
+                        }
+                    },
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val errDetail = "${e.javaClass.simpleName}: ${e.localizedMessage ?: "Unexpected error"}"
+                val spoken = "सर्वर या ऐप एरर आया है, चैट पेज में देखिए।"
+                val fullMessage = "$spoken\n[$errDetail]"
+                logErrorToHistory("Reference Photo Error", fullMessage)
+                _uiState.update {
+                    it.copy(
+                        isAskingBrain = false,
+                        brainStatus = null,
+                        voiceError = fullMessage,
+                        brainAction = DakshAction(fullMessage, GeminiBrainClient.ACTION_REPLY_ONLY, "", false),
+                    )
+                }
+                if (speakResponses) {
+                    keepTtsOnStopUntilMs = System.currentTimeMillis() + 6000L
+                    voiceEngine.speakFinal(spoken) {
+                        finishViewModelFollowUp(fromLiveLoop = fromLiveLoop, handOffToFloatingBubble = false)
+                    }
+                } else {
+                    FloatingDakshService.forceHideEdgeGlow()
+                }
+            } finally {
+                brainAskJob = null
+                if (!taskLoop.isRunning()) {
+                    FloatingDakshService.forceHideEdgeGlow()
+                }
+            }
+        }
+    }
+
     private suspend fun streamDetailedChatResponse(
         prompt: String,
         screenHint: String,
         speakResponses: Boolean,
         fromLiveLoop: Boolean,
         enableGoogleSearch: Boolean = false,
+        preloadedHistory: List<Pair<String, String>>? = null,
     ) {
         var streamedSentenceCount = 0
         var hasCodeBlock = false
@@ -3657,27 +4005,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             voiceEngine.beginStreamingSpeech()
         }
 
-        val recentHistory = withContext(Dispatchers.IO) {
-            runCatching {
-                val activeId = _activeChatId.value
-                val chrono = if (!activeId.isNullOrBlank() && chatRepositoryInstance != null) {
-                    getChatRepositoryIo().getContextMessages(activeId, limit = 10)
-                } else {
-                    taskMemoryStore.getRecentChats(limit = 16)
-                        .asReversed()
-                        .map { it.role to it.text }
-                }
-                val trimmed = if (chrono.isNotEmpty() &&
-                    chrono.last().first.equals("user", ignoreCase = true) &&
-                    chrono.last().second.trim().equals(prompt.trim(), ignoreCase = true)
-                ) {
-                    chrono.dropLast(1)
-                } else {
-                    chrono
-                }
-                trimmed.takeLast(8)
-            }.getOrDefault(emptyList())
-        }
+        val recentHistory = preloadedHistory ?: loadRoomContextHistoryIo(prompt)
 
         brainClient.askDaksh(
             userText = prompt,
@@ -3760,6 +4088,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                         userPrompt = prompt,
                         onAsyncReply = { asyncReply ->
                             taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, asyncReply)
+                            persistChatToRoom(ChatMessage.ROLE_ASSISTANT, asyncReply)
                             _uiState.update {
                                 it.copy(
                                     isAskingBrain = false,

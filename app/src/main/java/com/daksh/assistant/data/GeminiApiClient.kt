@@ -19,14 +19,24 @@ class GeminiApiClient(
     private val client: OkHttpClient = SharedHttpClient.apiClient,
 ) {
 
+    private val fastTestClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .writeTimeout(4, TimeUnit.SECONDS)
+            .callTimeout(6, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
+
     suspend fun testConnection(apiKey: String, model: String): ConnectionResult =
         withContext(Dispatchers.IO) {
             val trimmedKey = apiKey.trim()
             val isAuto = model == GeminiModels.AUTO || model.isBlank()
             val modelsToTest: List<String> = when {
-                isAuto -> SmartModelRouter.AUTO_PRIORITY_CHAIN
+                isAuto -> FAST_TEST_CHAIN
                 model in GeminiModels.supported -> listOf(model)
-                else -> listOf(model)
+                else -> FAST_TEST_CHAIN
             }
 
             if (trimmedKey.isEmpty()) {
@@ -71,7 +81,10 @@ class GeminiApiClient(
                         ConnectionLogStore.append("TEST $line")
                         lastFailure = single
                         // Stop early only on invalid/unauthorized API key for single-model or auth failures
-                        if (single.httpCode == 401 || single.httpCode == 403) {
+                        if (single.httpCode == 401 || single.httpCode == 403 ||
+                            single.message.contains("API_KEY_INVALID", ignoreCase = true) ||
+                            single.message.contains("API key not valid", ignoreCase = true)
+                        ) {
                             break
                         }
                     }
@@ -109,7 +122,7 @@ class GeminiApiClient(
             .build()
 
         return try {
-            client.newCall(request).execute().use { response ->
+            fastTestClient.newCall(request).execute().use { response ->
                 val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
                 val bodyString = response.body?.string().orEmpty()
 
@@ -147,7 +160,7 @@ class GeminiApiClient(
         } catch (ste: SocketTimeoutException) {
             val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
             ConnectionResult.Failure(
-                message = "Timeout: ${ste.localizedMessage ?: "No response within 15s"}",
+                message = "Timeout: ${ste.localizedMessage ?: "No response within 6s"}",
                 httpCode = null,
                 model = targetModel,
                 latencyMs = latency,
@@ -155,7 +168,7 @@ class GeminiApiClient(
         } catch (iio: InterruptedIOException) {
             val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
             ConnectionResult.Failure(
-                message = "Timeout: ${iio.localizedMessage ?: "Request interrupted/timed out"}",
+                message = "Timeout: ${iio.localizedMessage ?: "No response within 6s"}",
                 httpCode = null,
                 model = targetModel,
                 latencyMs = latency,
@@ -235,5 +248,10 @@ class GeminiApiClient(
         private const val BASE_URL = "https://generativelanguage.googleapis.com"
         private const val TEST_PROMPT = "Reply with DAKSH ONLINE in one short line."
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val FAST_TEST_CHAIN = listOf(
+            GeminiModels.FLASH_LITE,
+            GeminiModels.FLASH_31,
+            GeminiModels.FLASH_38,
+        )
     }
 }

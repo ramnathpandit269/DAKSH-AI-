@@ -146,7 +146,10 @@ object NotificationReplyHelper {
         return PROMO_OR_AUTOMATED_BODY_TOKENS.any { lowerBody.contains(it) }
     }
 
-    fun buildAnnouncement(record: PersonalMessageRecord): String {
+    fun buildAnnouncement(
+        record: PersonalMessageRecord,
+        askForReply: Boolean = true,
+    ): String {
         val userTitle = UserPrefs.getUserTitle()
         val sender = record.senderName.trim()
         val normalizedBody = record.messageText.replace(Regex("\\s+"), " ").trim()
@@ -160,14 +163,15 @@ object NotificationReplyHelper {
             PersonalMediaKind.GIF -> "GIF भेजा है"
             PersonalMediaKind.TEXT -> null
         }
+        val suffix = if (askForReply) " क्या जवाब दूँ?" else ""
 
         if (mediaPhrase != null) {
             val caption = extractCaptionIfAny(normalizedBody)
             return if (caption.isNullOrBlank()) {
-                "$userTitle, $sender ने ${record.appLabel} पर $mediaPhrase। क्या जवाब दूँ?"
+                "$userTitle, $sender ने ${record.appLabel} पर $mediaPhrase।$suffix"
             } else {
                 val shortCap = if (caption.length > 120) caption.take(120).trimEnd() + "…" else caption
-                "$userTitle, $sender ने ${record.appLabel} पर $mediaPhrase — $shortCap। क्या जवाब दूँ?"
+                "$userTitle, $sender ने ${record.appLabel} पर $mediaPhrase — $shortCap।$suffix"
             }
         }
 
@@ -176,7 +180,7 @@ object NotificationReplyHelper {
         } else {
             normalizedBody
         }
-        return "$userTitle, $sender का ${record.appLabel} मैसेज आया है — $shortText। क्या जवाब दूँ?"
+        return "$userTitle, $sender का ${record.appLabel} मैसेज आया है — $shortText।$suffix"
     }
 
     private fun extractCaptionIfAny(body: String): String? {

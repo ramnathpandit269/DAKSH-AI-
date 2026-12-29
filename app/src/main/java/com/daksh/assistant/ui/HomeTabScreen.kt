@@ -135,36 +135,23 @@ fun HomeTabScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
-            // Minimal, clutter-free top brand mark
+            // Minimal, clutter-free top brand mark (English-only active avatar name)
             Column(
                 modifier = Modifier.padding(top = 18.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = activePersona.hindiName,
-                        style = MaterialTheme.typography.headlineSmall.copy(
-                            fontFamily = NotoSansDevanagariFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 26.sp,
-                        ),
-                        color = Color(activePersona.primaryColorHex),
-                    )
-                    Text(
-                        text = activePersona.codeName,
-                        style = MaterialTheme.typography.titleSmall.copy(
-                            fontFamily = SpaceGroteskFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 14.sp,
-                            letterSpacing = 3.sp,
-                        ),
-                        color = TextSecondary,
-                    )
-                }
+                Text(
+                    text = activePersona.codeName,
+                    style = MaterialTheme.typography.headlineSmall.copy(
+                        fontFamily = SpaceGroteskFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 24.sp,
+                        letterSpacing = 3.sp,
+                    ),
+                    color = Color(activePersona.primaryColorHex),
+                    modifier = Modifier.testTag("home_persona_name"),
+                )
 
                 // Keep API setup strictly inside Settings; Home always shows clean READY/online state.
                 val homePillState = if (uiState.reactorState == ReactorState.KEY_REQUIRED) {

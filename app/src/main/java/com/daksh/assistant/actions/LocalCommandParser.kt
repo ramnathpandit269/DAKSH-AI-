@@ -44,6 +44,7 @@ object LocalCommandParser {
     const val ACTION_IN_APP_SCROLL = "IN_APP_SCROLL"
     const val ACTION_IN_APP_SEARCH = "IN_APP_SEARCH"
     const val ACTION_IN_APP_CLICK_FIRST = "IN_APP_CLICK_FIRST"
+    const val ACTION_MEDIA_PAUSE = "MEDIA_PAUSE"
     const val ACTION_READ_NOTIFICATIONS = "READ_NOTIFICATIONS"
     const val ACTION_TAKE_SELFIE = "TAKE_SELFIE"
     const val ACTION_TAKE_PHOTO = "TAKE_PHOTO"
@@ -274,6 +275,90 @@ object LocalCommandParser {
                 shouldMinimize = true,
             )
         }
+        return null
+    }
+
+    /**
+     * Parses short deictic / follow-up commands while an external app is foreground or
+     * a post-launch follow-up window is active:
+     * - "scroll", "scroll down", "इसको स्क्रॉल करो", "नीचे करो"
+     * - "scroll up", "ऊपर करो"
+     * - "back", "go back", "वापस"
+     * - "open first one", "click first video", "पहला वाला खोलो"
+     * - "pause", "pause it", "रोको"
+     * - "done", "stop", "बस", "हो गया" -> ACTION_DISMISS_FOLLOW_UP
+     */
+    fun parseBareFollowUpAction(raw: String, title: String = UserPrefs.getUserTitle()): LocalCommand? {
+        val cleaned = raw.trim()
+        if (cleaned.isEmpty()) return null
+        val normalized = normalizeHindiSttTypos(cleaned)
+        val lower = normalized.lowercase()
+        val latin = transliterateDevanagariToLatin(lower)
+        val words = lower.split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (words.size > 6) return null
+
+        if (isDismissalTrigger(lower, latin) ||
+            lower == "बस" ||
+            latin == "bas" ||
+            latin == "done" ||
+            latin == "ok done"
+        ) {
+            return LocalCommand(
+                action = DakshAction("Done, $title.", ACTION_DISMISS_FOLLOW_UP, "", false),
+                shouldMinimize = false,
+            )
+        }
+
+        val wantsUp = hasAny(lower, "ऊपर", "scroll up") || hasAny(latin, "scroll up", "upar", "oopar")
+        val wantsScroll = hasAny(lower, "स्क्रॉल", "नीचे", "अगला", "नेक्स्ट") ||
+            hasAny(latin, "scroll", "niche", "neeche", "next reel", "next video", "swipe down") ||
+            lower == "next"
+        if (wantsScroll || wantsUp) {
+            val dir = if (wantsUp) "UP" else "DOWN"
+            return LocalCommand(
+                action = DakshAction(
+                    replyHi = if (dir == "UP") "Scrolled up, $title." else "Scrolled down, $title.",
+                    action = ACTION_IN_APP_SCROLL,
+                    target = dir,
+                    needsConfirm = false,
+                ),
+                shouldMinimize = false,
+            )
+        }
+
+        if (hasAny(lower, "वापस", "पीछे जाओ", "बैक") ||
+            hasAny(latin, "go back", "wapas", "vapas", "piche") ||
+            latin == "back"
+        ) {
+            return LocalCommand(
+                action = DakshAction("Going back, $title.", ACTION_GLOBAL_ACTION, "BACK", false),
+                shouldMinimize = false,
+            )
+        }
+
+        parseInAppClickOrdinal(lower, latin)?.let { ordinal ->
+            return LocalCommand(
+                action = DakshAction(
+                    replyHi = "Opening item #$ordinal, $title.",
+                    action = ACTION_IN_APP_CLICK_FIRST,
+                    target = ordinal.toString(),
+                    needsConfirm = false,
+                ),
+                shouldMinimize = false,
+            )
+        }
+
+        val wantsPause = lower == "pause" ||
+            latin == "pause" ||
+            hasAny(latin, "pause video", "pause it", "pause this", "video pause", "roko") ||
+            hasAny(lower, "पॉज़", "वीडियो रोको", "रोको")
+        if (wantsPause) {
+            return LocalCommand(
+                action = DakshAction("Paused, $title.", ACTION_MEDIA_PAUSE, "", false),
+                shouldMinimize = false,
+            )
+        }
+
         return null
     }
 
@@ -1713,17 +1798,19 @@ object LocalCommandParser {
             return false
         }
         val hiTriggers = arrayOf(
-            "रहने दो", "बस हो गया", "बंद करो", "रुक जाओ", "छोड़ दो",
+            "रहने दो", "बस हो गया", "हो गया", "बंद करो", "रुक जाओ", "छोड़ दो", "छोड़ो",
             "कुछ नहीं", "बाय", "चुप हो जाओ", "स्टॉप", "कैंसल",
         )
         val enTriggers = arrayOf(
-            "rehne do", "rahene do", "bas ho gaya", "band karo", "ruk jao",
-            "chhod do", "kuch nahi", "kuchh nahi", "bye", "chup ho jao",
-            "stop", "cancel",
+            "rehne do", "rahene do", "bas ho gaya", "ho gaya", "band karo", "ruk jao",
+            "chhod do", "chhodo", "kuch nahi", "kuchh nahi", "nothing else", "bye",
+            "chup ho jao", "stop", "cancel", "done", "ok done", "thats it", "that's it",
         )
         if (hasAny(lower, *hiTriggers)) return true
         val latinWords = latin.split(Regex("\\s+")).filter { it.isNotBlank() }
-        if (latinWords.size <= 4 && enTriggers.any { latin.contains(it) }) return true
+        if (latinWords.size <= 4 && enTriggers.any { latin == it || latin.contains(" $it") || latin.startsWith("$it ") }) {
+            return true
+        }
         return false
     }
 

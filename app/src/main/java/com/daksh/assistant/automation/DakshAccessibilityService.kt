@@ -1476,18 +1476,40 @@ class DakshAccessibilityService : AccessibilityService() {
     fun scroll(direction: String): Boolean {
         if (isCurrentScreenSensitive()) return false
         val root = rootInActiveWindow ?: return false
-        val scrollAction = when (direction.trim().uppercase()) {
+        val normalized = direction.trim().uppercase()
+        val scrollAction = when (normalized) {
             "UP" -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
             "DOWN" -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
             else -> return false
         }
 
-        val scrollable = findScrollableNode(root) ?: return false
-        return try {
-            scrollable.performAction(scrollAction)
-        } catch (_: Exception) {
+        val scrollable = findScrollableNode(root)
+        val nodeScrolled = if (scrollable != null) {
+            try {
+                scrollable.performAction(scrollAction)
+            } catch (_: Exception) {
+                false
+            }
+        } else {
             false
         }
+        if (nodeScrolled) return true
+        return scrollViaGesture(normalized)
+    }
+
+    fun clickPlayPauseOnCurrentScreen(): Boolean {
+        if (isCurrentScreenSensitive()) return false
+        val root = rootInActiveWindow ?: return false
+        val target = findNodeByPredicate(root) { node ->
+            val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+            val label = extractLabel(node).lowercase()
+            val id = extractShortId(node).lowercase()
+            val isMediaBtn = desc.contains("pause") || desc.contains("play video") ||
+                desc == "play" || label == "pause" || label == "play" ||
+                id.contains("pause") || id.contains("play_pause")
+            isMediaBtn && node.isEnabled && (node.isClickable || hasClickableAncestor(node))
+        } ?: return false
+        return clickDirectNodeSafe(target) == RESULT_CLICKED
     }
 
     fun performGlobal(action: String): Boolean {
@@ -1727,6 +1749,58 @@ class DakshAccessibilityService : AccessibilityService() {
             )
         } catch (_: Exception) {
             false
+        }
+    }
+
+    fun dispatchSwipeGesture(
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        durationMs: Long = 280L,
+        onCompleted: ((Boolean) -> Unit)? = null,
+    ): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        if (startX < 0f || startY < 0f || endX < 0f || endY < 0f) return false
+        val path = Path().apply {
+            moveTo(startX, startY)
+            lineTo(endX, endY)
+        }
+        val stroke = GestureDescription.StrokeDescription(
+            path,
+            0L,
+            durationMs.coerceIn(140L, 650L),
+        )
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        return try {
+            dispatchGesture(
+                gesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        onCompleted?.invoke(true)
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        onCompleted?.invoke(false)
+                    }
+                },
+                mainHandler,
+            )
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun scrollViaGesture(direction: String): Boolean {
+        if (isCurrentScreenSensitive()) return false
+        val metrics = resources.displayMetrics
+        val w = metrics.widthPixels.toFloat().coerceAtLeast(100f)
+        val h = metrics.heightPixels.toFloat().coerceAtLeast(200f)
+        val midX = w * 0.5f
+        return when (direction.trim().uppercase()) {
+            "DOWN" -> dispatchSwipeGesture(midX, h * 0.74f, midX, h * 0.28f, durationMs = 280L)
+            "UP" -> dispatchSwipeGesture(midX, h * 0.30f, midX, h * 0.76f, durationMs = 280L)
+            else -> false
         }
     }
 

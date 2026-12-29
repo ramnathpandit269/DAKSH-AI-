@@ -45,3 +45,23 @@ interface ChatDao {
     @Query("DELETE FROM chat_messages WHERE chatId = :chatId")
     suspend fun clearMessagesForSession(chatId: String)
 }
+
+@Dao
+interface UserMemoryDao {
+
+    @Query("SELECT * FROM user_memory_facts ORDER BY updatedAt DESC")
+    fun observeAllFacts(): Flow<List<UserMemoryFact>>
+
+    @Query("SELECT * FROM user_memory_facts ORDER BY updatedAt DESC")
+    suspend fun getAllFacts(): List<UserMemoryFact>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertFact(fact: UserMemoryFact): Long
+
+    @Query("DELETE FROM user_memory_facts WHERE id = :id")
+    suspend fun deleteFactById(id: Long)
+
+    @Query("DELETE FROM user_memory_facts")
+    suspend fun clearAllFacts()
+}
+

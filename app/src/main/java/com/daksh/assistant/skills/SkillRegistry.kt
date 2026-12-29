@@ -2,9 +2,11 @@ package com.daksh.assistant.skills
 
 import android.content.Context
 import com.daksh.assistant.actions.ClipboardUtility
+import com.daksh.assistant.actions.IntentActionRouter
 import com.daksh.assistant.actions.LocalCommand
 import com.daksh.assistant.actions.LocalCommandParser
 import com.daksh.assistant.actions.PendingTaskManager
+import com.daksh.assistant.agent.ActiveSessionContext
 import com.daksh.assistant.automation.DakshAccessibilityService
 import com.daksh.assistant.brain.GeminiBrainClient
 import com.daksh.assistant.data.DakshTool
@@ -53,6 +55,8 @@ object SkillRegistry {
     sealed class SkillDecision(val category: SkillCategory) {
         data object Empty : SkillDecision(SkillCategory.WEB_KNOWLEDGE)
         data class DismissActiveTask(val command: LocalCommand) : SkillDecision(SkillCategory.SYSTEM_CONTROL)
+        data class DismissFollowUp(val command: LocalCommand) : SkillDecision(SkillCategory.SYSTEM_CONTROL)
+        data class SameScreenFollowUp(val command: LocalCommand, val foregroundPackage: String) : SkillDecision(SkillCategory.UNIVERSAL_APP_HANDS)
         data class SafetyRefusal(val replyHi: String) : SkillDecision(SkillCategory.SYSTEM_CONTROL)
 
         // 1. System Info & Quick Controls
@@ -101,6 +105,7 @@ object SkillRegistry {
         RegisteredSkill { ctx ->
             if (!ctx.isTaskRunning) return@RegisteredSkill null
             val hwStop = LocalCommandParser.parseHardwareOrSystemOnly(ctx.prompt)
+                ?: LocalCommandParser.parseBareFollowUpAction(ctx.prompt, ctx.userTitle)
             if (hwStop?.action?.action == LocalCommandParser.ACTION_DISMISS_FOLLOW_UP) {
                 SkillDecision.DismissActiveTask(hwStop)
             } else {
@@ -120,6 +125,27 @@ object SkillRegistry {
         // 1. System Info & Quick Controls (0 API calls)
         RegisteredSkill { ctx ->
             DeviceStatsReader.classify(ctx.prompt)?.let { SkillDecision.DeviceStat(it) }
+        },
+
+        // 1.5 Same-Screen Follow-Up Continuity (CRITICAL: acts directly on current foreground screen before launching anything else)
+        RegisteredSkill { ctx ->
+            val liveSvc = DakshAccessibilityService.instance
+            val fgPkg = liveSvc?.getForegroundPackage().orEmpty()
+            val inExternalApp = fgPkg.isNotBlank() && !IntentActionRouter.isSelfOrLauncherPackage(ctx.appCtx, fgPkg)
+            val followUpActive = ActiveSessionContext.isFollowUpWindowActive()
+            if (!inExternalApp && !followUpActive) return@RegisteredSkill null
+
+            val followUpCmd = LocalCommandParser.parseBareFollowUpAction(ctx.prompt, ctx.userTitle)
+                ?: return@RegisteredSkill null
+
+            if (followUpCmd.action.action == LocalCommandParser.ACTION_DISMISS_FOLLOW_UP) {
+                SkillDecision.DismissFollowUp(followUpCmd)
+            } else {
+                SkillDecision.SameScreenFollowUp(
+                    command = followUpCmd,
+                    foregroundPackage = fgPkg.ifBlank { ActiveSessionContext.getFollowUpSnapshot().activePackage },
+                )
+            }
         },
 
         // 3. Communication (0-API local Notification Radar & Pending Follow-Up)

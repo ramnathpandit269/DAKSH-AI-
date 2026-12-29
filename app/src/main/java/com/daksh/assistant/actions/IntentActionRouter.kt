@@ -19,7 +19,9 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.telecom.TelecomManager
 import android.telecom.VideoProfile
+import android.view.KeyEvent
 import androidx.core.content.ContextCompat
+import com.daksh.assistant.agent.ActiveSessionContext
 import com.daksh.assistant.automation.DakshAccessibilityService
 import com.daksh.assistant.automation.ScreenHelper
 import com.daksh.assistant.brain.DakshAction
@@ -95,13 +97,15 @@ object IntentActionRouter {
             val svc = DakshAccessibilityService.instance ?: break
             fg = svc.getForegroundPackage().trim()
             if (fg.isNotBlank() && !isSelfOrLauncherPackage(context, fg)) {
+                val resolvedLabel = targetLabel.ifBlank { ScreenHelper.friendlyScreenNameHi(fg) }
+                ActiveSessionContext.setFollowUpApp(resolvedLabel, fg)
                 if (cleanExpected.isBlank() || fg.equals(cleanExpected, ignoreCase = true) ||
                     fg.contains(cleanExpected.substringAfterLast('.'), ignoreCase = true)
                 ) {
                     return LaunchVerifyResult(
                         verified = true,
                         foregroundPackage = fg,
-                        messageHi = "${targetLabel.ifBlank { ScreenHelper.friendlyScreenNameHi(fg) }} खुल गया $title!",
+                        messageHi = "$resolvedLabel खुल गया $title!",
                     )
                 }
                 // External app switched even if package differs slightly (e.g., Play Store / redirect)
@@ -280,6 +284,7 @@ object IntentActionRouter {
             LocalCommandParser.ACTION_IN_APP_SCROLL,
             LocalCommandParser.ACTION_IN_APP_SEARCH,
             LocalCommandParser.ACTION_IN_APP_CLICK_FIRST,
+            LocalCommandParser.ACTION_MEDIA_PAUSE,
             GeminiBrainClient.ACTION_MAPS,
             GeminiBrainClient.ACTION_CHROME,
             GeminiBrainClient.ACTION_APP_TASK,
@@ -329,7 +334,8 @@ object IntentActionRouter {
                 message = target,
                 onAsyncReply = onAsyncReply,
             )
-            LocalCommandParser.ACTION_IN_APP_SCROLL -> handleInAppScroll(target)
+            LocalCommandParser.ACTION_IN_APP_SCROLL -> handleInAppScroll(context, target)
+            LocalCommandParser.ACTION_MEDIA_PAUSE -> handleMediaPauseOnCurrentScreen(context)
             LocalCommandParser.ACTION_IN_APP_CLICK_FIRST -> return handleInAppClickFirst(
                 userPrompt = userPrompt,
                 ordinalTarget = target,
@@ -1538,10 +1544,14 @@ object IntentActionRouter {
         return ExecutionResult(dynamicSay.ifBlank { "$title, व्हाट्सएप में मैसेज टाइप किया है और भेजने की कोशिश कर रहा हूँ।" })
     }
 
-    private fun handleInAppScroll(direction: String): String {
-        val title = UserPrefs.getUserTitle()
+    private fun handleInAppScroll(context: Context, direction: String): String {
+        val title = UserPrefs.getUserTitle(context)
         val service = DakshAccessibilityService.instance
             ?: return "$title, स्क्रॉल करने के लिए Settings में Accessibility Service चालू करें।"
+        val fgPkg = service.getForegroundPackage()
+        if (fgPkg.isNotBlank() && !isSelfOrLauncherPackage(context, fgPkg)) {
+            ActiveSessionContext.setFollowUpApp(ScreenHelper.friendlyScreenNameHi(fgPkg), fgPkg)
+        }
         val ok = service.scroll(direction)
         return if (ok) {
             if (direction.equals("DOWN", ignoreCase = true)) {
@@ -1552,6 +1562,29 @@ object IntentActionRouter {
         } else {
             "$title, यह स्क्रीन स्क्रॉल नहीं हो सकी।"
         }
+    }
+
+    private fun handleMediaPauseOnCurrentScreen(context: Context): String {
+        val title = UserPrefs.getUserTitle(context)
+        val service = DakshAccessibilityService.instance
+        if (service != null) {
+            val fgPkg = service.getForegroundPackage()
+            if (fgPkg.isNotBlank() && !isSelfOrLauncherPackage(context, fgPkg)) {
+                ActiveSessionContext.setFollowUpApp(ScreenHelper.friendlyScreenNameHi(fgPkg), fgPkg)
+            }
+            if (service.clickPlayPauseOnCurrentScreen()) {
+                return "Paused, $title."
+            }
+        }
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (am != null) {
+            runCatching {
+                am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE))
+                am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE))
+            }
+            return "Paused, $title."
+        }
+        return "$title, playback pause nahi ho saka."
     }
 
     private fun handleInAppClickFirst(

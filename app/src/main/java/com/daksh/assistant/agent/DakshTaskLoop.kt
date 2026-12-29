@@ -200,7 +200,11 @@ class DakshTaskLoop(
                     onTaskFinished = onTaskFinished,
                 )
             } finally {
-                ActiveSessionContext.clear()
+                if (completedCleanlyThisRun) {
+                    ActiveSessionContext.clearTaskProgressKeepFollowUp()
+                } else {
+                    ActiveSessionContext.clear()
+                }
                 KeepAwakeController.setActive(appContext, KeepAwakeController.TOKEN_TASK, false)
                 FloatingDakshService.setKeepScreenOn(false)
                 cleanupAfterLoop(taskId)
@@ -793,6 +797,16 @@ class DakshTaskLoop(
                     postHud(state.onHudUpdate, searchedMsg)
                     if (!brain.hasApiKey()) {
                         completedCleanlyThisRun = true
+                        val liveFgAfterSearch = DakshAccessibilityService.instance?.getForegroundPackage().orEmpty()
+                        if (liveFgAfterSearch.isNotBlank() &&
+                            !ScreenHelper.isLauncherPackage(liveFgAfterSearch) &&
+                            liveFgAfterSearch != appContext.packageName
+                        ) {
+                            ActiveSessionContext.setFollowUpApp(
+                                state.displayApp.ifBlank { ScreenHelper.friendlyScreenNameHi(liveFgAfterSearch) },
+                                liveFgAfterSearch,
+                            )
+                        }
                         updateMemory(state.taskId, 1, "Search completed offline", TaskMemoryStore.STATUS_COMPLETED)
                         activeTaskId = -1L
                         setStatus(TaskStatus.COMPLETED)
@@ -816,6 +830,13 @@ class DakshTaskLoop(
         if (!brain.hasApiKey()) {
             if (isChromeLaunch && !inlineQuery.isNullOrBlank() && !ScreenHelper.isLauncherPackage(initialService.getForegroundPackage())) {
                 completedCleanlyThisRun = true
+                val liveFgChrome = DakshAccessibilityService.instance?.getForegroundPackage().orEmpty()
+                if (liveFgChrome.isNotBlank() &&
+                    !ScreenHelper.isLauncherPackage(liveFgChrome) &&
+                    liveFgChrome != appContext.packageName
+                ) {
+                    ActiveSessionContext.setFollowUpApp("Chrome", liveFgChrome)
+                }
                 val doneMsg = "${state.title}, Chrome में $inlineQuery खोल दिया है।"
                 updateMemory(state.taskId, 1, "Chrome search opened", TaskMemoryStore.STATUS_COMPLETED)
                 activeTaskId = -1L
@@ -1064,6 +1085,15 @@ class DakshTaskLoop(
                 }
                 val doneSummary = decision.say.ifBlank { "काम पूरा हो गया, ${state.title}!" }
                 completedCleanlyThisRun = true
+                if (liveFgNow.isNotBlank() &&
+                    !ScreenHelper.isLauncherPackage(liveFgNow) &&
+                    liveFgNow != appContext.packageName
+                ) {
+                    ActiveSessionContext.setFollowUpApp(
+                        state.displayApp.ifBlank { ScreenHelper.friendlyScreenNameHi(liveFgNow) },
+                        liveFgNow,
+                    )
+                }
                 updateMemory(state.taskId, step, "DONE", TaskMemoryStore.STATUS_COMPLETED)
                 memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, doneSummary)
                 activeTaskId = -1L

@@ -9,6 +9,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import com.daksh.assistant.media.ReferencePhotoManager
+import com.daksh.assistant.memory.AutoMemoryManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -141,6 +142,7 @@ import com.daksh.assistant.data.PersonaRegistry
 import com.daksh.assistant.data.ToolsConfig
 import com.daksh.assistant.memory.TaskLogEntry
 import com.daksh.assistant.memory.TaskMemoryStore
+import com.daksh.assistant.notifications.NotificationPrefs
 import com.daksh.assistant.ui.theme.AmberWash
 import com.daksh.assistant.ui.theme.DangerWash
 import com.daksh.assistant.ui.theme.EmeraldBorder
@@ -209,17 +211,25 @@ fun SettingsTabScreen(
     onToggleTool: (DakshTool, Boolean) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     var currentSubPage by rememberSaveable { mutableStateOf(SettingsSubPage.MENU) }
     var toolsSearchQuery by rememberSaveable { mutableStateOf("") }
     val managedKeys by ApiKeyManager.keysFlow.collectAsStateWithLifecycle()
     val humanVoiceEnabled by ElevenLabsTtsClient.humanVoiceEnabledFlow.collectAsStateWithLifecycle()
     val feelingsModeEnabled by ElevenLabsTtsClient.feelingsModeEnabledFlow.collectAsStateWithLifecycle()
+    val appPolicies by NotificationPrefs.appPoliciesFlow.collectAsStateWithLifecycle()
+    LaunchedEffect(Unit) {
+        NotificationPrefs.refreshAllAppPolicies(context)
+    }
     val geminiKeyCount = remember(managedKeys) {
         managedKeys.count { it.provider == ApiProvider.GEMINI && it.isEnabled }
     }
     val enabledToolsCount = remember(uiState.toolsConfig) {
         DakshTool.entries.count { uiState.toolsConfig.isEnabled(it) }
+    }
+    val activeNotifAppsCount = remember(appPolicies) {
+        appPolicies.values.count { it.anyEnabled }
     }
     val grantedPermsCount = remember(
         hasOverlayPermission,
@@ -286,8 +296,8 @@ fun SettingsTabScreen(
 
                         SettingsMenuCard(
                             icon = Icons.Rounded.VolumeUp,
-                            title = "वॉइस इंजन (Voice Provider)",
-                            subtitle = "Offline / Phone TTS (डिफ़ॉल्ट 0₹), इंसानी आवाज़ व Feelings Demo",
+                            title = "Voice Provider",
+                            subtitle = "ElevenLabs & Offline TTS",
                             badgeText = when {
                                 humanVoiceEnabled && feelingsModeEnabled -> "FEELINGS"
                                 humanVoiceEnabled -> "ELEVENLABS"
@@ -331,6 +341,20 @@ fun SettingsTabScreen(
                             onClick = {
                                 focusManager.clearFocus()
                                 currentSubPage = SettingsSubPage.TOOLS_PLUGINS
+                            },
+                        )
+
+                        SettingsMenuCard(
+                            icon = Icons.Rounded.NotificationsNone,
+                            title = "नोटिफिकेशन व ऑटो-रिप्लाई",
+                            subtitle = "WhatsApp, Business, Instagram, Messenger, Telegram व SMS (पढ़ें / पूछें / ऑटो-रिप्लाई)",
+                            badgeText = "$activeNotifAppsCount/${appPolicies.size.coerceAtLeast(6)} ON",
+                            badgeColor = if (activeNotifAppsCount > 0 && isNotificationListenerEnabled) SignalEmerald else SignalAmber,
+                            accentColor = EmeraldPrimary,
+                            testTag = "settings_menu_notification_auto_reply",
+                            onClick = {
+                                focusManager.clearFocus()
+                                currentSubPage = SettingsSubPage.NOTIFICATION_AUTO_REPLY
                             },
                         )
 
@@ -423,8 +447,8 @@ fun SettingsTabScreen(
 
                     SettingsSubPage.VOICE_PROVIDER -> {
                         SettingsSubPageTopBar(
-                            title = "वॉइस इंजन (Voice Provider)",
-                            subtitle = "Offline TTS या ElevenLabs (BYOK) हिंदी आवाज़ व सैंपल प्रीव्यू",
+                            title = "Voice Provider",
+                            subtitle = "ElevenLabs & Offline TTS",
                             accentColor = TealCyan,
                             onBack = {
                                 focusManager.clearFocus()
@@ -483,6 +507,8 @@ fun SettingsTabScreen(
                         )
 
                         ReferenceFacePhotoCard(activePersona = activePersona)
+
+                        AutoMemoryManagementCard(activePersona = activePersona)
                     }
 
                     SettingsSubPage.TOOLS_PLUGINS -> {
@@ -547,6 +573,24 @@ fun SettingsTabScreen(
                             toolsConfig = uiState.toolsConfig,
                             onToggleTool = onToggleTool,
                             onOpenApiKeys = { currentSubPage = SettingsSubPage.API_KEYS_MODEL },
+                        )
+                    }
+
+                    SettingsSubPage.NOTIFICATION_AUTO_REPLY -> {
+                        SettingsSubPageTopBar(
+                            title = "नोटिफिकेशन व ऑटो-रिप्लाई",
+                            subtitle = "WhatsApp, Business, Instagram, Messenger, Telegram व SMS हब",
+                            accentColor = EmeraldPrimary,
+                            onBack = {
+                                focusManager.clearFocus()
+                                currentSubPage = SettingsSubPage.MENU
+                            },
+                        )
+
+                        NotificationAutoReplyHubPanel(
+                            isNotificationListenerEnabled = isNotificationListenerEnabled,
+                            onOpenNotificationListenerSettings = onOpenNotificationListenerSettings,
+                            accentColor = EmeraldPrimary,
                         )
                     }
 
@@ -2849,6 +2893,139 @@ private fun ReferenceFacePhotoCard(
                                 text = "+ फोटो $slot चुनें",
                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                                 color = TextPrimary,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AutoMemoryManagementCard(
+    activePersona: PersonaConfig,
+) {
+    val context = LocalContext.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val accent = Color(activePersona.primaryColorHex)
+    val facts by AutoMemoryManager.factsFlow.collectAsStateWithLifecycle()
+
+    LaunchedEffect(Unit) {
+        AutoMemoryManager.warmUpIo(context)
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(InputSurface.copy(alpha = 0.78f))
+            .border(1.dp, accent.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+            .padding(14.dp)
+            .testTag("auto_memory_card"),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Memory,
+                    contentDescription = "Auto Memory",
+                    tint = accent,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = "Auto Memory",
+                    style = MaterialTheme.typography.titleSmall.copy(
+                        fontWeight = FontWeight.Bold,
+                    ),
+                    color = TextPrimary,
+                )
+            }
+            if (facts.isNotEmpty()) {
+                TextButton(
+                    onClick = {
+                        scope.launch {
+                            AutoMemoryManager.clearAllFactsIo(context)
+                        }
+                    },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("auto_memory_clear_all_button"),
+                ) {
+                    Text(
+                        text = "Clear All",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = SignalDanger,
+                    )
+                }
+            }
+        }
+
+        Text(
+            text = "Non-sensitive user preferences, goals, and remembered facts are saved automatically for personalized replies. Passwords, OTPs, PINs, and financial details are never saved.",
+            style = MaterialTheme.typography.labelSmall.copy(lineHeight = 16.sp),
+            color = TextMuted,
+        )
+
+        if (facts.isEmpty()) {
+            Text(
+                text = "No saved memory facts yet.",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextMuted,
+            )
+        } else {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                facts.forEach { fact ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(PanelElevated.copy(alpha = 0.85f))
+                            .border(1.dp, EmeraldSubtleBorder, RoundedCornerShape(10.dp))
+                            .padding(start = 10.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(vertical = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = fact.category,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = accent,
+                            )
+                            Text(
+                                text = fact.factText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextPrimary,
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                scope.launch {
+                                    AutoMemoryManager.deleteFactIo(context, fact.id)
+                                }
+                            },
+                            modifier = Modifier.testTag("auto_memory_delete_fact_${fact.id}"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.DeleteOutline,
+                                contentDescription = "Delete memory fact",
+                                tint = SignalDanger,
+                                modifier = Modifier.size(18.dp),
                             )
                         }
                     }

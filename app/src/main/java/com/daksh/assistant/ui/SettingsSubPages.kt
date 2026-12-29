@@ -101,6 +101,7 @@ enum class SettingsSubPage {
     VOICE_PROVIDER,
     BUBBLE_AVATAR,
     TOOLS_PLUGINS,
+    NOTIFICATION_AUTO_REPLY,
     PERMISSIONS_ACCESSIBILITY,
 }
 
@@ -378,7 +379,7 @@ internal fun MultiGeminiKeyManagerPanel(
                                 testingIds = testingIds - entry.id
                                 Toast.makeText(
                                     context,
-                                    "${entry.label}: ${if (res.success) "OK (${res.latencyMs}ms)" else res.message}",
+                                    "${entry.label}: ${res.message}",
                                     Toast.LENGTH_SHORT,
                                 ).show()
                             }
@@ -427,20 +428,25 @@ private fun MultiKeyItemCard(
     onTest: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    val now = remember(entry.cooldownUntilMs, entry.lastStatus, entry.isEnabled) {
+    val now = remember(entry.cooldownUntilMs, entry.lastStatus, entry.isEnabled, entry.lastTestedAtMs) {
         System.currentTimeMillis()
     }
     val remainingSec = ((entry.cooldownUntilMs - now) / 1000L).coerceAtLeast(0L)
-    val isFailed = entry.lastStatus.contains("INVALID", ignoreCase = true) ||
-        entry.lastStatus.contains("FAIL", ignoreCase = true) ||
+    val isInvalidKey = entry.lastStatus.contains("INVALID", ignoreCase = true) ||
+        entry.lastStatus.contains("HTTP 401", ignoreCase = true) ||
+        entry.lastStatus.contains("HTTP 403", ignoreCase = true)
+    val is429Limit = entry.lastStatus.contains("429", ignoreCase = true)
+    val isOtherFailure = entry.lastStatus.contains("FAIL", ignoreCase = true) ||
         entry.lastStatus.contains("HTTP 40", ignoreCase = true)
-    val isCooling = entry.isEnabled && entry.cooldownUntilMs > now && !isFailed
+    val isCooling = entry.isEnabled && entry.cooldownUntilMs > now && !isInvalidKey && !is429Limit && !isOtherFailure
 
     val (statusText, statusColor, statusBg) = when {
         !entry.isEnabled -> Triple("OFF", TextMuted, PanelElevated)
-        isFailed -> Triple("FAILED", SignalDanger, DangerWash)
+        isInvalidKey -> Triple("INVALID KEY", SignalDanger, DangerWash)
+        is429Limit -> Triple("429 LIMIT", SignalAmber, AmberWash)
+        isOtherFailure -> Triple(entry.lastStatus.ifBlank { "FAILED" }, SignalDanger, DangerWash)
         isCooling -> Triple("COOLDOWN ${remainingSec}s", SignalAmber, AmberWash)
-        isActive -> Triple("ACTIVE", SignalEmerald, EmeraldGlowWash)
+        entry.lastStatus.startsWith("ACTIVE") || isActive -> Triple("ACTIVE ✅", SignalEmerald, EmeraldGlowWash)
         else -> Triple("READY", NeonMint, PanelElevated)
     }
 

@@ -10,13 +10,16 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 enum class ApiProvider(
     val id: String,
@@ -102,10 +105,25 @@ object ApiKeyManager {
     private const val COOLDOWN_NETWORK_MS = 25_000L
     private const val COOLDOWN_AUTH_MS = 120_000L
 
-    private const val GEMINI_TEST_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent"
+    private const val GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+    private val GEMINI_TEST_CHAIN = listOf(
+        GeminiModels.FLASH_LITE, // gemini-3.5-flash-lite
+        GeminiModels.FLASH_31,   // gemini-3.1-flash-lite
+        GeminiModels.FLASH_38,   // gemini-3.8-flash
+    )
     private const val GROQ_TEST_URL = "https://api.groq.com/openai/v1/chat/completions"
     private const val FIREWORKS_TEST_URL = "https://api.fireworks.ai/inference/v1/chat/completions"
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+
+    private val fastKeyTestClient: OkHttpClient by lazy {
+        SharedHttpClient.apiClient.newBuilder()
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .writeTimeout(4, TimeUnit.SECONDS)
+            .callTimeout(6, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
 
     private val lock = Any()
 
@@ -348,7 +366,7 @@ object ApiKeyManager {
                 if (entry.id == id) {
                     entry.copy(
                         cooldownUntilMs = 0L,
-                        lastStatus = "OK",
+                        lastStatus = "ACTIVE ✅",
                         lastLatencyMs = if (latencyMs > 0L) latencyMs else entry.lastLatencyMs,
                         lastTestedAtMs = now,
                         failureCount = 0,
@@ -379,11 +397,13 @@ object ApiKeyManager {
                 401, 403 -> COOLDOWN_AUTH_MS
                 else -> COOLDOWN_NETWORK_MS
             }
-            val statusLabel = when (httpCode) {
-                429 -> "429 COOLDOWN"
-                401, 403 -> "INVALID KEY"
-                503 -> "503 BUSY"
-                null -> "TIMEOUT"
+            val statusLabel = when {
+                httpCode == 429 -> "429 LIMIT"
+                httpCode == 401 || httpCode == 403 ||
+                    errorDetail.contains("API_KEY_INVALID", ignoreCase = true) ||
+                    errorDetail.contains("API key not valid", ignoreCase = true) -> "INVALID KEY"
+                httpCode == 503 -> "503 BUSY"
+                httpCode == null -> "TIMEOUT"
                 else -> "HTTP $httpCode"
             }
 
@@ -420,33 +440,111 @@ object ApiKeyManager {
         }
     }
 
+    fun recordExternalTestResult(
+        provider: ApiProvider,
+        keyValue: String,
+        result: ConnectionResult,
+    ) {
+        val cleaned = keyValue.trim()
+        if (cleaned.isEmpty()) return
+        val match = _keysFlow.value.firstOrNull {
+            it.provider == provider && it.keyValue == cleaned
+        } ?: return
+        when (result) {
+            is ConnectionResult.Success -> markKeySuccess(match.id, result.latencyMs)
+            is ConnectionResult.Failure -> markKeyFailed(match.id, result.httpCode, result.message)
+        }
+    }
+
     suspend fun testKey(id: String): ApiKeyTestResult = withContext(Dispatchers.IO) {
         val entry = _keysFlow.value.firstOrNull { it.id == id }
             ?: return@withContext ApiKeyTestResult(id, false, null, 0L, "Key not found")
 
         val startMs = System.currentTimeMillis()
         try {
-            val request = when (entry.provider) {
-                ApiProvider.GEMINI -> {
-                    val body = JSONObject()
-                        .put(
-                            "contents",
-                            JSONArray().put(
-                                JSONObject().put(
-                                    "parts",
-                                    JSONArray().put(JSONObject().put("text", "Reply OK")),
-                                ),
+            if (entry.provider == ApiProvider.GEMINI) {
+                val payload = JSONObject()
+                    .put(
+                        "contents",
+                        JSONArray().put(
+                            JSONObject().put(
+                                "parts",
+                                JSONArray().put(JSONObject().put("text", "Reply OK")),
                             ),
-                        )
-                        .put("generationConfig", JSONObject().put("maxOutputTokens", 8))
-                        .toString()
-                    Request.Builder()
-                        .url(GEMINI_TEST_URL)
+                        ),
+                    )
+                    .put("generationConfig", JSONObject().put("maxOutputTokens", 8))
+                    .toString()
+
+                var lastHttpCode: Int? = null
+                var lastDetail = "No model responded"
+
+                for (modelId in GEMINI_TEST_CHAIN) {
+                    val req = Request.Builder()
+                        .url("$GEMINI_API_BASE/$modelId:generateContent")
                         .addHeader("Content-Type", "application/json")
                         .addHeader("x-goog-api-key", entry.keyValue)
-                        .post(body.toRequestBody(JSON_MEDIA))
+                        .post(payload.toRequestBody(JSON_MEDIA))
                         .build()
+
+                    try {
+                        fastKeyTestClient.newCall(req).execute().use { response ->
+                            val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                            val bodyText = response.body?.string().orEmpty()
+                            if (response.isSuccessful) {
+                                markKeySuccess(entry.id, latency)
+                                return@withContext ApiKeyTestResult(
+                                    keyId = entry.id,
+                                    success = true,
+                                    httpCode = response.code,
+                                    latencyMs = latency,
+                                    message = "ACTIVE ✅ ($modelId · ${latency}ms)",
+                                )
+                            } else {
+                                lastHttpCode = response.code
+                                lastDetail = extractErrorMessage(bodyText).ifBlank { "HTTP ${response.code}" }
+                                val isInvalidKey = response.code == 401 ||
+                                    response.code == 403 ||
+                                    lastDetail.contains("API_KEY_INVALID", ignoreCase = true) ||
+                                    lastDetail.contains("API key not valid", ignoreCase = true)
+                                if (isInvalidKey) {
+                                    markKeyFailed(entry.id, 401, lastDetail)
+                                    return@withContext ApiKeyTestResult(
+                                        keyId = entry.id,
+                                        success = false,
+                                        httpCode = response.code,
+                                        latencyMs = latency,
+                                        message = "INVALID KEY (HTTP ${response.code})",
+                                    )
+                                }
+                            }
+                        }
+                    } catch (_: SocketTimeoutException) {
+                        lastHttpCode = null
+                        lastDetail = "6s Timeout ($modelId)"
+                    } catch (_: InterruptedIOException) {
+                        lastHttpCode = null
+                        lastDetail = "6s Timeout ($modelId)"
+                    }
                 }
+
+                val totalLatency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                markKeyFailed(entry.id, lastHttpCode, lastDetail)
+                val finalMsg = when (lastHttpCode) {
+                    429 -> "429 LIMIT: ${lastDetail.take(70)}"
+                    null -> lastDetail
+                    else -> "HTTP $lastHttpCode: ${lastDetail.take(70)}"
+                }
+                return@withContext ApiKeyTestResult(
+                    keyId = entry.id,
+                    success = false,
+                    httpCode = lastHttpCode,
+                    latencyMs = totalLatency,
+                    message = finalMsg,
+                )
+            }
+
+            val request = when (entry.provider) {
                 ApiProvider.GROQ -> {
                     val body = JSONObject()
                         .put("model", "llama-3.1-8b-instant")
@@ -487,9 +585,10 @@ object ApiKeyManager {
                         .post(body.toRequestBody(JSON_MEDIA))
                         .build()
                 }
+                ApiProvider.GEMINI -> error("Handled above")
             }
 
-            SharedHttpClient.apiClient.newCall(request).execute().use { response ->
+            fastKeyTestClient.newCall(request).execute().use { response ->
                 val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
                 val bodyText = response.body?.string().orEmpty()
                 if (response.isSuccessful) {
@@ -499,7 +598,7 @@ object ApiKeyManager {
                         success = true,
                         httpCode = response.code,
                         latencyMs = latency,
-                        message = "Connected (${latency}ms)",
+                        message = "ACTIVE ✅ (${latency}ms)",
                     )
                 } else {
                     val detail = extractErrorMessage(bodyText).ifBlank { "HTTP ${response.code}" }
@@ -514,6 +613,10 @@ object ApiKeyManager {
                 }
             }
         } catch (_: SocketTimeoutException) {
+            val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            markKeyFailed(entry.id, null, "Timeout")
+            ApiKeyTestResult(entry.id, false, null, latency, "Timeout (${latency}ms)")
+        } catch (_: InterruptedIOException) {
             val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
             markKeyFailed(entry.id, null, "Timeout")
             ApiKeyTestResult(entry.id, false, null, latency, "Timeout (${latency}ms)")

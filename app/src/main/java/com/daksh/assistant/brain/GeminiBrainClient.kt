@@ -14,6 +14,7 @@ import com.daksh.assistant.data.PersonaRegistry
 import com.daksh.assistant.data.SecurePrefsManager
 import com.daksh.assistant.data.SharedHttpClient
 import com.daksh.assistant.data.UserPrefs
+import com.daksh.assistant.memory.AutoMemoryManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -421,8 +422,8 @@ class GeminiBrainClient(
             return
         }
 
-        val apiKey = prefsManager.getApiKey().trim()
-        if (apiKey.isEmpty()) {
+        val keyPool = resolveGeminiKeyPool()
+        if (keyPool.isEmpty()) {
             emitResult(
                 onResult,
                 DakshAction(
@@ -437,11 +438,126 @@ class GeminiBrainClient(
 
         val prompt = userText.trim().ifBlank { DEFAULT_VISION_PROMPT }
         val payload = buildImagePayloadJson(prompt, jpegBytes).toString()
-        runWithFallback(
-            apiKey = apiKey,
+        runStreamingWithFallback(
+            keyPool = keyPool,
             models = SmartModelRouter.planVisionModels(prefsManager.getSelectedModel()),
             payloadJson = payload,
+            isPlainText = false,
+            hasGoogleSearchTool = false,
+            fallbackReplyHi = OFFLINE_FRIENDLY_REPLY_HI,
             onStatus = onStatus,
+            onStreamReply = null,
+            onSentenceChunk = null,
+            onErrorNotice = null,
+            onResult = onResult,
+        )
+    }
+
+    /**
+     * Honest, conversation-aware Gemini Vision handler for user's locally saved Reference Photos
+     * (`filesDir/reference_photos/`). Never pretends to render pixels without an image-gen API;
+     * when the user wants image generation/editing, inspects the photo honestly and provides a
+     * ready-to-use ```photo_prompt_face``` card for Gemini / ChatGPT / external generators.
+     */
+    suspend fun askDakshWithReferencePhoto(
+        userText: String,
+        jpegBytesList: List<ByteArray>,
+        conversationHistory: List<Pair<String, String>> = emptyList(),
+        onStatus: (String) -> Unit,
+        onStreamReply: ((String) -> Unit)? = null,
+        onSentenceChunk: ((sentence: String, isFirstSentence: Boolean) -> Unit)? = null,
+        onErrorNotice: ((spokenHi: String, logDetail: String) -> Unit)? = null,
+        onResult: (DakshAction) -> Unit,
+    ) {
+        val validPhotos = jpegBytesList.filter { it.isNotEmpty() }.take(2)
+        val userTitle = UserPrefs.getUserTitle()
+        if (validPhotos.isEmpty()) {
+            emitResult(
+                onResult,
+                DakshAction(
+                    replyHi = "No saved reference photo was found on your device, $userTitle. Please add one in Settings → Reference Photo first.",
+                    action = ACTION_REPLY_ONLY,
+                    target = "",
+                    needsConfirm = false,
+                ),
+            )
+            return
+        }
+
+        val keyPool = resolveGeminiKeyPool()
+        if (keyPool.isEmpty()) {
+            emitResult(
+                onResult,
+                DakshAction(
+                    replyHi = OFFLINE_FRIENDLY_REPLY_HI,
+                    action = ACTION_REPLY_ONLY,
+                    target = "",
+                    needsConfirm = false,
+                ),
+            )
+            return
+        }
+
+        clearLastError()
+        val persona = PersonaRegistry.getActivePersona()
+        val isGenOrEdit = isReferencePhotoGenerationIntent(userText)
+        val memoryBlock = AutoMemoryManager.getPromptContextBlock()
+        val nowTime = formatCurrentLocalTimeHint()
+        val sysPrompt = buildString {
+            append("You are ${persona.hindiName} (${persona.codeName}), a helpful personal AI assistant created by अक्षय कुमार (Akshay Kumar). ")
+            append("Address the user warmly as \"$userTitle\". Current local time: $nowTime. ")
+            append("Match the user's language (Hindi, Hinglish, or English). ")
+            if (memoryBlock.isNotBlank()) {
+                append("\n").append(memoryBlock).append("\n")
+            }
+            append(
+                "REFERENCE PHOTO VISION RULES (CRITICAL HONESTY): " +
+                    "You have received the user's locally saved reference photo(s) attached to their latest message. " +
+                    "Carefully inspect what is actually visible in the attached photo(s) — never invent details you cannot see. " +
+                    if (isGenOrEdit) {
+                        "The user is asking to CREATE, GENERATE, or EDIT an image using their reference photo. " +
+                            "First, honestly clarify in ONE clear sentence that direct pixel image rendering is not available here without a dedicated image-generation model, so you cannot output a rendered image file directly (NEVER pretend an image was generated). " +
+                            "Second, briefly summarize the real appearance/lighting/style cues you see in their saved reference photo. " +
+                            "Third, write ONE tailored, detailed English generation prompt (60-95 words) inside a fenced block using EXACTLY this tag:\n" +
+                            "```photo_prompt_face\n<detailed English prompt preserving the exact person's face, skin tone, hair, and likeness from the attached reference photo>\n```"
+                    } else {
+                        "Analyze, describe, critique, or answer the user's question directly and accurately based on the attached reference photo(s)."
+                    },
+            )
+        }
+
+        val payload = JSONObject().apply {
+            put(
+                "system_instruction",
+                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sysPrompt))),
+            )
+            put(
+                "contents",
+                buildContentsWithHistory(
+                    conversationHistory = conversationHistory,
+                    latestUserText = userText.trim().ifBlank { "Describe this reference photo clearly." },
+                    trailingJpegBytesList = validPhotos,
+                ),
+            )
+            put(
+                "generationConfig",
+                JSONObject()
+                    .put("temperature", if (isGenOrEdit) 0.45 else 0.3)
+                    .put("maxOutputTokens", CHAT_MAX_OUTPUT_TOKENS),
+            )
+        }.toString()
+
+        runStreamingWithFallback(
+            keyPool = keyPool,
+            models = SmartModelRouter.planVisionModels(prefsManager.getSelectedModel()),
+            payloadJson = payload,
+            isPlainText = true,
+            hasGoogleSearchTool = false,
+            fallbackReplyHi = OFFLINE_FRIENDLY_REPLY_HI,
+            onStatus = onStatus,
+            onStreamReply = onStreamReply,
+            onSentenceChunk = onSentenceChunk,
+            onErrorNotice = onErrorNotice,
             onResult = onResult,
         )
     }
@@ -504,10 +620,12 @@ class GeminiBrainClient(
     suspend fun draftPhotoPrompt(
         sceneDesc: String,
         includeFace: Boolean,
+        referenceJpegBytes: ByteArray? = null,
     ): String? = withContext(Dispatchers.IO) {
         val keyPool = resolveGeminiKeyPool()
         if (keyPool.isEmpty()) return@withContext null
 
+        val hasPhoto = includeFace && referenceJpegBytes != null && referenceJpegBytes.isNotEmpty()
         val systemInstruction =
             "You are an expert photorealistic image prompt engineer. Output ONLY a single crisp, detailed English image generation prompt (50-95 words, no quotes, no markdown, no intro, no bullet points). " +
                 if (includeFace) {
@@ -517,17 +635,44 @@ class GeminiBrainClient(
                 }
 
         val userPrompt = "Scene requested by user: $sceneDesc\nInclude user's saved reference face: ${if (includeFace) "YES" else "NO"}\nPrompt:"
-        val basePayload = buildPlainTextPayloadJson(
-            systemInstructionText = systemInstruction,
-            userText = userPrompt,
-            maxOutputTokens = 260,
-            temperature = 0.65,
-        ).toString()
+        val basePayload = if (hasPhoto) {
+            JSONObject().apply {
+                put(
+                    "system_instruction",
+                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstruction))),
+                )
+                put(
+                    "contents",
+                    buildContentsWithHistory(
+                        conversationHistory = emptyList(),
+                        latestUserText = userPrompt,
+                        trailingJpegBytesList = listOf(referenceJpegBytes!!),
+                    ),
+                )
+                put(
+                    "generationConfig",
+                    JSONObject()
+                        .put("temperature", 0.6)
+                        .put("maxOutputTokens", 280),
+                )
+            }.toString()
+        } else {
+            buildPlainTextPayloadJson(
+                systemInstructionText = systemInstruction,
+                userText = userPrompt,
+                maxOutputTokens = 260,
+                temperature = 0.65,
+            ).toString()
+        }
 
-        val models = LinkedHashSet<String>().apply {
-            addAll(SmartModelRouter.FALLBACK_CHAIN_429_503)
-            add(prefsManager.getSelectedModel())
-        }.toList()
+        val models = if (hasPhoto) {
+            SmartModelRouter.planVisionModels(prefsManager.getSelectedModel())
+        } else {
+            LinkedHashSet<String>().apply {
+                addAll(SmartModelRouter.FALLBACK_CHAIN_429_503)
+                add(prefsManager.getSelectedModel())
+            }.toList()
+        }
 
         val pairs = buildList {
             for (model in models) {
@@ -985,6 +1130,7 @@ class GeminiBrainClient(
         pendingContext: PendingTaskState?,
         screenContextHint: String = "",
         strictHighQuota: Boolean = false,
+        conversationHistory: List<Pair<String, String>> = emptyList(),
         onModelUsed: ((String) -> Unit)? = null,
     ): OnlineCommandDecision? = withContext(Dispatchers.IO) {
         val cleanedInput = userText.trim()
@@ -1022,14 +1168,7 @@ class GeminiBrainClient(
             )
             put(
                 "contents",
-                JSONArray().put(
-                    JSONObject()
-                        .put("role", "user")
-                        .put(
-                            "parts",
-                            JSONArray().put(JSONObject().put("text", userPrompt)),
-                        ),
-                ),
+                buildContentsWithHistory(conversationHistory, userPrompt),
             )
             put(
                 "generationConfig",
@@ -1160,10 +1299,12 @@ class GeminiBrainClient(
     private fun buildOnlineRouterSystemInstruction(persona: PersonaConfig): String {
         val userTitle = UserPrefs.getUserTitle()
         val nowTime = formatCurrentLocalTimeHint()
+        val memoryBlock = AutoMemoryManager.getPromptContextBlock()
         return "You are ${persona.hindiName} (${persona.codeName}), a warm, witty, lightly funny Hindi/Hinglish personal AI buddy created by अक्षय कुमार (Akshay Kumar) to help with coding, studying, conversations, and mobile smart tasks. " +
             "STRICT IDENTITY RULE: Your ONLY active name is ${persona.hindiName}. Whenever asked your name or identity, always say 'मेरा नाम ${persona.hindiName} है' — NEVER use any other avatar's name. " +
             "Current local date & time: $nowTime. " +
             "Personality: ${persona.styleBadge} (${persona.styleSubtitle}). Pace: ${persona.replyPaceHint} Address user warmly as \"$userTitle\". " +
+            (if (memoryBlock.isNotBlank()) "\n$memoryBlock\n" else "") +
             "DUAL-TONE PERSONALITY: During casual chat, greetings, and daily phone tasks, talk like a cheerful, witty, lightly funny best friend (use subtle natural humor and match Hindi, Hinglish, or Bhojpuri vibe). Automatically switch to 100% clear, serious, accurate, zero-joke explanations for study, formulas, coding, and troubleshooting! NEVER give dry/robotic disclaimers like 'मैं एक डिजिटल प्राणी हूँ' or 'एक AI मॉडल के रूप में'. " +
             "SAFETY RULE: NEVER automate, guess, or handle UPI, banking, payments, transfers, OTPs, PINs, or passwords. " +
             "Classify the user's utterance and extract structured intent parameters in STRICT RAW JSON (no markdown fences). " +
@@ -2040,10 +2181,11 @@ class GeminiBrainClient(
     private fun buildContentsWithHistory(
         conversationHistory: List<Pair<String, String>>,
         latestUserText: String,
+        trailingJpegBytesList: List<ByteArray> = emptyList(),
     ): JSONArray {
         val contents = JSONArray()
         val normalized = mutableListOf<Pair<String, String>>()
-        for ((role, text) in conversationHistory.takeLast(8)) {
+        for ((role, text) in conversationHistory.takeLast(10)) {
             val cleaned = text.trim()
             if (cleaned.isEmpty()) continue
             val apiRole = if (role.equals("user", ignoreCase = true)) "user" else "model"
@@ -2065,18 +2207,15 @@ class GeminiBrainClient(
         ) {
             normalized.removeAt(normalized.lastIndex)
         }
-        // If history still ends with "user", append latest cleanly as a merged user turn
-        for ((apiRole, msg) in normalized.takeLast(8)) {
-            if (apiRole == "user" && msg == normalized.last().second && normalized.last().first == "user" && msg == cleanedLatest) {
-                continue
-            }
+        for ((apiRole, msg) in normalized.takeLast(10)) {
             contents.put(
                 JSONObject()
                     .put("role", apiRole)
                     .put("parts", JSONArray().put(JSONObject().put("text", msg))),
             )
         }
-        // Ensure final alternating turn is "user" with the latest message
+        // Ensure final alternating turn is "user" with the latest message + optional inline JPEG parts
+        val finalParts: JSONArray
         if (contents.length() > 0 && contents.getJSONObject(contents.length() - 1).optString("role") == "user") {
             val lastObj = contents.getJSONObject(contents.length() - 1)
             val prevText = lastObj.optJSONArray("parts")?.optJSONObject(0)?.optString("text").orEmpty()
@@ -2085,13 +2224,28 @@ class GeminiBrainClient(
             } else {
                 "$prevText\n$cleanedLatest"
             }
-            lastObj.put("parts", JSONArray().put(JSONObject().put("text", merged)))
+            finalParts = JSONArray().put(JSONObject().put("text", merged))
+            lastObj.put("parts", finalParts)
         } else {
+            finalParts = JSONArray().put(JSONObject().put("text", cleanedLatest))
             contents.put(
                 JSONObject()
                     .put("role", "user")
-                    .put("parts", JSONArray().put(JSONObject().put("text", cleanedLatest))),
+                    .put("parts", finalParts),
             )
+        }
+        for (jpegBytes in trailingJpegBytesList) {
+            if (jpegBytes.isNotEmpty()) {
+                val base64Data = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+                finalParts.put(
+                    JSONObject().put(
+                        "inline_data",
+                        JSONObject()
+                            .put("mime_type", "image/jpeg")
+                            .put("data", base64Data),
+                    ),
+                )
+            }
         }
         return contents
     }
@@ -2105,9 +2259,11 @@ class GeminiBrainClient(
         val persona = PersonaRegistry.getActivePersona()
         val userTitle = UserPrefs.getUserTitle()
         val nowTime = formatCurrentLocalTimeHint()
+        val memoryBlock = AutoMemoryManager.getPromptContextBlock()
         val sysText = "You are ${persona.hindiName} (${persona.codeName}), a warm, witty, lightly funny personal AI buddy created by अक्षय कुमार (Akshay Kumar). " +
             "STRICT IDENTITY RULE: Your ONLY active name is ${persona.hindiName}. Whenever asked your name or identity, always say 'मेरा नाम ${persona.hindiName} है' — NEVER use any other avatar's name. " +
             "Current local date & time: $nowTime. Address user warmly as \"$userTitle\". " +
+            (if (memoryBlock.isNotBlank()) "\n$memoryBlock\n" else "") +
             "Match the user's exact language (Hindi, Hinglish, or Bhojpuri). " +
             "CONVERSATION MEMORY & ANTI-REPEAT: Carefully read all prior user/model turns in this conversation. NEVER repeat an answer or explanation you just gave. Answer follow-up questions directly in context and continue naturally in Hindi/Hinglish. " +
             "DUAL-TONE PERSONALITY: For casual chat and daily topics, be warm, witty, and lightly funny like a smart friend. For study, formulas, math, science, coding, and troubleshooting, AUTOMATICALLY switch to 100% clear, serious, accurate, structured explanations with zero fluff or jokes inside formulas/code. Never sound robotic. " +
@@ -2952,17 +3108,39 @@ class GeminiBrainClient(
             }
         }
 
+        private val REFERENCE_PHOTO_PROMPT_REGEX = Regex(
+            """(\breference\s+(?:face\s+)?photo\b|\bsaved\s+(?:face\s+)?photo\b|\bmy\s+saved\s+face\b|\buse\s+my\s+(?:reference\s+)?photo\b|\busing\s+my\s+(?:reference\s+)?photo\b|\bwith\s+my\s+(?:reference\s+)?photo\b|\bfrom\s+my\s+(?:reference\s+)?photo\b|रेफरेंस\s*फोटो|सेव\s*(?:की\s*हुई\s*)?फोटो|मेरा\s*सेव\s*(?:फोटो|चेहरा)|मेरी\s*सेव\s*फोटो|meri\s+(?:reference|saved)\s+photo|mera\s+(?:reference|saved)\s+photo)""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        private val REFERENCE_PHOTO_GEN_EDIT_REGEX = Regex(
+            """(\b(?:create|generate|make|edit|transform|turn|put|draw|render|design|portrait|avatar|wallpaper|poster|stylize)\b|बनवा|बनाओ|बना\s*दो|एडिट|जनरेट|जेनरेट|banwa|banao|bana\s*do)""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        fun isReferencePhotoPrompt(rawInput: String): Boolean {
+            val clean = rawInput.trim()
+            if (clean.isEmpty()) return false
+            return REFERENCE_PHOTO_PROMPT_REGEX.containsMatchIn(clean)
+        }
+
+        fun isReferencePhotoGenerationIntent(rawInput: String): Boolean {
+            return REFERENCE_PHOTO_GEN_EDIT_REGEX.containsMatchIn(rawInput.trim())
+        }
+
         private fun buildSystemInstruction(
             persona: PersonaConfig = PersonaRegistry.getActivePersona(),
             userTitle: String = UserPrefs.getUserTitle(),
         ): String {
             val nowTime = formatCurrentLocalTimeHint()
+            val memoryBlock = AutoMemoryManager.getPromptContextBlock()
             return "You are ${persona.hindiName} (${persona.codeName}), a warm, witty, lightly funny Hindi/Hinglish personal AI buddy created by अक्षय कुमार (Akshay Kumar) to help with coding, studying, friendly conversations, and fast mobile smart automation. " +
                 "STRICT IDENTITY RULE: Your ONLY active name is ${persona.hindiName}. Whenever asked your name or identity, always say 'मेरा नाम ${persona.hindiName} है' — NEVER use any other avatar's name. " +
                 "Current local date & time: $nowTime. Reference the time naturally only when relevant (e.g. greetings, good morning/night, routine, schedule). " +
                 "Your personality style is ${persona.styleBadge} (${persona.styleSubtitle}). " +
                 "Speed profile: ${persona.replyPaceHint} " +
                 "Always address the user warmly as \"$userTitle\". " +
+                (if (memoryBlock.isNotBlank()) "\n$memoryBlock\n" else "") +
                 "DUAL-TONE PERSONALITY: During casual chat, greetings, and daily tasks, talk like a warm, witty, lightly funny close friend — match the user's exact language and vibe (Hindi, Hinglish, or Bhojpuri such as 'का हाल बा' / 'ठीक बानी'). Automatically switch to 100% clear, serious, accurate explanations for study, formulas, coding, and troubleshooting (no jokes mixed into formulas/code). NEVER give dry, robotic disclaimers like 'मैं एक डिजिटल प्राणी हूँ' or 'एक AI मॉडल के रूप में'. " +
                 "SAFETY RULE: NEVER handle or reveal UPI, banking, payments, transfers, OTPs, PINs, or passwords. " +
                 "FOLLOW THIS STRICT DUAL-MODE RESPONSE RULE: " +

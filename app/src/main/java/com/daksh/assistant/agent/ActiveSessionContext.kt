@@ -25,6 +25,12 @@ object ActiveSessionContext {
         val changedScreen: Boolean,
     )
 
+    data class FollowUpSnapshot(
+        val lastOpenedApp: String = "",
+        val activePackage: String = "",
+        val awaitingFollowUp: Boolean = false,
+    )
+
     data class Snapshot(
         val originalGoal: String = "",
         val lockedActionType: String = ACTION_LOCK_NONE,
@@ -46,6 +52,18 @@ object ActiveSessionContext {
     private val recentAttempts = ArrayDeque<ActionAttempt>()
     private var lastScreenSummary: String = ""
 
+    @Volatile
+    private var lastOpenedApp: String = ""
+
+    @Volatile
+    private var activePackage: String = ""
+
+    @Volatile
+    private var awaitingFollowUp: Boolean = false
+
+    @Volatile
+    private var followUpExpiresAtMs: Long = 0L
+
     fun startSession(
         goal: String,
         lockedAction: String = ACTION_LOCK_NONE,
@@ -60,6 +78,61 @@ object ActiveSessionContext {
             recentSteps.clear()
             recentAttempts.clear()
             lastScreenSummary = ""
+        }
+    }
+
+    fun setFollowUpApp(
+        appLabel: String,
+        packageName: String,
+        ttlMs: Long = 180_000L,
+    ) {
+        synchronized(lock) {
+            if (appLabel.isNotBlank()) {
+                lastOpenedApp = appLabel.trim().take(60)
+            }
+            if (packageName.isNotBlank()) {
+                activePackage = packageName.trim().take(120)
+            }
+            awaitingFollowUp = activePackage.isNotBlank() || lastOpenedApp.isNotBlank()
+            followUpExpiresAtMs = if (awaitingFollowUp) System.currentTimeMillis() + ttlMs.coerceAtLeast(10_000L) else 0L
+        }
+    }
+
+    fun refreshFollowUpWindow(ttlMs: Long = 180_000L) {
+        synchronized(lock) {
+            if (activePackage.isNotBlank() || lastOpenedApp.isNotBlank()) {
+                awaitingFollowUp = true
+                followUpExpiresAtMs = System.currentTimeMillis() + ttlMs.coerceAtLeast(10_000L)
+            }
+        }
+    }
+
+    fun isFollowUpWindowActive(): Boolean {
+        synchronized(lock) {
+            if (!awaitingFollowUp) return false
+            if (System.currentTimeMillis() >= followUpExpiresAtMs) {
+                awaitingFollowUp = false
+                return false
+            }
+            return true
+        }
+    }
+
+    fun getFollowUpSnapshot(): FollowUpSnapshot = synchronized(lock) {
+        val active = isFollowUpWindowActive()
+        FollowUpSnapshot(
+            lastOpenedApp = if (active) lastOpenedApp else "",
+            activePackage = if (active) activePackage else "",
+            awaitingFollowUp = active,
+        )
+    }
+
+    fun clearFollowUp() {
+        synchronized(lock) {
+            lastOpenedApp = ""
+            activePackage = ""
+            awaitingFollowUp = false
+            followUpExpiresAtMs = 0L
         }
     }
 
@@ -149,6 +222,18 @@ object ActiveSessionContext {
         )
     }
 
+    fun clearTaskProgressKeepFollowUp() {
+        synchronized(lock) {
+            originalGoal = ""
+            lockedActionType = ACTION_LOCK_NONE
+            currentAppOrSite = ""
+            reasonOpened = ""
+            recentSteps.clear()
+            recentAttempts.clear()
+            lastScreenSummary = ""
+        }
+    }
+
     fun clear() {
         synchronized(lock) {
             originalGoal = ""
@@ -158,6 +243,10 @@ object ActiveSessionContext {
             recentSteps.clear()
             recentAttempts.clear()
             lastScreenSummary = ""
+            lastOpenedApp = ""
+            activePackage = ""
+            awaitingFollowUp = false
+            followUpExpiresAtMs = 0L
         }
     }
 

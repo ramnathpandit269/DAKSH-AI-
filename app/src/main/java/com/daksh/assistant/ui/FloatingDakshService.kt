@@ -56,7 +56,12 @@ import com.daksh.assistant.data.PersonaRegistry
 import com.daksh.assistant.data.SecurePrefsManager
 import com.daksh.assistant.data.ToolPreferences
 import com.daksh.assistant.data.UserPrefs
+import com.daksh.assistant.data.db.ChatMessage
+import com.daksh.assistant.data.db.ChatRepository
+import com.daksh.assistant.data.db.DakshDatabase
 import com.daksh.assistant.device.DeviceStatsReader
+import com.daksh.assistant.media.ReferencePhotoManager
+import com.daksh.assistant.memory.AutoMemoryManager
 import com.daksh.assistant.memory.TaskMemoryStore
 import com.daksh.assistant.memory.WorkflowMemoryStore
 import com.daksh.assistant.notifications.NotificationRadarService
@@ -127,6 +132,8 @@ class FloatingDakshService : Service() {
     private var snapAnimator: ValueAnimator? = null
     private var activeAskJob: Job? = null
     private var orbWakeBurstJob: Job? = null
+    @Volatile
+    private var chatRepositoryInstance: ChatRepository? = null
     private var notificationAnnouncer: PersonalNotificationAnnouncer? = null
     private val radarMessageListener = NotificationRadarService.PersonalMessageListener { record ->
         notificationAnnouncer?.onNewPersonalMessage(record)
@@ -218,6 +225,12 @@ class FloatingDakshService : Service() {
         PersonaRegistry.init(this)
         ToolPreferences.init(this)
         activeInstance = this
+        serviceScope.launch(Dispatchers.IO) {
+            runCatching {
+                AutoMemoryManager.warmUpIo(this@FloatingDakshService)
+                getChatRepositoryIo().ensureActiveSession()
+            }
+        }
         startForegroundSafely()
         createBubbleView()
         observeVisionResults()
@@ -226,6 +239,80 @@ class FloatingDakshService : Service() {
         observePersonaChanges()
         _isRunning.value = true
     }
+
+    private fun getChatRepositoryIo(): ChatRepository {
+        val existing = chatRepositoryInstance
+        if (existing != null) return existing
+        return synchronized(this) {
+            chatRepositoryInstance ?: ChatRepository(
+                DakshDatabase.getInstance(this).chatDao(),
+            ).also { chatRepositoryInstance = it }
+        }
+    }
+
+    private fun logOverlayChatBoth(role: String, content: String) {
+        val cleaned = content.trim()
+        if (cleaned.isEmpty()) return
+        val legacyRole = if (role == ChatMessage.ROLE_USER) {
+            TaskMemoryStore.ROLE_USER
+        } else {
+            TaskMemoryStore.ROLE_ASSISTANT
+        }
+        taskMemoryStore.logChat(legacyRole, cleaned)
+        serviceScope.launch(Dispatchers.IO) {
+            runCatching {
+                val repo = getChatRepositoryIo()
+                val session = repo.ensureActiveSession()
+                val (_, isFirstUserMessage) = repo.insertMessage(session.chatId, role, cleaned)
+                if (role == ChatMessage.ROLE_USER) {
+                    AutoMemoryManager.extractAndSaveFromUserTextIo(this@FloatingDakshService, cleaned)
+                }
+                if (isFirstUserMessage) {
+                    val fallbackTitle = cleaned.split(Regex("\\s+")).take(4).joinToString(" ").take(42)
+                    if (fallbackTitle.isNotBlank()) {
+                        repo.updateTitle(session.chatId, fallbackTitle)
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun loadOverlayRoomHistoryIo(excludeLatestUserText: String): List<Pair<String, String>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val repo = getChatRepositoryIo()
+                val session = repo.ensureActiveSession()
+                val chrono = repo.getContextMessages(session.chatId, limit = ChatRepository.DEFAULT_CONTEXT_WINDOW)
+                val cleanLatest = excludeLatestUserText.trim()
+                val trimmed = if (cleanLatest.isNotEmpty() &&
+                    chrono.isNotEmpty() &&
+                    chrono.last().first.equals(ChatMessage.ROLE_USER, ignoreCase = true) &&
+                    chrono.last().second.trim().equals(cleanLatest, ignoreCase = true)
+                ) {
+                    chrono.dropLast(1)
+                } else {
+                    chrono
+                }
+                if (trimmed.isNotEmpty()) {
+                    trimmed.takeLast(ChatRepository.DEFAULT_CONTEXT_WINDOW)
+                } else {
+                    taskMemoryStore.getRecentChats(limit = 16)
+                        .asReversed()
+                        .map { it.role to it.text }
+                        .let { list ->
+                            if (cleanLatest.isNotEmpty() && list.isNotEmpty() &&
+                                list.last().first.equals("user", ignoreCase = true) &&
+                                list.last().second.trim().equals(cleanLatest, ignoreCase = true)
+                            ) {
+                                list.dropLast(1)
+                            } else {
+                                list
+                            }
+                        }
+                        .takeLast(ChatRepository.DEFAULT_CONTEXT_WINDOW)
+                }
+            }.getOrDefault(emptyList())
+        }
 
     private fun observePersonaChanges() {
         serviceScope.launch {
@@ -1212,7 +1299,12 @@ class FloatingDakshService : Service() {
             onTranscript = { transcript ->
                 voiceEngine.stopListening()
                 if (transcript.isNotBlank()) {
-                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_USER, transcript)
+                    logOverlayChatBoth(ChatMessage.ROLE_USER, transcript)
+                }
+
+                if (transcript.isNotBlank() && GeminiBrainClient.isReferencePhotoPrompt(transcript)) {
+                    handleOverlayReferencePhotoPrompt(transcript)
+                    return@startListening
                 }
 
                 // Single Modular First-Match-Wins SkillRegistry
@@ -1229,11 +1321,57 @@ class FloatingDakshService : Service() {
                         activeAskJob?.cancel()
                         activeAskJob = null
                         taskLoop.stopTask()
-                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, route.command.action.replyHi)
+                        logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, route.command.action.replyHi)
                         mainHandler.post { if (isOrbExpanded) orbView?.setMode(OrbMode.SPEAKING) }
                         voiceEngine.speakFinal(route.command.action.replyHi) {
                             collapseToBubble(keepGlow = false)
                         }
+                        return@startListening
+                    }
+
+                    is SkillRegistry.SkillDecision.DismissFollowUp -> {
+                        ActiveSessionContext.clearFollowUp()
+                        isFollowUpSessionActive = false
+                        activeAskJob?.cancel()
+                        activeAskJob = null
+                        taskLoop.stopTask()
+                        logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, route.command.action.replyHi)
+                        mainHandler.post { if (isOrbExpanded) orbView?.setMode(OrbMode.SPEAKING) }
+                        voiceEngine.speakFinal(route.command.action.replyHi) {
+                            collapseToBubble(keepGlow = false)
+                        }
+                        return@startListening
+                    }
+
+                    is SkillRegistry.SkillDecision.SameScreenFollowUp -> {
+                        ActiveSessionContext.refreshFollowUpWindow()
+                        val cmd = route.command
+                        val keepFollowUp = IntentActionRouter.isFollowUpEligibleAction(cmd.action.action) &&
+                            !isDeviceMediaPlaying()
+                        collapseToBubble(keepGlow = keepFollowUp)
+                        val execResult = IntentActionRouter.executeWithCallback(
+                            context = this@FloatingDakshService,
+                            action = cmd.action,
+                            userPrompt = transcript,
+                            onAsyncReply = { asyncReply ->
+                                logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, asyncReply)
+                                finishOverlayActionSpeech(asyncReply, keepFollowUp = keepFollowUp)
+                            },
+                            onFallbackToTaskLoop = { fallbackGoal ->
+                                launchTaskLoopFromOverlay(
+                                    goal = fallbackGoal,
+                                    initialTargetApp = "",
+                                )
+                            },
+                        )
+                        if (execResult.awaitingAsyncReply) {
+                            if (execResult.reply.isNotBlank()) {
+                                voiceEngine.speakNarration(execResult.reply)
+                            }
+                            return@startListening
+                        }
+                        logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, execResult.reply)
+                        finishOverlayActionSpeech(execResult.reply, keepFollowUp = keepFollowUp)
                         return@startListening
                     }
 
@@ -1430,8 +1568,12 @@ class FloatingDakshService : Service() {
                                     expectedPackage = launch.packageName,
                                     targetLabel = launch.targetName,
                                 )
-                                val finalMsg = verified.messageHi.ifBlank { launch.reply }
-                                taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, finalMsg)
+                                val finalMsg = if (verified.verified && !isDeviceMediaPlaying()) {
+                                    "${verified.messageHi.ifBlank { launch.reply }} आगे क्या करना है?"
+                                } else {
+                                    verified.messageHi.ifBlank { launch.reply }
+                                }
+                                logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, finalMsg)
                                 finishOverlayActionSpeech(finalMsg, keepFollowUp = verified.verified)
                             }
                             return@startListening
@@ -1441,7 +1583,7 @@ class FloatingDakshService : Service() {
                     is SkillRegistry.SkillDecision.DirectAppOrAction -> {
                         val cmd = route.command
                         if (cmd.action.action == GeminiBrainClient.ACTION_APP_TASK && !cmd.action.needsConfirm) {
-                            taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, cmd.action.replyHi)
+                            logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, cmd.action.replyHi)
                             launchTaskLoopFromOverlay(
                                 goal = transcript.ifBlank { cmd.action.target },
                                 initialTargetApp = cmd.action.target,
@@ -1453,7 +1595,7 @@ class FloatingDakshService : Service() {
                             val launch = IntentActionRouter.launchAppOrPlayStore(this@FloatingDakshService, cmd.action.target)
                             collapseToBubble(keepGlow = launch.openedInstalledApp)
                             if (!launch.openedInstalledApp) {
-                                taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, launch.reply)
+                                logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, launch.reply)
                                 finishOverlayActionSpeech(launch.reply, keepFollowUp = false)
                                 return@startListening
                             }
@@ -1466,8 +1608,12 @@ class FloatingDakshService : Service() {
                                 if (verified.verified) {
                                     IntentActionRouter.recordWorkflowAlias(this@FloatingDakshService, transcript, cmd.action.target)
                                 }
-                                val finalMsg = verified.messageHi.ifBlank { launch.reply }
-                                taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, finalMsg)
+                                val finalMsg = if (verified.verified && !isDeviceMediaPlaying()) {
+                                    "${verified.messageHi.ifBlank { launch.reply }} आगे क्या करना है?"
+                                } else {
+                                    verified.messageHi.ifBlank { launch.reply }
+                                }
+                                logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, finalMsg)
                                 finishOverlayActionSpeech(finalMsg, keepFollowUp = verified.verified)
                             }
                             return@startListening
@@ -1564,12 +1710,14 @@ class FloatingDakshService : Service() {
                 voiceEngine.speakThinkingFillerNow()
                 activeAskJob = serviceScope.launch {
                     try {
+                        val recentHistory = loadOverlayRoomHistoryIo(transcript)
                         if (GeminiBrainClient.isLiveInfoQuery(transcript)) {
                             if (isToolEnabled(DakshTool.GOOGLE_LIVE_SEARCH)) {
                                 streamOverlayDetailedChat(
                                     transcript = transcript,
                                     screenHint = "",
                                     enableGoogleSearch = true,
+                                    preloadedHistory = recentHistory,
                                 )
                             } else {
                                 replyToolDisabledOverlay(DakshTool.GOOGLE_LIVE_SEARCH)
@@ -1581,6 +1729,7 @@ class FloatingDakshService : Service() {
                             userText = transcript,
                             pendingContext = pendingHint,
                             screenContextHint = screenHint,
+                            conversationHistory = recentHistory,
                         )
                         if (decision == null) {
                             handleOverlayOfflineCommand(
@@ -1732,12 +1881,23 @@ class FloatingDakshService : Service() {
                                         dynamicSay = decision.say,
                                     )
                                     val launchedOk = !reply.contains("इंस्टॉल नहीं") && !reply.contains("खुल नहीं सका") && !reply.contains("साफ़ नहीं मिला")
+                                    var finalOpenReply = reply
                                     if (launchedOk) {
                                         IntentActionRouter.recordWorkflowAlias(this@FloatingDakshService, transcript, targetApp)
+                                        val verified = IntentActionRouter.verifyAppLaunchInForeground(
+                                            context = this@FloatingDakshService,
+                                            expectedPackage = "",
+                                            targetLabel = targetApp,
+                                        )
+                                        finalOpenReply = if (verified.verified && !isDeviceMediaPlaying()) {
+                                            "${verified.messageHi.ifBlank { reply }} आगे क्या करना है?"
+                                        } else {
+                                            verified.messageHi.ifBlank { reply }
+                                        }
                                     }
                                     collapseToBubble(keepGlow = true)
-                                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, reply)
-                                    finishOverlayActionSpeech(reply, keepFollowUp = true)
+                                    logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, finalOpenReply)
+                                    finishOverlayActionSpeech(finalOpenReply, keepFollowUp = launchedOk)
                                 }
                             }
 
@@ -2110,6 +2270,7 @@ class FloatingDakshService : Service() {
                                 streamOverlayDetailedChat(
                                     transcript = transcript,
                                     screenHint = screenHint,
+                                    preloadedHistory = recentHistory,
                                 )
                             }
                         }
@@ -2149,6 +2310,90 @@ class FloatingDakshService : Service() {
         )
     }
 
+    private fun handleOverlayReferencePhotoPrompt(transcript: String) {
+        val isOnlineWithKey = NetworkUtils.isOnline(this) && brainClient.hasApiKey()
+        if (!isOnlineWithKey) {
+            val offlineMsg = "Internet or Gemini API key is required to analyze your saved reference photo."
+            logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, offlineMsg)
+            finishOverlayActionSpeech(offlineMsg, keepFollowUp = false)
+            return
+        }
+        voiceEngine.speakThinkingFillerNow()
+        activeAskJob = serviceScope.launch {
+            try {
+                val photoBytes = withContext(Dispatchers.IO) {
+                    ReferencePhotoManager.getSavedPhotos(this@FloatingDakshService)
+                        .take(2)
+                        .mapNotNull { file ->
+                            runCatching { file.takeIf { it.exists() }?.readBytes() }.getOrNull()
+                        }
+                }
+                if (photoBytes.isEmpty()) {
+                    val userTitle = UserPrefs.getUserTitle(this@FloatingDakshService)
+                    val msg = "No saved reference photo was found on your device, $userTitle. Please add one in Settings → Reference Photo first."
+                    logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, msg)
+                    finishOverlayActionSpeech(msg, keepFollowUp = false)
+                    return@launch
+                }
+                val recentHistory = loadOverlayRoomHistoryIo(transcript)
+                var hasCodeBlock = false
+                var latestCleanPartial = ""
+                var streamedSentenceCount = 0
+                voiceEngine.beginStreamingSpeech()
+                brainClient.askDakshWithReferencePhoto(
+                    userText = transcript,
+                    jpegBytesList = photoBytes,
+                    conversationHistory = recentHistory,
+                    onStatus = {
+                        mainHandler.post {
+                            if (isOrbExpanded && !voiceEngine.isSpeaking.value) {
+                                orbView?.setMode(OrbMode.THINKING)
+                            }
+                        }
+                    },
+                    onStreamReply = { partial ->
+                        val cleanPartial = GeminiBrainClient.cleanLatexToUnicode(partial)
+                        latestCleanPartial = cleanPartial
+                        if (cleanPartial.contains("```")) {
+                            hasCodeBlock = true
+                        }
+                    },
+                    onSentenceChunk = { sentence, _ ->
+                        if (!hasCodeBlock && !latestCleanPartial.contains("```")) {
+                            streamedSentenceCount += 1
+                            orbWakeBurstJob?.cancel()
+                            orbWakeBurstJob = null
+                            mainHandler.post { if (isOrbExpanded) orbView?.setMode(OrbMode.SPEAKING) }
+                            voiceEngine.speakStreamSentence(GeminiBrainClient.cleanLatexToUnicode(sentence))
+                        } else if (latestCleanPartial.contains("```")) {
+                            hasCodeBlock = true
+                        }
+                    },
+                    onErrorNotice = { spokenHi, logDetail ->
+                        ConnectionLogStore.append("OVERLAY REF PHOTO notice: $logDetail")
+                        voiceEngine.speakNarration(spokenHi)
+                    },
+                    onResult = { action ->
+                        val finalReply = GeminiBrainClient.cleanLatexToUnicode(action.replyHi)
+                        val containsCodeFence = hasCodeBlock || finalReply.contains("```")
+                        logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, finalReply)
+                        if (!containsCodeFence && streamedSentenceCount > 0) {
+                            finishOverlayStreamedSpeech(keepFollowUp = false)
+                        } else {
+                            finishOverlayActionSpeech(finalReply, keepFollowUp = false)
+                        }
+                    },
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val errDetail = "${e.javaClass.simpleName}: ${e.localizedMessage ?: "Unexpected error"}"
+                val spoken = "सर्वर या ऐप एरर आया है, चैट पेज में देखिए।"
+                logOverlayApiError("Overlay Reference Photo Error", "$spoken\n[$errDetail]", spoken, keepFollowUp = false)
+            }
+        }
+    }
+
     private fun logOverlayApiError(
         label: String,
         detail: String,
@@ -2156,7 +2401,7 @@ class FloatingDakshService : Service() {
         keepFollowUp: Boolean,
     ) {
         ConnectionLogStore.append("$label: $detail")
-        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, detail)
+        logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, detail)
         val id = taskMemoryStore.startTask(label)
         if (id > 0L) {
             taskMemoryStore.updateStep(
@@ -2286,16 +2531,19 @@ class FloatingDakshService : Service() {
         transcript: String,
         screenHint: String,
         enableGoogleSearch: Boolean = false,
+        preloadedHistory: List<Pair<String, String>>? = null,
     ) {
         var hasCodeBlock = false
         var latestCleanPartial = ""
         voiceEngine.beginStreamingSpeech()
         var streamedSentenceCount = 0
+        val recentHistory = preloadedHistory ?: loadOverlayRoomHistoryIo(transcript)
         brainClient.askDaksh(
             userText = transcript,
             screenContextHint = screenHint,
             forceDetailedChat = true,
             enableGoogleSearch = enableGoogleSearch,
+            conversationHistory = recentHistory,
             onStatus = {
                 mainHandler.post {
                     if (isOrbExpanded &&
@@ -2340,7 +2588,7 @@ class FloatingDakshService : Service() {
                 val cleanAction = action.copy(replyHi = GeminiBrainClient.cleanLatexToUnicode(action.replyHi))
                 if (cleanAction.action == GeminiBrainClient.ACTION_APP_TASK && !cleanAction.needsConfirm) {
                     val taskGoal = transcript.ifBlank { cleanAction.target }
-                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, cleanAction.replyHi)
+                    logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, cleanAction.replyHi)
                     launchTaskLoopFromOverlay(
                         goal = taskGoal,
                         initialTargetApp = cleanAction.target,
@@ -2364,7 +2612,7 @@ class FloatingDakshService : Service() {
                             userPrompt = transcript,
                             onAsyncReply = { asyncReply ->
                                 val cleanAsync = GeminiBrainClient.cleanLatexToUnicode(asyncReply)
-                                taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, cleanAsync)
+                                logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, cleanAsync)
                                 finishOverlayActionSpeech(cleanAsync, keepFollowUp)
                             },
                             onFallbackToTaskLoop = { fallbackGoal ->
@@ -2383,7 +2631,7 @@ class FloatingDakshService : Service() {
                         }
                         val finalReply = GeminiBrainClient.cleanLatexToUnicode(execResult.reply)
                         val containsCodeFence = hasCodeBlock || finalReply.contains("```")
-                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, finalReply)
+                        logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, finalReply)
                         if (cleanAction.action != GeminiBrainClient.ACTION_CAMERA_VISION) {
                             if (!containsCodeFence && streamedSentenceCount > 0 && finalReply == cleanAction.replyHi) {
                                 finishOverlayStreamedSpeech(keepFollowUp)
@@ -2393,7 +2641,7 @@ class FloatingDakshService : Service() {
                         }
                     } else {
                         val containsCodeFence = hasCodeBlock || cleanAction.replyHi.contains("```")
-                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, cleanAction.replyHi)
+                        logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, cleanAction.replyHi)
                         if (!containsCodeFence && streamedSentenceCount > 0) {
                             finishOverlayStreamedSpeech(keepFollowUp)
                         } else {
@@ -2510,14 +2758,31 @@ class FloatingDakshService : Service() {
             onNeedUserInput = { question ->
                 handleTaskLoopNeedUserInput(question)
             },
-            onTaskFinished = { _ ->
+            onTaskFinished = { completedCleanly ->
                 isAgentManagedTask = false
-                isFollowUpSessionActive = false
                 isInteractiveTaskMode = false
                 _isTaskModeActive.value = false
-                voiceEngine.stopListening()
-                forceHideEdgeGlow()
-                collapseToBubble(keepGlow = false)
+                val allowFollowUp = completedCleanly &&
+                    ActiveSessionContext.isFollowUpWindowActive() &&
+                    !isDeviceMediaPlaying()
+                if (allowFollowUp) {
+                    isFollowUpSessionActive = true
+                    collapseToBubble(keepGlow = true)
+                    showEdgeGlow()
+                    mainHandler.postDelayed(
+                        {
+                            if (isFollowUpSessionActive && !isDeviceMediaPlaying() && !taskLoop.isRunning()) {
+                                startOverlayVoiceTurn(isFollowUp = true)
+                            }
+                        },
+                        FOLLOW_UP_LISTEN_DELAY_MS,
+                    )
+                } else {
+                    isFollowUpSessionActive = false
+                    voiceEngine.stopListening()
+                    forceHideEdgeGlow()
+                    collapseToBubble(keepGlow = false)
+                }
             },
         )
     }

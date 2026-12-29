@@ -28,9 +28,9 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
-enum class DakshVoiceProvider(val id: String, val labelHi: String) {
+enum class DakshVoiceProvider(val id: String, val label: String) {
     OFFLINE("offline", "Offline / Phone TTS"),
-    ELEVENLABS("elevenlabs", "इंसानी आवाज़ (ElevenLabs)"),
+    ELEVENLABS("elevenlabs", "ElevenLabs Human Voice"),
     ;
 
     companion object {
@@ -80,7 +80,7 @@ object ElevenLabsTtsClient {
 
     const val MODEL_FLASH_V2_5 = "eleven_flash_v2_5"
     const val MODEL_V3 = "eleven_v3"
-    const val SAMPLE_PREVIEW_TEXT_HI = "नमस्ते, मैं दक्ष हूँ।"
+    const val SAMPLE_PREVIEW_TEXT = "Hello, I am ready to assist you with fast, natural voice playback."
     const val ELEVENLABS_KEYS_URL = "https://elevenlabs.io/app/settings/api-keys"
 
     private const val PREFS_NAME = "daksh_elevenlabs_prefs"
@@ -155,9 +155,9 @@ object ElevenLabsTtsClient {
     // Strict 4-second client sharing the warm connection pool.
     private val ttsHttpClient: OkHttpClient by lazy {
         SharedHttpClient.apiClient.newBuilder()
-            .connectTimeout(2200L, TimeUnit.MILLISECONDS)
-            .readTimeout(3500L, TimeUnit.MILLISECONDS)
-            .writeTimeout(2200L, TimeUnit.MILLISECONDS)
+            .connectTimeout(STRICT_TTS_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .readTimeout(STRICT_TTS_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .writeTimeout(STRICT_TTS_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             .callTimeout(STRICT_TTS_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             .retryOnConnectionFailure(false)
             .build()
@@ -165,9 +165,10 @@ object ElevenLabsTtsClient {
 
     private val voicesHttpClient: OkHttpClient by lazy {
         SharedHttpClient.apiClient.newBuilder()
-            .connectTimeout(4000L, TimeUnit.MILLISECONDS)
-            .readTimeout(7000L, TimeUnit.MILLISECONDS)
-            .callTimeout(8000L, TimeUnit.MILLISECONDS)
+            .connectTimeout(STRICT_TTS_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .readTimeout(STRICT_TTS_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .callTimeout(5000L, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(false)
             .build()
     }
 
@@ -247,24 +248,20 @@ object ElevenLabsTtsClient {
     }
 
     /**
-     * Linked Toggle 2: फीलिंग्स / इमोशन मोड (Demo)
-     * Turning this ON automatically turns इंसानी आवाज़ (ElevenLabs) ON too.
+     * Linked Toggle 2: Feelings & Emotion Mode (Demo)
+     * Disabled when Master Toggle is OFF. Turning Master Toggle OFF also turns this OFF.
      */
     fun setFeelingsModeEnabled(context: Context, enabled: Boolean) {
         val appCtx = context.applicationContext
         initPrefs(appCtx)
-        val effectiveHuman = if (enabled) true else cachedHumanVoiceEnabled
+        val effectiveFeelings = enabled && cachedHumanVoiceEnabled
 
-        cachedFeelingsModeEnabled = enabled
-        cachedHumanVoiceEnabled = effectiveHuman
-        _feelingsModeEnabledFlow.value = enabled
-        _humanVoiceEnabledFlow.value = effectiveHuman
-        _providerFlow.value = if (effectiveHuman) DakshVoiceProvider.ELEVENLABS else DakshVoiceProvider.OFFLINE
+        cachedFeelingsModeEnabled = effectiveFeelings
+        _feelingsModeEnabledFlow.value = effectiveFeelings
 
         appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putBoolean(KEY_HUMAN_VOICE_ENABLED, effectiveHuman)
-            .putBoolean(KEY_FEELINGS_MODE_ENABLED, enabled)
+            .putBoolean(KEY_FEELINGS_MODE_ENABLED, effectiveFeelings)
             .apply()
     }
 
@@ -453,22 +450,21 @@ object ElevenLabsTtsClient {
                 stability = 0.75,
                 similarityBoost = 0.80,
                 style = 0.25,
-                moodLabel = "Commanding (${persona.hindiName})",
+                moodLabel = "Commanding (${persona.codeName})",
             )
             "jarvis" -> ElevenLabsSynthesisProfile(
                 modelId = MODEL_V3,
                 stability = 0.60,
                 similarityBoost = 0.78,
                 style = 0.20,
-                moodLabel = "Calm / Smart (${persona.hindiName})",
+                moodLabel = "Calm / Smart (${persona.codeName})",
             )
             else -> ElevenLabsSynthesisProfile(
-                // माया, नोवा, दक्ष
                 modelId = MODEL_V3,
                 stability = 0.30,
                 similarityBoost = 0.82,
                 style = 0.75,
-                moodLabel = "Warm / Expressive (${persona.hindiName})",
+                moodLabel = "Warm / Expressive (${persona.codeName})",
             )
         }
     }
@@ -487,7 +483,7 @@ object ElevenLabsTtsClient {
         if (key.isEmpty()) {
             return@withContext ElevenLabsVoicesLoadResult(
                 success = false,
-                statusText = "पहले ElevenLabs API Key डालें।",
+                statusText = "Invalid Key: Enter your ElevenLabs API key first.",
                 voices = _voicesFlow.value,
             )
         }
@@ -503,18 +499,24 @@ object ElevenLabsTtsClient {
             voicesHttpClient.newCall(request).execute().use { response ->
                 val rawBody = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    val detail = extractElevenLabsError(rawBody).ifBlank {
+                    val apiDetail = extractElevenLabsError(rawBody)
+                    val categoryPrefix = when (response.code) {
+                        401, 403 -> "Invalid Key"
+                        402, 429 -> "Quota Limit"
+                        else -> "HTTP ${response.code}"
+                    }
+                    val detail = apiDetail.ifBlank {
                         when (response.code) {
-                            401 -> "Invalid API Key / Unauthorized"
-                            402 -> "Payment / Plan Limit Reached"
-                            403 -> "Voices: Read Permission Missing"
-                            429 -> "Rate Limit / Quota Exhausted"
+                            401 -> "Unauthorized API key"
+                            402 -> "Plan or credit limit reached"
+                            403 -> "Missing Voices (Read) permission"
+                            429 -> "Rate limit or quota exhausted"
                             else -> "Request failed"
                         }
                     }
                     return@withContext ElevenLabsVoicesLoadResult(
                         success = false,
-                        statusText = "HTTP ${response.code}: ${detail.take(90)}",
+                        statusText = "$categoryPrefix: ${detail.take(90)}",
                         voices = _voicesFlow.value,
                         httpCode = response.code,
                     )
@@ -524,7 +526,7 @@ object ElevenLabsTtsClient {
                 if (parsedVoices.isEmpty()) {
                     return@withContext ElevenLabsVoicesLoadResult(
                         success = false,
-                        statusText = "Connected, लेकिन कोई आवाज़ सूची में नहीं मिली।",
+                        statusText = "Ready, but no voices were returned for this key.",
                         voices = emptyList(),
                         httpCode = response.code,
                     )
@@ -543,10 +545,10 @@ object ElevenLabsTtsClient {
                     ?: parsedVoices.first()
                 applySelectedVoice(appCtx, autoMatched)
 
-                val genderLabelHi = if (activeGender == PersonaVoiceGender.FEMALE) "महिला" else "पुरुष"
+                val genderLabelEn = if (activeGender == PersonaVoiceGender.FEMALE) "Female" else "Male"
                 ElevenLabsVoicesLoadResult(
                     success = true,
-                    statusText = "Connected ✅ (${parsedVoices.size} आवाज़ें · ${activePersona.hindiName} [$genderLabelHi] → ${autoMatched.name})",
+                    statusText = "Ready: ${parsedVoices.size} voices loaded · ${activePersona.codeName} ($genderLabelEn) → ${autoMatched.name}",
                     voices = parsedVoices,
                     httpCode = response.code,
                 )
@@ -554,19 +556,19 @@ object ElevenLabsTtsClient {
         } catch (_: SocketTimeoutException) {
             ElevenLabsVoicesLoadResult(
                 success = false,
-                statusText = "Timeout: ElevenLabs सर्वर से समय पर जवाब नहीं मिला।",
+                statusText = "Network Error: Connection timed out after 4s.",
                 voices = _voicesFlow.value,
             )
         } catch (e: IOException) {
             ElevenLabsVoicesLoadResult(
                 success = false,
-                statusText = "Network Error: ${e.localizedMessage?.take(70) ?: "इंटरनेट जांचें"}",
+                statusText = "Network Error: ${e.localizedMessage?.take(70) ?: "Check your internet connection"}",
                 voices = _voicesFlow.value,
             )
         } catch (e: Exception) {
             ElevenLabsVoicesLoadResult(
                 success = false,
-                statusText = "Error: ${e.localizedMessage?.take(70) ?: e.javaClass.simpleName}",
+                statusText = "Network Error: ${e.localizedMessage?.take(70) ?: e.javaClass.simpleName}",
                 voices = _voicesFlow.value,
             )
         }
@@ -890,7 +892,7 @@ class ElevenLabsPreviewPlayer(context: Context) {
         onError: (String) -> Unit,
     ) {
         if (released.get() || !file.exists() || file.length() <= 0L) {
-            onError("ऑडियो फ़ाइल तैयार नहीं हो सकी।")
+            onError("Audio preview file could not be prepared.")
             return
         }
         stop(deleteFile = false)
@@ -924,7 +926,7 @@ class ElevenLabsPreviewPlayer(context: Context) {
                 onStarted()
                 runCatching { readyPlayer.start() }.onFailure { err ->
                     stop(deleteFile = true)
-                    onError(err.localizedMessage ?: "ऑडियो प्ले नहीं हो सका।")
+                    onError(err.localizedMessage ?: "Unable to play preview audio.")
                 }
             }
             mp.setOnCompletionListener {
@@ -939,7 +941,7 @@ class ElevenLabsPreviewPlayer(context: Context) {
             mp.prepareAsync()
         } catch (e: Exception) {
             stop(deleteFile = true)
-            onError(e.localizedMessage ?: "ऑडियो शुरू नहीं हो सका।")
+            onError(e.localizedMessage ?: "Unable to start preview audio.")
         }
     }
 

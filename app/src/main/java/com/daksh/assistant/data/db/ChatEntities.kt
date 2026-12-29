@@ -41,3 +41,16 @@ data class ChatMessage(
         const val ROLE_ASSISTANT = "assistant"
     }
 }
+
+@Entity(
+    tableName = "user_memory_facts",
+    indices = [Index(value = ["factKey"], unique = true)],
+)
+data class UserMemoryFact(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val factKey: String,
+    val category: String,
+    val factText: String,
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
