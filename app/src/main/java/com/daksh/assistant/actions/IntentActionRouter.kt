@@ -765,8 +765,14 @@ object IntentActionRouter {
     }
 
     fun launchAppOrPlayStore(context: Context, rawTarget: String): AppLaunchResult {
+        val trimmedTarget = rawTarget.trim()
+        if (trimmedTarget.startsWith(LocalCommandParser.PLAY_STORE_SEARCH_PREFIX, ignoreCase = true)) {
+            val directQuery = trimmedTarget.substring(LocalCommandParser.PLAY_STORE_SEARCH_PREFIX.length).trim()
+            return openPlayStoreSearch(context, directQuery)
+        }
+
         val title = UserPrefs.getUserTitle(context)
-        val normalizedTarget = LocalCommandParser.normalizeHindiSttTypos(rawTarget)
+        val normalizedTarget = LocalCommandParser.normalizeHindiSttTypos(trimmedTarget)
         val cleaned = LocalCommandParser.stripStopWords(normalizedTarget).ifBlank { normalizedTarget.trim() }
         if (cleaned.isBlank()) {
             return AppLaunchResult(
@@ -832,37 +838,62 @@ object IntentActionRouter {
             }
         }
 
-        // App not installed — automatically open Google Play Store search query
-        val encodedQuery = Uri.encode(cleaned)
-        val marketIntent = Intent(Intent.ACTION_VIEW, Uri.parse("market://search?q=$encodedQuery&c=apps")).apply {
-            setPackage("com.android.vending")
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return openPlayStoreSearch(context, cleaned)
+    }
+
+    fun openPlayStoreSearch(context: Context, rawQuery: String): AppLaunchResult {
+        val title = UserPrefs.getUserTitle(context)
+        val cleanQuery = LocalCommandParser.stripPlayStoreNoiseWords(rawQuery)
+            .ifBlank { rawQuery.trim() }
+        if (cleanQuery.isBlank()) {
+            val directStore = context.packageManager
+                .getLaunchIntentForPackage(PLAY_STORE_PACKAGE)
+                ?.apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+            val openedDirect = directStore != null && tryStartActivity(context, directStore)
+            return AppLaunchResult(
+                reply = if (openedDirect) {
+                    "$title, Google Play Store खोल रहा हूँ।"
+                } else {
+                    "$title, Google Play Store नहीं खुल सका।"
+                },
+                openedInstalledApp = false,
+                openedPlayStoreSearch = openedDirect,
+                blockedSensitive = false,
+                targetName = "Google Play Store",
+                packageName = if (openedDirect) PLAY_STORE_PACKAGE else "",
+            )
         }
-        val playWebIntent = Intent(
+
+        val encodedQuery = Uri.encode(cleanQuery)
+        val playStoreIntent = Intent(
             Intent.ACTION_VIEW,
             Uri.parse("https://play.google.com/store/search?q=$encodedQuery&c=apps"),
         ).apply {
+            setPackage(PLAY_STORE_PACKAGE)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        val openedStore = tryStartActivity(context, marketIntent) || tryStartActivity(context, playWebIntent)
+        val openedStore = tryStartActivity(context, playStoreIntent)
         return if (openedStore) {
             AppLaunchResult(
-                reply = "$cleaned फ़ोन में इंस्टॉल नहीं है, इसलिए Play Store पर खोज रहा हूँ $title।",
+                reply = "$title, Google Play Store पर $cleanQuery खोज रहा हूँ।",
                 openedInstalledApp = false,
                 openedPlayStoreSearch = true,
                 blockedSensitive = false,
-                targetName = cleaned,
+                targetName = cleanQuery,
+                packageName = PLAY_STORE_PACKAGE,
             )
         } else {
             AppLaunchResult(
-                reply = "$title, $cleaned फ़ोन में इंस्टॉल नहीं है और Play Store भी नहीं खुल सका।",
+                reply = "$title, Google Play Store पर $cleanQuery नहीं खुल सका।",
                 openedInstalledApp = false,
                 openedPlayStoreSearch = false,
                 blockedSensitive = false,
-                targetName = cleaned,
+                targetName = cleanQuery,
             )
         }
     }
+
+    private const val PLAY_STORE_PACKAGE = "com.android.vending"
 
     private val KNOWN_APP_PACKAGES = mapOf(
         "meesho" to listOf("com.meesho.supply"),

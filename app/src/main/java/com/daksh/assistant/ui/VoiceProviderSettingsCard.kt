@@ -293,7 +293,7 @@ internal fun VoiceProviderSettingsPanel(
                 if (feelingsModeEnabled) {
                     "Active model: eleven_v3 (expressive delivery)"
                 } else {
-                    "Active model: eleven_flash_v2_5 (fast, low credit usage)"
+                    "Active model: eleven_multilingual_v2 (natural Hindi)"
                 }
             } else {
                 "OFF — Using free Offline Android / Sherpa-ONNX TTS"

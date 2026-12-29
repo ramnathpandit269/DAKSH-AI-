@@ -72,6 +72,7 @@ class MainActivity : ComponentActivity() {
                 val chatSessions by viewModel.chatSessions.collectAsStateWithLifecycle()
                 val activeChatId by viewModel.activeChatId.collectAsStateWithLifecycle()
                 val activeSessionMessages by viewModel.activeSessionMessages.collectAsStateWithLifecycle()
+                val replayingChatMessageId by viewModel.replayingMessageId.collectAsStateWithLifecycle()
                 val pendingScheduledActions by viewModel.pendingScheduledActions.collectAsStateWithLifecycle()
                 val taskMemoryStore = remember { TaskMemoryStore(applicationContext) }
 
@@ -484,6 +485,8 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onChatSendClicked = viewModel::onChatSendClicked,
+                    replayingChatMessageId = replayingChatMessageId,
+                    onReplayChatMessage = viewModel::onReplayChatMessageClicked,
                     onToggleTool = viewModel::onToggleTool,
                 )
             }

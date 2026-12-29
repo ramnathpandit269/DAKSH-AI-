@@ -179,6 +179,8 @@ fun DakshScreen(
     onChatInputChanged: (String) -> Unit = {},
     onChatMicClicked: () -> Unit = {},
     onChatSendClicked: () -> Unit = {},
+    replayingChatMessageId: Long? = null,
+    onReplayChatMessage: (Long, String) -> Unit = { _, _ -> },
     onToggleTool: (DakshTool, Boolean) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
 ) {
@@ -294,6 +296,8 @@ fun DakshScreen(
                             onChatInputChanged = onChatInputChanged,
                             onChatMicClicked = onChatMicClicked,
                             onChatSendClicked = onChatSendClicked,
+                            replayingMessageId = replayingChatMessageId,
+                            onReplayMessage = onReplayChatMessage,
                         )
 
                         DakshTab.AGENT -> AgentScreen(

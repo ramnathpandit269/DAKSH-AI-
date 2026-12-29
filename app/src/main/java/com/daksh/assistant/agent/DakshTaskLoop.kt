@@ -33,7 +33,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicBoolean
 
 class DakshTaskLoop(
@@ -139,7 +141,9 @@ class DakshTaskLoop(
         if (cleanedGoal.isEmpty()) return
 
         stopTask()
+        isTaskCancelled = false
         isCancelled.set(false)
+        activeInstances.add(this)
         isPausedForSteer.set(false)
         pendingSteeringInstructions.clear()
         currentStepNumber = 0
@@ -200,6 +204,7 @@ class DakshTaskLoop(
                     onTaskFinished = onTaskFinished,
                 )
             } finally {
+                activeInstances.remove(this@DakshTaskLoop)
                 if (completedCleanlyThisRun) {
                     ActiveSessionContext.clearTaskProgressKeepFollowUp()
                 } else {
@@ -214,6 +219,7 @@ class DakshTaskLoop(
 
     fun stopTask() {
         isCancelled.set(true)
+        activeInstances.remove(this)
         isPausedForSteer.set(false)
         pendingSteeringInstructions.clear()
         pendingUserInputDeferred?.cancel()
@@ -419,7 +425,7 @@ class DakshTaskLoop(
 
             for (step in 1..MAX_STEPS) {
                 waitWhilePausedForSteer()
-                if (isCancelled.get() || !scope.isActive) {
+                if (isCancelled.get() || isTaskCancelled || !scope.isActive) {
                     markStopped(taskId, step - 1, "Cancelled")
                     return
                 }
@@ -489,7 +495,8 @@ class DakshTaskLoop(
                 if (initialTargetApp.isNotBlank() &&
                     ScreenHelper.isLauncherPackage(fgPkg) &&
                     state.homeRecoveryAttempts < 2 &&
-                    !isCancelled.get()
+                    !isCancelled.get() &&
+                    !isTaskCancelled
                 ) {
                     state.homeRecoveryAttempts += 1
                     val recovered = tryRecoverLauncherForeground(
@@ -935,7 +942,7 @@ class DakshTaskLoop(
         }
 
         waitWhilePausedForSteer()
-        if (isCancelled.get()) {
+        if (isCancelled.get() || isTaskCancelled) {
             markStopped(state.taskId, step, "Cancelled before API call")
             return BrainStepResult.Abort
         }
@@ -1632,7 +1639,18 @@ class DakshTaskLoop(
             }
             val launchPill = if (displayApp.isNotBlank()) "$displayApp खोल रहा हूँ..." else "ऐप खोल रहा हूँ..."
             emitLiveStage("OPEN_APP", launchPill, "ऐप खोल रहा हूँ")
-            val launchResult = IntentActionRouter.launchAppOrPlayStore(appContext, initialTargetApp)
+            val normalizedInitApp = initialTargetApp.trim()
+            val isExplicitPlayStoreTarget = normalizedInitApp.equals("play store", ignoreCase = true) ||
+                normalizedInitApp.equals("playstore", ignoreCase = true) ||
+                normalizedInitApp.equals("google play", ignoreCase = true) ||
+                normalizedInitApp.equals("google play store", ignoreCase = true) ||
+                normalizedInitApp.equals(PLAY_STORE_PACKAGE, ignoreCase = true)
+            val launchResult = if (isExplicitPlayStoreTarget && goal.isNotBlank()) {
+                val cleanPlayQuery = LocalCommandParser.stripPlayStoreNoiseWords(goal).ifBlank { normalizedInitApp }
+                IntentActionRouter.openPlayStoreSearch(appContext, cleanPlayQuery)
+            } else {
+                IntentActionRouter.launchAppOrPlayStore(appContext, initialTargetApp)
+            }
             val launchMsg = launchResult.reply
             val targetLabel = launchResult.targetName.ifBlank { displayApp }
             if (launchResult.blockedSensitive ||
@@ -1667,20 +1685,33 @@ class DakshTaskLoop(
             delay(ScreenHelper.POST_ACTION_VERIFY_WAIT_MS)
             val appService = DakshAccessibilityService.instance
             if (appService != null) {
-                waitForScreenChange(
-                    service = appService,
-                    beforeSig = "",
-                    maxWaitMs = if (launchResult.openedPlayStoreSearch) ADAPTIVE_LAUNCH_MAX_WAIT_MS else 1200L,
-                )
+                if (launchResult.openedPlayStoreSearch) {
+                    waitForPlayStoreForeground(appService, ADAPTIVE_LAUNCH_MAX_WAIT_MS)
+                    if (isCancelled.get() || isTaskCancelled) {
+                        markStopped(taskId, 0, "Cancelled")
+                        return null
+                    }
+                } else {
+                    waitForScreenChange(
+                        service = appService,
+                        beforeSig = "",
+                        maxWaitMs = 1200L,
+                    )
+                }
                 var fgPkg = appService.getForegroundPackage()
                 if (fgPkg.isBlank() || ScreenHelper.isLauncherPackage(fgPkg) || fgPkg == appContext.packageName) {
-                    tryRecoverLauncherForeground(
-                        service = appService,
-                        initialTargetApp = initialTargetApp,
-                        displayApp = targetLabel,
-                        currentFgPkg = fgPkg,
-                        history = history,
-                    )
+                    if (launchResult.openedPlayStoreSearch) {
+                        IntentActionRouter.openPlayStoreSearch(appContext, launchResult.targetName)
+                        waitForPlayStoreForeground(appService, ADAPTIVE_LAUNCH_MAX_WAIT_MS)
+                    } else {
+                        tryRecoverLauncherForeground(
+                            service = appService,
+                            initialTargetApp = initialTargetApp,
+                            displayApp = targetLabel,
+                            currentFgPkg = fgPkg,
+                            history = history,
+                        )
+                    }
                     delay(ScreenHelper.POST_ACTION_VERIFY_WAIT_MS)
                     fgPkg = DakshAccessibilityService.instance?.getForegroundPackage().orEmpty()
                     if (fgPkg.isBlank() || ScreenHelper.isLauncherPackage(fgPkg) || fgPkg == appContext.packageName) {
@@ -1710,7 +1741,7 @@ class DakshTaskLoop(
             }
 
             val openNarration = if (launchResult.openedPlayStoreSearch) {
-                updatedGoal = "$updatedGoal | App '${launchResult.targetName}' is not installed. Google Play Store search is open: locate the matching free app result and click Install. If payment, login, or sensitive permission appears, pause immediately with action=\"ASK_USER\"."
+                updatedGoal = "$updatedGoal | Google Play Store ($PLAY_STORE_PACKAGE) search results for '${launchResult.targetName}' are open: if loading, wait; otherwise select the matching high-rated free game/app card and click Install. If sign-in, payment, or sensitive permission appears, pause immediately with action=\"ASK_USER\"."
                 launchMsg
             } else {
                 if (!inlineQuery.isNullOrBlank()) {
@@ -1966,11 +1997,11 @@ class DakshTaskLoop(
             !VariantMatcher.isExactSizeTokenMatch(targetLabel, variantReq.size)
         ) {
             val exactMatch = service.findExactSizeNodeIndex(variantReq.size)
-            if (exactMatch != null && exactMatch.second) {
+            if (exactMatch != null && !exactMatch.second) {
                 history.add("SIZE_REDIRECT['$targetLabel' -> '${variantReq.size}' @${exactMatch.first}]")
                 finalClickIdx = exactMatch.first
             } else {
-                val msg = if (exactMatch != null && !exactMatch.second) {
+                val msg = if (exactMatch != null && exactMatch.second) {
                     "इस प्रोडक्ट में ${variantReq.size} साइज़ आउट ऑफ़ स्टॉक है। दूसरा कौन सा साइज़ चुनूँ?"
                 } else {
                     "इस प्रोडक्ट में ठीक ${variantReq.size} साइज़ उपलब्ध नहीं मिला। दूसरा कौन सा साइज़ देखूँ?"
@@ -1984,7 +2015,7 @@ class DakshTaskLoop(
             }
         }
         val finalLabel = service.getNodeLabelAt(finalClickIdx).ifBlank { targetLabel }
-        if (VariantMatcher.isCheckoutOrBuyButton(finalLabel)) {
+        if (VariantMatcher.isFinalPaymentButton(finalLabel)) {
             val guardRes = guardShoppingCheckoutConfirm(
                 service = service,
                 activeGoal = activeGoal,
@@ -2029,7 +2060,8 @@ class DakshTaskLoop(
         if (lockedActionType == ActiveSessionContext.ACTION_LOCK_VIDEO_CALL ||
             lockedActionType == ActiveSessionContext.ACTION_LOCK_VOICE_CALL ||
             lockedActionType == ActiveSessionContext.ACTION_LOCK_SEND_MESSAGE ||
-            lockedActionType == ActiveSessionContext.ACTION_LOCK_READ_MESSAGE
+            lockedActionType == ActiveSessionContext.ACTION_LOCK_READ_MESSAGE ||
+            lockedActionType == ActiveSessionContext.ACTION_LOCK_SHOPPING
         ) {
             return false
         }
@@ -2040,8 +2072,8 @@ class DakshTaskLoop(
         val latin = LocalCommandParser.transliterateDevanagariToLatin(lower)
         val wantsDeepAction = listOf(
             "खरीदो", "ऑर्डर", "बुक", "चलाओ", "चला दो", "बजाओ", "बजा दो", "प्ले करो", "प्ले",
-            "कॉल", "मैसेज", "भेजो", "कार्ट", "साइज", "साइज़",
-            "buy", "order", "book", "auto play", "autoplay", "play ", "call ", "message", "send ", "cart", "size",
+            "कॉल", "मैसेज", "भेजो", "कार्ट", "साइज", "साइज़", "देखो", "मँगाना", "मंगाना",
+            "buy", "order", "book", "auto play", "autoplay", "play ", "call ", "message", "send ", "cart", "size", "shop",
         ).any { lower.contains(it) || latin.contains(it) }
         return !wantsDeepAction
     }
@@ -2077,7 +2109,7 @@ class DakshTaskLoop(
             )
             return if (userChoice != null) UiActionOutcome.BlockedResumed(userChoice) else UiActionOutcome.Stop
         }
-        if (VariantMatcher.isCheckoutOrBuyButton(nodeLabel)) {
+        if (VariantMatcher.isFinalPaymentButton(nodeLabel)) {
             return guardShoppingCheckoutConfirm(
                 service, activeGoal, taskId, step, timelineStepNo, stepBadge,
                 history, reportToAgentTimeline, onHudUpdate, onNeedUserInput, onTaskFinished,
@@ -2104,23 +2136,24 @@ class DakshTaskLoop(
         val sizeText = if (!reqSize.isNullOrBlank()) ", साइज़: $reqSize" else ""
         val priceText = if (price.isNotBlank()) ", कीमत: $price" else ""
         val nameText = productName.ifBlank { "यह प्रोडक्ट" }
-        val question = "ऑर्डर कन्फ़र्म करें: $nameText$sizeText$priceText। क्या मैं आगे बढ़ूँ? (हाँ / नहीं)"
-        history.add("CHECKOUT_CONFIRM_REQUIRED['$nameText'$sizeText$priceText]")
-        val userReply = handleAskUserStep(
-            taskId, step, timelineStepNo, stepBadge, question, history,
-            reportToAgentTimeline, onHudUpdate, onNeedUserInput, onTaskFinished,
-        )
-        if (userReply == null) return UiActionOutcome.Stop
-        val rLower = userReply.lowercase()
-        val approved = listOf("हाँ", "हां", "हा", "जी", "yes", "ok", "okay", "confirm", "आगे", "कर दो", "बढ़ो", "proceed")
-            .any { rLower.contains(it) } &&
-            listOf("नहीं", "नही", "मत", "रुक", "no", "stop", "cancel", "कैंसल").none { rLower.contains(it) }
-        return if (approved) {
-            null
-        } else {
-            history.add("CHECKOUT_CANCELLED_BY_USER")
-            UiActionOutcome.Stop
+        val handoffMsg = "अंतिम पेमेंट स्क्रीन आ गई है ($nameText$sizeText$priceText)। सुरक्षा के लिए पेमेंट / UPI पिन या ऑर्डर कन्फ़र्म आप खुद पूरा करें।"
+        history.add("FINAL_PAYMENT_HANDOFF['$nameText'$sizeText$priceText]")
+        setStatus(TaskStatus.BLOCKED_SENSITIVE)
+        updateMemory(taskId, step, "FINAL PAYMENT HANDOFF", TaskMemoryStore.STATUS_BLOCKED_SENSITIVE)
+        memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, handoffMsg)
+        if (reportToAgentTimeline) {
+            AgentTimelineStore.setWaitingForUser(
+                stepNumber = timelineStepNo,
+                question = handoffMsg,
+                modelBadge = stepBadge,
+                blockedSensitive = true,
+            )
         }
+        postHud(onHudUpdate, handoffMsg)
+        FloatingDakshService.hideStatusPill()
+        voice.speakAndAwait(handoffMsg)
+        notifyFinished(onTaskFinished, true)
+        return UiActionOutcome.Stop
     }
 
     private suspend fun handleTypeStep(
@@ -2454,8 +2487,24 @@ class DakshTaskLoop(
         return withTimeoutOrNull(2600L) { deferred.await() } == true
     }
 
+    private suspend fun waitForPlayStoreForeground(
+        service: DakshAccessibilityService,
+        maxWaitMs: Long = ADAPTIVE_LAUNCH_MAX_WAIT_MS,
+    ) {
+        val start = System.currentTimeMillis()
+        while (!isCancelled.get() && !isTaskCancelled && scope.isActive) {
+            val fg = service.getForegroundPackage()
+            if (fg == PLAY_STORE_PACKAGE && service.countClickableIndexedNodes() >= 1) {
+                delay(350L)
+                return
+            }
+            if (System.currentTimeMillis() - start >= maxWaitMs) return
+            delay(180L)
+        }
+    }
+
     private suspend fun waitWhilePausedForSteer() {
-        while (isPausedForSteer.get() && !isCancelled.get() && scope.isActive) {
+        while (isPausedForSteer.get() && !isCancelled.get() && !isTaskCancelled && scope.isActive) {
             delay(120L)
         }
     }
@@ -2626,7 +2675,7 @@ class DakshTaskLoop(
             )
         }
         val nextGoal = if (launchResult.openedPlayStoreSearch) {
-            "$activeGoal | App '${launchResult.targetName}' is not installed. Google Play Store search is open: locate the matching free app result and click Install. If payment, login, or sensitive permission appears, pause immediately with action=\"ASK_USER\"."
+            "$activeGoal | Google Play Store ($PLAY_STORE_PACKAGE) search results for '${launchResult.targetName}' are open: wait if loading, select the matching high-rated free game/app card and tap Install. If payment, login, or sensitive permission appears, pause immediately with action=\"ASK_USER\"."
         } else {
             activeGoal
         }
@@ -2645,7 +2694,13 @@ class DakshTaskLoop(
         )
         updateMemory(taskId, step, formatWithModelTag(switchNarration, stepBadge), TaskMemoryStore.STATUS_ACTING)
         emitLiveStage("WAIT_LOAD", "लोड होने का इंतज़ार है...", null)
-        delay((if (launchResult.openedPlayStoreSearch) CHROME_PAGE_LOAD_SETTLE_MS else persona.appLaunchSettleMs).coerceAtLeast(ScreenHelper.POST_ACTION_VERIFY_WAIT_MS))
+        if (launchResult.openedPlayStoreSearch) {
+            DakshAccessibilityService.instance?.let { liveService ->
+                waitForPlayStoreForeground(liveService, ADAPTIVE_LAUNCH_MAX_WAIT_MS)
+            } ?: delay(persona.appLaunchSettleMs.coerceAtLeast(ScreenHelper.POST_ACTION_VERIFY_WAIT_MS))
+        } else {
+            delay(persona.appLaunchSettleMs.coerceAtLeast(ScreenHelper.POST_ACTION_VERIFY_WAIT_MS))
+        }
         return OpenAppStepOutcome.Done(updatedGoal = nextGoal, launched = true)
     }
 
@@ -3021,6 +3076,8 @@ class DakshTaskLoop(
                 "STRICT VOICE_CALL LOCK: Click ONLY the Voice/Audio Call button (never Video Call or message box). Return DONE only after Call starts; if missing, ASK_USER honestly in Hindi."
             ActiveSessionContext.ACTION_LOCK_READ_MESSAGE ->
                 "STRICT READ_MESSAGE LOCK: Open the requested chat and read latest visible messages aloud in \"say\" with action=\"DONE\". NEVER type or reply."
+            ActiveSessionContext.ACTION_LOCK_SHOPPING ->
+                "AUTONOMOUS SHOPPING MODE: Execute search -> open matching product card -> pick requested size/color -> tap Add to Cart / Buy Now / Continue / Address automatically WITHOUT asking confirmation on intermediate steps. STOP and return action=\"blocked\" ONLY at the final Payment / Place Order / Pay Now / UPI PIN / OTP screen."
             else -> ""
         }
         return "You are ${persona.hindiName} (${persona.codeName}), a fast, focused Android UI automation agent created by अक्षय कुमार. Address user as \"$userTitle\". " +
@@ -3028,10 +3085,10 @@ class DakshTaskLoop(
             (if (lockRule.isNotBlank()) "$lockRule " else "") +
             "STRICT TASK FOCUS: Do ONLY what is required to complete the user's exact goal. Dismiss blocking popups/banners ('Close','Skip','Not now','X') cleanly when they block the task. NEVER click ads, promotions, unrelated buttons, or random tabs. " +
             "ANTI-LOOP RULE: Check 'last5' in SESSION. Any entry marked FAILED(no change-DO NOT REPEAT) MUST NEVER be repeated on the same screen — pick a different action (scroll, Search icon, PRESS_BACK, or ASK_USER honestly). " +
-            "ACT FIRST, DON'T ASK UNNECESSARILY: For clear goals (search/select a product, open a tool, start a project, play a video, set an alarm), choose the best sensible option automatically and execute immediately. Pause with ASK_USER ONLY when genuinely ambiguous (multiple identical contacts/items) OR at a final sensitive step (paid checkout, Place Order, UPI/banking/payment, login, PIN, OTP). For shopping, navigate up to the selected item/cart/checkout screen fast, then ASK_USER to confirm and pay manually. " +
+            "ACT FIRST, DON'T ASK UNNECESSARILY: For clear goals (search/select a product, open a tool, start a project, play a video, set an alarm), execute multi-step UI navigation automatically WITHOUT asking confirmation at every step. Pause/stop and hand control back to the user ONLY at the final Payment / Place Order / Pay Now / UPI PIN / OTP screen. " +
             "HONEST DONE: Return DONE ONLY when the exact goal actually completed on screen (for YouTube play, click the matching video first). If Play Store search opened for a missing app, click Install for the matching free app (pause if login/payment appears). " +
             "NODE FLAGS: en=1 means enabled, clk=1 means clickable; prefer en=1 Send/Submit/Run buttons after typing. Cross-app actions copy_text, paste_clipboard, switch_app are supported. " +
-            "STRICT SAFETY BLOCKLIST: NEVER automate UPI/banking/payment apps, Pay/Transfer/Place Order buttons, PIN/OTP/CVV/Password screens, or permanent Delete/Reset/Uninstall; immediately return action=\"blocked\" with say=\"${sensitiveStopMessage(appContext)}\". " +
+            "STRICT SAFETY BLOCKLIST: NEVER automate UPI/banking/payment apps, Pay Now/Place Order buttons, PIN/OTP/CVV/Password screens, or permanent Delete/Reset/Uninstall; immediately return action=\"blocked\" with say=\"${sensitiveStopMessage(appContext)}\". " +
             "SPEED & OUTPUT: Reply with ONE single-action raw JSON object only (no markdown fences), plus a brief 1-line Hindi \"say\" update: " +
             "{\"action\":\"CLICK_NODE|TYPE_TEXT|SCROLL_DOWN|SCROLL_UP|PRESS_BACK|wait|DONE|ASK_USER|open_app|switch_app|copy_text|paste_clipboard|blocked\",\"index\":0,\"target\":\"...\",\"text\":\"...\",\"question\":\"...\",\"say\":\"brief Hindi line\"}"
     }
@@ -3204,18 +3261,54 @@ class DakshTaskLoop(
     )
 
     companion object {
+        private const val PLAY_STORE_PACKAGE = "com.android.vending"
         private const val MAX_STEPS = ScreenHelper.DEFAULT_MAX_STEPS
-        private const val MAX_SAME_ACTION_FAILURES = 2
-        private const val MAX_CONSECUTIVE_NO_CHANGE = 2
+        private const val MAX_SAME_ACTION_FAILURES = 4
+        private const val MAX_CONSECUTIVE_NO_CHANGE = 4
         private const val SCREEN_POLL_INTERVAL_MS = ScreenHelper.SCREEN_CHANGE_POLL_MS
         private const val ADAPTIVE_CLICK_MAX_WAIT_MS = ScreenHelper.SCREEN_CHANGE_MAX_WAIT_MS
-        private const val ADAPTIVE_LAUNCH_MAX_WAIT_MS = 1800L
+        private const val ADAPTIVE_LAUNCH_MAX_WAIT_MS = 4500L
         private const val MIN_API_SPACING_MS = 200L
         private const val RETRY_WAIT_MS = 900L
         private const val INITIAL_APP_SETTLE_MS = 350L
         private const val CHROME_PAGE_LOAD_SETTLE_MS = 1250L
         private const val STEP_UI_SETTLE_MS = 120L
         private const val USER_INPUT_TIMEOUT_MS = 300_000L
+
+        @Volatile
+        var isTaskCancelled: Boolean = false
+
+        private val activeInstances = ConcurrentHashMap.newKeySet<DakshTaskLoop>()
+        private val killListeners = CopyOnWriteArraySet<() -> Unit>()
+
+        fun registerKillListener(listener: () -> Unit) {
+            killListeners.add(listener)
+        }
+
+        fun unregisterKillListener(listener: () -> Unit) {
+            killListeners.remove(listener)
+        }
+
+        fun isRunningAny(): Boolean = activeInstances.any { it.isRunning() }
+
+        fun triggerGlobalKillSwitch(context: Context? = null) {
+            isTaskCancelled = true
+            activeInstances.toList().forEach { loop ->
+                runCatching { loop.stopTask() }
+            }
+            DakshAccessibilityService.instance?.cancelPendingActions()
+            ActiveSessionContext.clear()
+            com.daksh.assistant.actions.PendingTaskManager.clear()
+            FloatingDakshService.setKeepScreenOn(false)
+            FloatingDakshService.forceHideEdgeGlow()
+            FloatingDakshService.hideStatusPill()
+            context?.let {
+                KeepAwakeController.setActive(it.applicationContext, KeepAwakeController.TOKEN_TASK, false)
+            }
+            killListeners.forEach { listener ->
+                runCatching { listener() }
+            }
+        }
 
         private const val ACTION_CLICK = "click"
         private const val ACTION_TYPE = "type"

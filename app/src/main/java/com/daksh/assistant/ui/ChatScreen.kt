@@ -31,8 +31,10 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.rounded.AddComment
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DataUsage
@@ -126,6 +128,8 @@ fun ChatScreen(
     onChatInputChanged: (String) -> Unit = {},
     onChatMicClicked: () -> Unit = {},
     onChatSendClicked: () -> Unit = {},
+    replayingMessageId: Long? = null,
+    onReplayMessage: (Long, String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -356,7 +360,10 @@ fun ChatScreen(
                     items(items = chronological, key = { it.id }) { entry ->
                         LiveChatBubbleCard(
                             entry = entry,
+                            personaName = activePersona.codeName,
                             accentColor = accentColor,
+                            isReplaying = replayingMessageId == entry.id,
+                            onReplay = { onReplayMessage(entry.id, entry.text) },
                             onCopy = { copyTextToClipboard(context, entry.text) },
                         )
                     }
@@ -370,8 +377,11 @@ fun ChatScreen(
                                     text = streamingReply,
                                     timestamp = System.currentTimeMillis(),
                                 ),
+                                personaName = activePersona.codeName,
                                 accentColor = accentColor,
                                 isLive = true,
+                                isReplaying = false,
+                                onReplay = {},
                                 onCopy = { copyTextToClipboard(context, streamingReply) },
                             )
                         }
@@ -679,16 +689,17 @@ private fun ChatBottomInputBar(
     modifier: Modifier = Modifier,
 ) {
     val canSend = input.isNotBlank() && !isSending
+    val pillShape = RoundedCornerShape(28.dp)
     Row(
         modifier = modifier
-            .clip(RoundedCornerShape(22.dp))
-            .background(InputSurface.copy(alpha = 0.96f))
+            .clip(pillShape)
+            .background(PanelElevated.copy(alpha = 0.96f))
             .border(
                 width = 1.dp,
-                color = if (isListening) SignalDanger.copy(alpha = 0.65f) else accentColor.copy(alpha = 0.35f),
-                shape = RoundedCornerShape(22.dp),
+                color = if (isListening) SignalDanger.copy(alpha = 0.72f) else accentColor.copy(alpha = 0.34f),
+                shape = pillShape,
             )
-            .padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+            .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
@@ -773,14 +784,14 @@ private fun ChatBottomInputBar(
 @Composable
 private fun LiveChatBubbleCard(
     entry: ChatHistoryEntry,
+    personaName: String,
     accentColor: Color,
     isLive: Boolean = false,
+    isReplaying: Boolean = false,
+    onReplay: () -> Unit = {},
     onCopy: () -> Unit,
 ) {
     val isUser = entry.role == TaskMemoryStore.ROLE_USER
-    val roleLabel = stringResource(
-        if (isUser) R.string.chat_role_user else R.string.chat_role_assistant,
-    )
     val timeLabel = remember(entry.timestamp, isLive) {
         if (isLive) {
             "LIVE"
@@ -790,78 +801,28 @@ private fun LiveChatBubbleCard(
             }.getOrDefault("")
         }
     }
-    val bubbleShape = RoundedCornerShape(
-        topStart = 16.dp,
-        topEnd = 16.dp,
-        bottomStart = if (isUser) 16.dp else 4.dp,
-        bottomEnd = if (isUser) 4.dp else 16.dp,
-    )
 
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalAlignment = if (isUser) Alignment.End else Alignment.Start,
-    ) {
+    if (isUser) {
+        val userShape = RoundedCornerShape(
+            topStart = 20.dp,
+            topEnd = 20.dp,
+            bottomStart = 20.dp,
+            bottomEnd = 6.dp,
+        )
         Column(
-            modifier = Modifier
-                .widthIn(max = if (isUser) 300.dp else 360.dp)
-                .clip(bubbleShape)
-                .background(
-                    if (isUser) EmeraldGlowWash.copy(alpha = 0.72f) else InputSurface.copy(alpha = 0.94f),
-                )
-                .border(
-                    width = 1.dp,
-                    color = if (isUser) EmeraldBorder else accentColor.copy(alpha = 0.28f),
-                    shape = bubbleShape,
-                )
-                .padding(horizontal = 14.dp, vertical = 10.dp)
-                .testTag(if (isLive) "chat_streaming_bubble" else "chat_live_item_${entry.id}"),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.End,
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 312.dp)
+                    .clip(userShape)
+                    .background(EmeraldGlowWash.copy(alpha = 0.78f))
+                    .border(1.dp, EmeraldBorder, userShape)
+                    .padding(horizontal = 15.dp, vertical = 10.dp)
+                    .testTag("chat_live_item_${entry.id}"),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = roleLabel,
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontFamily = NotoSansDevanagariFontFamily,
-                            fontWeight = FontWeight.Bold,
-                        ),
-                        color = if (isUser) NeonMint else accentColor,
-                    )
-                    if (timeLabel.isNotBlank()) {
-                        Text(
-                            text = timeLabel,
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontSize = 10.sp,
-                                fontWeight = if (isLive) FontWeight.Bold else FontWeight.Normal,
-                            ),
-                            color = if (isLive) NeonMint else TextMuted,
-                        )
-                    }
-                }
-
-                if (!isUser) {
-                    IconButton(
-                        onClick = onCopy,
-                        modifier = Modifier.testTag(if (isLive) "chat_copy_streaming" else "chat_copy_${entry.id}"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ContentCopy,
-                            contentDescription = stringResource(R.string.chat_copy_button),
-                            tint = accentColor.copy(alpha = 0.9f),
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                }
-            }
-
-            if (isUser) {
                 Text(
                     text = entry.text,
                     style = MaterialTheme.typography.bodyMedium.copy(
@@ -871,17 +832,112 @@ private fun LiveChatBubbleCard(
                     ),
                     color = TextPrimary,
                 )
-            } else {
-                FormattedDakshResponseText(
-                    rawText = entry.text,
-                    textColor = TextPrimary,
-                    accentColor = accentColor,
-                    baseStyle = MaterialTheme.typography.bodyMedium.copy(
-                        fontFamily = NotoSansDevanagariFontFamily,
-                        fontSize = 14.5.sp,
-                        lineHeight = 22.sp,
+                if (timeLabel.isNotBlank()) {
+                    Text(
+                        text = timeLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        color = NeonMint.copy(alpha = 0.78f),
+                        modifier = Modifier.align(Alignment.End),
+                    )
+                }
+            }
+        }
+    } else {
+        // Gemini-style clean full-width AI response surface with sparkle header + Speaker & Copy actions
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(18.dp))
+                .background(PanelSolid.copy(alpha = 0.56f))
+                .border(1.dp, accentColor.copy(alpha = 0.16f), RoundedCornerShape(18.dp))
+                .padding(start = 14.dp, end = 10.dp, top = 12.dp, bottom = 4.dp)
+                .testTag(if (isLive) "chat_streaming_bubble" else "chat_live_item_${entry.id}"),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .background(accentColor.copy(alpha = 0.16f))
+                        .border(1.dp, accentColor.copy(alpha = 0.45f), CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = accentColor,
+                        modifier = Modifier.size(13.dp),
+                    )
+                }
+                Text(
+                    text = personaName,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.8.sp,
                     ),
+                    color = accentColor,
                 )
+                if (timeLabel.isNotBlank()) {
+                    Text(
+                        text = timeLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 10.sp,
+                            fontWeight = if (isLive) FontWeight.Bold else FontWeight.Normal,
+                        ),
+                        color = if (isLive) NeonMint else TextMuted,
+                    )
+                }
+            }
+
+            FormattedDakshResponseText(
+                rawText = entry.text,
+                textColor = TextPrimary,
+                accentColor = accentColor,
+                baseStyle = MaterialTheme.typography.bodyMedium.copy(
+                    fontFamily = NotoSansDevanagariFontFamily,
+                    fontSize = 15.sp,
+                    lineHeight = 23.sp,
+                ),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.End,
+            ) {
+                IconButton(
+                    onClick = onReplay,
+                    enabled = !isLive && entry.text.isNotBlank(),
+                    modifier = Modifier.testTag(if (isLive) "chat_speak_streaming" else "chat_speak_${entry.id}"),
+                ) {
+                    Icon(
+                        imageVector = if (isReplaying) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.VolumeUp,
+                        contentDescription = if (isReplaying) "Stop speaking" else "Speak message aloud",
+                        tint = when {
+                            isLive -> TextMuted.copy(alpha = 0.35f)
+                            isReplaying -> SignalDanger
+                            else -> accentColor.copy(alpha = 0.9f)
+                        },
+                        modifier = Modifier.size(19.dp),
+                    )
+                }
+
+                IconButton(
+                    onClick = onCopy,
+                    modifier = Modifier.testTag(if (isLive) "chat_copy_streaming" else "chat_copy_${entry.id}"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ContentCopy,
+                        contentDescription = stringResource(R.string.chat_copy_button),
+                        tint = accentColor.copy(alpha = 0.85f),
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
             }
         }
     }

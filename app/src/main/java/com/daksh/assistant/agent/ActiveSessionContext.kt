@@ -13,6 +13,7 @@ object ActiveSessionContext {
     const val ACTION_LOCK_READ_MESSAGE = "READ_MESSAGE"
     const val ACTION_LOCK_SEND_MESSAGE = "SEND_MESSAGE"
     const val ACTION_LOCK_GOAL_TOOL = "GOAL_TOOL"
+    const val ACTION_LOCK_SHOPPING = "SHOPPING"
 
     private const val MAX_RECENT_STEPS = 5
     private const val MAX_SCREEN_SUMMARY_CHARS = 180
@@ -29,6 +30,15 @@ object ActiveSessionContext {
         val lastOpenedApp: String = "",
         val activePackage: String = "",
         val awaitingFollowUp: Boolean = false,
+    )
+
+    data class RelationContextSnapshot(
+        val awaitingRelationDetails: Boolean = false,
+        val active: Boolean = false,
+        val personName: String = "",
+        val relationship: String = "",
+        val tone: String = "",
+        val rawNote: String = "",
     )
 
     data class Snapshot(
@@ -63,6 +73,124 @@ object ActiveSessionContext {
 
     @Volatile
     private var followUpExpiresAtMs: Long = 0L
+
+    private const val RELATION_TTL_MS = 20 * 60_000L
+
+    @Volatile
+    private var awaitingRelationDetails: Boolean = false
+
+    @Volatile
+    private var relationActive: Boolean = false
+
+    @Volatile
+    private var relationPersonName: String = ""
+
+    @Volatile
+    private var relationType: String = ""
+
+    @Volatile
+    private var relationTone: String = ""
+
+    @Volatile
+    private var relationRawNote: String = ""
+
+    @Volatile
+    private var relationExpiresAtMs: Long = 0L
+
+    fun startAwaitingRelation() {
+        synchronized(lock) {
+            awaitingRelationDetails = true
+            relationActive = false
+            relationPersonName = ""
+            relationType = ""
+            relationTone = ""
+            relationRawNote = ""
+            relationExpiresAtMs = System.currentTimeMillis() + RELATION_TTL_MS
+        }
+    }
+
+    fun isAwaitingRelationDetails(): Boolean {
+        synchronized(lock) {
+            if (!awaitingRelationDetails) return false
+            if (System.currentTimeMillis() >= relationExpiresAtMs) {
+                clearRelationLocked()
+                return false
+            }
+            return true
+        }
+    }
+
+    fun activateRelation(
+        relationship: String,
+        personName: String = "",
+        tone: String = "",
+        rawNote: String = "",
+    ) {
+        synchronized(lock) {
+            awaitingRelationDetails = false
+            relationActive = true
+            relationPersonName = personName.trim().take(60)
+            relationType = relationship.trim().take(120)
+            relationTone = tone.trim().take(80)
+            relationRawNote = rawNote.trim().take(200)
+            relationExpiresAtMs = System.currentTimeMillis() + RELATION_TTL_MS
+        }
+    }
+
+    fun isRelationModeActive(): Boolean {
+        synchronized(lock) {
+            if (!relationActive) return false
+            if (System.currentTimeMillis() >= relationExpiresAtMs) {
+                clearRelationLocked()
+                return false
+            }
+            return true
+        }
+    }
+
+    fun getRelationSnapshot(): RelationContextSnapshot = synchronized(lock) {
+        val expired = System.currentTimeMillis() >= relationExpiresAtMs
+        if (expired) {
+            clearRelationLocked()
+        }
+        RelationContextSnapshot(
+            awaitingRelationDetails = awaitingRelationDetails,
+            active = relationActive,
+            personName = relationPersonName,
+            relationship = relationType,
+            tone = relationTone,
+            rawNote = relationRawNote,
+        )
+    }
+
+    fun clearRelation() {
+        synchronized(lock) {
+            clearRelationLocked()
+        }
+    }
+
+    private fun clearRelationLocked() {
+        awaitingRelationDetails = false
+        relationActive = false
+        relationPersonName = ""
+        relationType = ""
+        relationTone = ""
+        relationRawNote = ""
+        relationExpiresAtMs = 0L
+    }
+
+    fun formatRelationPromptBlock(): String {
+        val rel = getRelationSnapshot()
+        if (!rel.active) return ""
+        return buildString {
+            appendLine("ACTIVE CONVERSATION / RELATION MODE (talk respectfully on the user's behalf):")
+            if (rel.personName.isNotBlank()) appendLine("- Speaking with: ${rel.personName}")
+            if (rel.relationship.isNotBlank()) appendLine("- Relationship to user: ${rel.relationship}")
+            if (rel.tone.isNotBlank()) appendLine("- Required tone: ${rel.tone}")
+            if (rel.rawNote.isNotBlank()) appendLine("- User instruction: ${rel.rawNote}")
+            append("Reply naturally and appropriately to what the other person says in that relationship/tone. If anything important or unclear arises, politely ask the user.")
+        }.trim()
+    }
 
     fun startSession(
         goal: String,
@@ -247,6 +375,7 @@ object ActiveSessionContext {
             activePackage = ""
             awaitingFollowUp = false
             followUpExpiresAtMs = 0L
+            clearRelationLocked()
         }
     }
 
@@ -255,31 +384,37 @@ object ActiveSessionContext {
 
     fun formatForPrompt(): String {
         val snap = snapshot()
-        if (!snap.isActive) return ""
+        val relationBlock = formatRelationPromptBlock()
+        if (!snap.isActive && relationBlock.isBlank()) return ""
         return buildString {
-            appendLine("SESSION:")
-            appendLine("goal: ${snap.originalGoal}")
-            if (snap.lockedActionType.isNotBlank()) {
-                appendLine("lock: ${snap.lockedActionType}")
-            }
-            if (snap.currentAppOrSite.isNotBlank()) {
-                appendLine("app: ${snap.currentAppOrSite}")
-            }
-            if (snap.reasonOpened.isNotBlank()) {
-                appendLine("why: ${snap.reasonOpened}")
-            }
-            if (snap.recentAttempts.isNotEmpty()) {
-                val formatted = snap.recentAttempts.joinToString(" | ") { a ->
-                    val tgt = if (a.targetLabel.isNotBlank()) " '${a.targetLabel}'" else ""
-                    val outcome = if (a.changedScreen) "OK" else "FAILED(no change-DO NOT REPEAT)"
-                    "${a.action}$tgt [${a.screenBefore}->${a.screenAfter} $outcome]"
+            if (snap.isActive) {
+                appendLine("SESSION:")
+                appendLine("goal: ${snap.originalGoal}")
+                if (snap.lockedActionType.isNotBlank()) {
+                    appendLine("lock: ${snap.lockedActionType}")
                 }
-                appendLine("last5: $formatted")
-            } else if (snap.recentSteps.isNotEmpty()) {
-                appendLine("last5: ${snap.recentSteps.joinToString(" -> ")}")
+                if (snap.currentAppOrSite.isNotBlank()) {
+                    appendLine("app: ${snap.currentAppOrSite}")
+                }
+                if (snap.reasonOpened.isNotBlank()) {
+                    appendLine("why: ${snap.reasonOpened}")
+                }
+                if (snap.recentAttempts.isNotEmpty()) {
+                    val formatted = snap.recentAttempts.joinToString(" | ") { a ->
+                        val tgt = if (a.targetLabel.isNotBlank()) " '${a.targetLabel}'" else ""
+                        val outcome = if (a.changedScreen) "OK" else "FAILED(no change-DO NOT REPEAT)"
+                        "${a.action}$tgt [${a.screenBefore}->${a.screenAfter} $outcome]"
+                    }
+                    appendLine("last5: $formatted")
+                } else if (snap.recentSteps.isNotEmpty()) {
+                    appendLine("last5: ${snap.recentSteps.joinToString(" -> ")}")
+                }
+                if (snap.lastScreenSummary.isNotBlank()) {
+                    appendLine("screen: ${snap.lastScreenSummary}")
+                }
             }
-            if (snap.lastScreenSummary.isNotBlank()) {
-                append("screen: ${snap.lastScreenSummary}")
+            if (relationBlock.isNotBlank()) {
+                append(relationBlock)
             }
         }.trim()
     }

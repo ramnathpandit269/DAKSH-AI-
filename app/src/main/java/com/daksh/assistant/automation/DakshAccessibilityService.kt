@@ -828,11 +828,7 @@ class DakshAccessibilityService : AccessibilityService() {
         }
         val existingEdit = findBestSearchEditNode(root)
         if (existingEdit != null) {
-            val ok = setTextOnNode(existingEdit, safeQuery, submit = true)
-            if (ok) {
-                mainHandler.postDelayed({ tryClickSubmitSearchButton() }, 450L)
-            }
-            onComplete(ok)
+            performSearchSetTextAndSubmit(existingEdit, safeQuery, onComplete)
             return
         }
 
@@ -847,22 +843,130 @@ class DakshAccessibilityService : AccessibilityService() {
             return
         }
 
+        pollForSearchEditAndSubmit(
+            safeQuery = safeQuery,
+            attempt = 0,
+            maxAttempts = 5,
+            onComplete = onComplete,
+        )
+    }
+
+    private fun pollForSearchEditAndSubmit(
+        safeQuery: String,
+        attempt: Int,
+        maxAttempts: Int,
+        onComplete: (Boolean) -> Unit,
+    ) {
+        val delayMs = if (attempt == 0) 550L else 420L
         mainHandler.postDelayed(
             {
                 val updatedRoot = rootInActiveWindow
                 val openedEdit = if (updatedRoot != null) findBestSearchEditNode(updatedRoot) else null
                 if (openedEdit != null) {
-                    val ok = setTextOnNode(openedEdit, safeQuery, submit = true)
-                    if (ok) {
-                        mainHandler.postDelayed({ tryClickSubmitSearchButton() }, 450L)
-                    }
-                    onComplete(ok)
+                    performSearchSetTextAndSubmit(openedEdit, safeQuery, onComplete)
+                } else if (attempt + 1 < maxAttempts) {
+                    pollForSearchEditAndSubmit(safeQuery, attempt + 1, maxAttempts, onComplete)
                 } else {
                     onComplete(false)
                 }
             },
-            700L,
+            delayMs,
         )
+    }
+
+    private fun performSearchSetTextAndSubmit(
+        editNode: AccessibilityNodeInfo,
+        safeQuery: String,
+        onComplete: (Boolean) -> Unit,
+    ) {
+        val ok = try {
+            if (isCurrentScreenSensitive()) {
+                false
+            } else if (!editNode.refresh() || editNode.isPassword || isSensitiveNode(editNode)) {
+                false
+            } else {
+                editNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                editNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                val args = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, safeQuery)
+                }
+                editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            }
+        } catch (_: Exception) {
+            false
+        }
+        if (!ok) {
+            onComplete(false)
+            return
+        }
+
+        mainHandler.postDelayed(
+            {
+                val liveRoot = rootInActiveWindow
+                val liveEdit = if (liveRoot != null) findBestSearchEditNode(liveRoot) else null
+                var submitted = tryClickSubmitSearchOnScreen()
+                if (!submitted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    try {
+                        val targetEdit = liveEdit ?: editNode
+                        if (targetEdit.refresh()) {
+                            targetEdit.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                            submitted = targetEdit.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                        }
+                    } catch (_: Exception) {
+                        // Ignore IME enter failure.
+                    }
+                }
+                mainHandler.postDelayed(
+                    {
+                        tryClickTopSearchSuggestionIfStillSearching(safeQuery)
+                    },
+                    620L,
+                )
+            },
+            260L,
+        )
+        onComplete(true)
+    }
+
+    private fun tryClickTopSearchSuggestionIfStillSearching(query: String) {
+        val root = rootInActiveWindow ?: return
+        if (isCurrentScreenSensitive()) return
+        val activeEdit = findBestSearchEditNode(root) ?: return
+        val editText = extractEditableText(activeEdit).trim()
+        if (!editText.equals(query, ignoreCase = true) && !editText.contains(query, ignoreCase = true)) {
+            return
+        }
+        val editRect = Rect()
+        try {
+            activeEdit.getBoundsInScreen(editRect)
+        } catch (_: Exception) {
+            return
+        }
+        // Only tap autocomplete suggestion if results/prices aren't loaded yet
+        val hasPriceCards = findNodeByPredicate(root) { node ->
+            val t = node.text?.toString().orEmpty()
+            t.contains("₹") || t.contains("views", ignoreCase = true)
+        } != null
+        if (hasPriceCards) return
+
+        val queryTokens = query.lowercase().split(Regex("\\s+")).filter { it.length >= 2 }
+        if (queryTokens.isEmpty()) return
+        val firstToken = queryTokens.first()
+        val clickable = mutableListOf<AccessibilityNodeInfo>()
+        collectVisibleClickableNodes(root, clickable)
+        val suggestion = clickable.firstOrNull { node ->
+            if (isSensitiveNode(node)) return@firstOrNull false
+            val rect = Rect()
+            val gotBounds = try { node.getBoundsInScreen(rect); true } catch (_: Exception) { false }
+            if (!gotBounds || rect.top <= editRect.bottom) return@firstOrNull false
+            val label = extractLabel(node).lowercase()
+            if (label.length < 2 || label.length > 70) return@firstOrNull false
+            val isControl = label.contains("clear") || label.contains("voice") || label.contains("camera") ||
+                label.contains("scan") || label.contains("back") || label.contains("trending") ||
+                label.contains("popular")
+            !isControl && (label.contains(query.lowercase()) || label.contains(firstToken))
+        } ?: return
+        clickNodeHierarchy(suggestion)
     }
 
     fun clickFirstContentItem(): String = clickContentItemAtIndex(ordinal = 1)
@@ -2477,7 +2581,6 @@ class DakshAccessibilityService : AccessibilityService() {
             "pay now",
             "make payment",
             "proceed to pay",
-            "proceed to checkout",
             "place order",
             "send money",
             "transfer money",
@@ -2566,7 +2669,10 @@ class DakshAccessibilityService : AccessibilityService() {
             if (SENSITIVE_KEYWORDS.any { lower.contains(it) }) {
                 return true
             }
-            return SENSITIVE_WORD_REGEX.containsMatchIn(lower)
+            val cleanedForWordMatch = lower
+                .replace("pay on delivery", "")
+                .replace("cash on delivery", "")
+            return SENSITIVE_WORD_REGEX.containsMatchIn(cleanedForWordMatch)
         }
 
         fun isSensitiveScreenPrompt(raw: String): Boolean {

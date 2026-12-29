@@ -70,6 +70,11 @@ object SkillRegistry {
         // 3. Communication
         data class NotificationRadar(val query: RadarQuery) : SkillDecision(SkillCategory.COMMUNICATION)
         data class PendingFollowUp(val rawPrompt: String) : SkillDecision(SkillCategory.COMMUNICATION)
+        data object RelationConversationTrigger : SkillDecision(SkillCategory.COMMUNICATION)
+        data class RelationDetailsProvided(
+            val details: LocalCommandParser.ParsedRelationDetails,
+            val rawPrompt: String,
+        ) : SkillDecision(SkillCategory.COMMUNICATION)
 
         // 4. Power-User Utilities
         data class PowerUserUtility(val action: PowerUserAction) : SkillDecision(SkillCategory.POWER_USER_UTILITY)
@@ -94,6 +99,7 @@ object SkillRegistry {
         val userTitle: String,
         val isTaskRunning: Boolean,
         val allowDirectAppActions: Boolean,
+        val preferSemanticLlm: Boolean,
     )
 
     private fun interface RegisteredSkill {
@@ -101,9 +107,13 @@ object SkillRegistry {
     }
 
     private val orderedSkills: List<RegisteredSkill> = listOf(
-        // Active task cancel/dismiss takes priority when running
+        // Active task or relation session cancel/dismiss takes immediate priority
         RegisteredSkill { ctx ->
-            if (!ctx.isTaskRunning) return@RegisteredSkill null
+            val anyRunning = ctx.isTaskRunning ||
+                com.daksh.assistant.agent.DakshTaskLoop.isRunningAny() ||
+                ActiveSessionContext.isAwaitingRelationDetails() ||
+                ActiveSessionContext.isRelationModeActive()
+            if (!anyRunning) return@RegisteredSkill null
             val hwStop = LocalCommandParser.parseHardwareOrSystemOnly(ctx.prompt)
                 ?: LocalCommandParser.parseBareFollowUpAction(ctx.prompt, ctx.userTitle)
             if (hwStop?.action?.action == LocalCommandParser.ACTION_DISMISS_FOLLOW_UP) {
@@ -119,6 +129,20 @@ object SkillRegistry {
                 SkillDecision.SafetyRefusal(
                     DakshAccessibilityService.safetyRefusalMessageHi(unsafeKind, ctx.userTitle),
                 )
+            }
+        },
+
+        // Smart Conversation / Relation Mode (ask who it is before replying on user's behalf)
+        RegisteredSkill { ctx ->
+            if (ActiveSessionContext.isAwaitingRelationDetails()) {
+                SkillDecision.RelationDetailsProvided(
+                    details = LocalCommandParser.parseRelationDetails(ctx.prompt),
+                    rawPrompt = ctx.prompt,
+                )
+            } else if (LocalCommandParser.isRelationTalkTrigger(ctx.prompt)) {
+                SkillDecision.RelationConversationTrigger
+            } else {
+                null
             }
         },
 
@@ -223,7 +247,7 @@ object SkillRegistry {
             }
         },
         RegisteredSkill { ctx ->
-            if (!ctx.allowDirectAppActions) return@RegisteredSkill null
+            if (!ctx.allowDirectAppActions || ctx.preferSemanticLlm) return@RegisteredSkill null
             LocalCommandParser.parseFastYouTubeSearchOnly(ctx.prompt)?.let { ytCmd ->
                 if (!ToolPreferences.isEnabled(DakshTool.YOUTUBE_CONTROL, ctx.appCtx)) {
                     SkillDecision.ToolDisabled(
@@ -250,6 +274,19 @@ object SkillRegistry {
         },
         RegisteredSkill { ctx ->
             if (!ctx.allowDirectAppActions) return@RegisteredSkill null
+            LocalCommandParser.parsePlayStoreDownloadTask(ctx.prompt)?.let { playCmd ->
+                if (!ToolPreferences.isEnabled(DakshTool.UNIVERSAL_APPS_PLAY_STORE, ctx.appCtx)) {
+                    SkillDecision.ToolDisabled(
+                        DakshTool.UNIVERSAL_APPS_PLAY_STORE,
+                        ToolPreferences.disabledMessageHi(DakshTool.UNIVERSAL_APPS_PLAY_STORE, ctx.userTitle),
+                    )
+                } else {
+                    SkillDecision.DirectAppOrAction(playCmd, SkillCategory.UNIVERSAL_APP_HANDS)
+                }
+            }
+        },
+        RegisteredSkill { ctx ->
+            if (!ctx.allowDirectAppActions) return@RegisteredSkill null
             LocalCommandParser.parseLocalAppLaunchOnly(ctx.prompt)?.let { launchCmd ->
                 if (!ToolPreferences.isEnabled(DakshTool.UNIVERSAL_APPS_PLAY_STORE, ctx.appCtx)) {
                     SkillDecision.ToolDisabled(
@@ -262,7 +299,7 @@ object SkillRegistry {
             }
         },
         RegisteredSkill { ctx ->
-            if (!ctx.allowDirectAppActions) return@RegisteredSkill null
+            if (!ctx.allowDirectAppActions || ctx.preferSemanticLlm) return@RegisteredSkill null
             LocalCommandParser.parse(ctx.prompt)
                 ?.takeIf { it.action.action != GeminiBrainClient.ACTION_REPLY_ONLY }
                 ?.let { cmd ->
@@ -278,7 +315,7 @@ object SkillRegistry {
                 }
         },
         RegisteredSkill { ctx ->
-            if (!ctx.allowDirectAppActions) return@RegisteredSkill null
+            if (!ctx.allowDirectAppActions || ctx.preferSemanticLlm) return@RegisteredSkill null
             LocalCommandParser.parseExplicitAppOrActionFallback(ctx.appCtx, ctx.prompt)?.let { explicitCmd ->
                 val reqTool = toolForLocalAction(explicitCmd.action.action)
                 if (reqTool != null && !ToolPreferences.isEnabled(reqTool, ctx.appCtx)) {
@@ -311,6 +348,7 @@ object SkillRegistry {
         rawInput: String,
         isTaskRunning: Boolean = false,
         allowDirectAppActions: Boolean = true,
+        preferSemanticLlm: Boolean = false,
     ): SkillDecision {
         val prompt = rawInput.trim()
         if (prompt.isEmpty()) return SkillDecision.Empty
@@ -322,6 +360,7 @@ object SkillRegistry {
             userTitle = UserPrefs.getUserTitle(appCtx),
             isTaskRunning = isTaskRunning,
             allowDirectAppActions = allowDirectAppActions,
+            preferSemanticLlm = preferSemanticLlm,
         )
 
         for (skill in orderedSkills) {

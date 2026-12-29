@@ -1245,6 +1245,33 @@ class FillerVoiceEngine(context: Context) {
         speakFinalOfflineInternal(cleaned, onFinished)
     }
 
+    /**
+     * Speaks [text] strictly via built-in Android TextToSpeech (hi-IN, 0 ElevenLabs credits).
+     * Used by chat message replay speaker buttons.
+     */
+    fun speakWithBuiltInTtsOnly(text: String, onFinished: (() -> Unit)? = null) {
+        finalDelivered.set(true)
+        cancelFillerTimer()
+        cancelElevenLabsPlayback(incrementSeq = true)
+        finalFallbackJob?.cancel()
+        finalFallbackJob = null
+        streamFallbackJob?.cancel()
+        streamFallbackJob = null
+        finalCallbacks.clear()
+        activeStreamUtterances.clear()
+        pendingStreamFinishCallback = null
+        lastStreamUtteranceId = null
+        streamCharBudget = 0
+
+        val cleaned = stripMarkdownAndEmojiForTts(text)
+        if (cleaned.isEmpty() || isReleased.get()) {
+            stopTtsPlayback()
+            onFinished?.let { mainHandler.post(it) }
+            return
+        }
+        speakFinalOfflineInternal(cleaned, onFinished)
+    }
+
     private fun speakFinalOfflineInternal(cleaned: String, onFinished: (() -> Unit)?) {
         if (isReleased.get()) return
         val chunks = splitSpeechChunks(cleaned, MAX_TTS_CHUNK_CHARS)
@@ -2036,6 +2063,7 @@ class FillerVoiceEngine(context: Context) {
                 .replace(Regex("```[\\s\\S]*$"), CODE_BLOCK_SPOKEN_NOTICE)
                 .replace(Regex("\\[([^\\]]+)]\\([^)]+\\)"), "$1")
                 .replace("`", "")
+                .replace("_", " ")
                 .replace(Regex("\\*+"), "")
                 .replace(Regex("(?m)^\\s*#+\\s*"), "")
                 .replace("#", "")

@@ -73,11 +73,12 @@ sealed interface ElevenLabsSynthesisResult {
  * - When `humanVoiceEnabled` is OFF -> 0 API credits used, always offline Android / Sherpa-ONNX TTS.
  * - Turning `feelingsModeEnabled` ON automatically enables `humanVoiceEnabled`.
  * - Turning `humanVoiceEnabled` OFF automatically disables `feelingsModeEnabled`.
- * - Fast Mode uses `eleven_flash_v2_5`; Feelings Demo Mode uses `eleven_v3` with per-avatar + reply mood tuning.
- * - Strict 4-second HTTP timeout + silent immediate fallback to offline TTS on blank key, 401/402/429, error, or timeout.
+ * - Natural Mode uses `eleven_multilingual_v2`; Feelings Demo Mode uses `eleven_v3` with per-avatar + reply mood tuning.
+ * - Strict timeout + silent immediate fallback to offline TTS on blank key, 401/402/429, error, or timeout.
  */
 object ElevenLabsTtsClient {
 
+    const val MODEL_MULTILINGUAL_V2 = "eleven_multilingual_v2"
     const val MODEL_FLASH_V2_5 = "eleven_flash_v2_5"
     const val MODEL_V3 = "eleven_v3"
     const val SAMPLE_PREVIEW_TEXT = "Hello, I am ready to assist you with fast, natural voice playback."
@@ -388,7 +389,7 @@ object ElevenLabsTtsClient {
     }
 
     /**
-     * Resolves Fast Mode (`eleven_flash_v2_5`) vs Feelings Demo Mode (`eleven_v3`)
+     * Resolves Natural Hindi Mode (`eleven_multilingual_v2`) vs Feelings Demo Mode (`eleven_v3`)
      * based on the active floating-bubble avatar + detected reply emotion.
      */
     fun resolveSynthesisProfile(
@@ -399,13 +400,13 @@ object ElevenLabsTtsClient {
         initPrefs(appCtx)
 
         if (!cachedFeelingsModeEnabled) {
-            // Fast Mode: fastest, saves 2x credits
+            // Natural Hindi Mode: sweet, smooth, conversational delivery
             return ElevenLabsSynthesisProfile(
-                modelId = MODEL_FLASH_V2_5,
-                stability = 0.50,
+                modelId = MODEL_MULTILINGUAL_V2,
+                stability = 0.42,
                 similarityBoost = 0.78,
-                style = null,
-                moodLabel = "Fast (eleven_flash_v2_5)",
+                style = 0.35,
+                moodLabel = "Natural Hindi (eleven_multilingual_v2)",
             )
         }
 
@@ -574,9 +575,28 @@ object ElevenLabsTtsClient {
         }
     }
 
+    fun sanitizeForSpeech(raw: String): String {
+        if (raw.isBlank()) return ""
+        return raw
+            .replace(Regex("```[\\s\\S]*?```"), " ")
+            .replace(Regex("```[\\s\\S]*$"), " ")
+            .replace(Regex("""\[([^\]]+)\]\([^)]+\)"""), "$1")
+            .replace("`", "")
+            .replace("_", " ")
+            .replace(Regex("\\*+"), "")
+            .replace(Regex("(?m)^\\s*#+\\s*"), "")
+            .replace("#", "")
+            .replace(Regex("(?m)^\\s*[-•*>~]+\\s+"), "")
+            .replace("•", " ")
+            .replace("~", " ")
+            .replace(Regex("[\\p{So}\\p{Cs}]+"), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
     /**
-     * Synthesizes [text] via ElevenLabs (`eleven_flash_v2_5` or `eleven_v3` in Feelings Mode)
-     * with a strict 4-second deadline into a reused cache file.
+     * Synthesizes [text] via ElevenLabs (`eleven_multilingual_v2` or `eleven_v3` in Feelings Mode)
+     * into a reused cache file.
      * Returns Failure immediately on blank key/voice, HTTP 401/402/429, network error, or timeout
      * so caller silently falls back to offline Android / Sherpa-ONNX TTS.
      */
@@ -595,7 +615,7 @@ object ElevenLabsTtsClient {
             warmUpIo(appCtx, securePrefsManager)
         }
 
-        val cleanedText = text.trim()
+        val cleanedText = sanitizeForSpeech(text)
         val targetVoiceId = voiceId.trim()
         val apiKey = overrideApiKey?.trim()?.takeIf { it.isNotEmpty() } ?: cachedApiKey.trim()
 
@@ -613,6 +633,7 @@ object ElevenLabsTtsClient {
             val voiceSettingsJson = JSONObject()
                 .put("stability", profile.stability)
                 .put("similarity_boost", profile.similarityBoost)
+                .put("use_speaker_boost", true)
             if (profile.style != null) {
                 voiceSettingsJson.put("style", profile.style)
             }

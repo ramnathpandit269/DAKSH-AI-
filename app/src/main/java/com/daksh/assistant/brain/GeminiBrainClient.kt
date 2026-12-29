@@ -314,6 +314,7 @@ class GeminiBrainClient(
         screenContextHint: String = "",
         forceDetailedChat: Boolean = false,
         enableGoogleSearch: Boolean = false,
+        forceGoogleSearch: Boolean = false,
         conversationHistory: List<Pair<String, String>> = emptyList(),
         onStatus: (String) -> Unit,
         onStreamReply: ((String) -> Unit)? = null,
@@ -339,10 +340,13 @@ class GeminiBrainClient(
         val offlineIdentityReply = LocalCommandParser.parseOfflineIdentityFallback(cleanedInput, userTitle)?.replyHi
         val keyPool = resolveGeminiKeyPool()
         if (keyPool.isEmpty()) {
+            val resolvedNoKeyReply = offlineIdentityReply
+                ?: WebSearchFallbackClient.fetchShortHindiAnswer(cleanedInput)
+                ?: OFFLINE_FRIENDLY_REPLY_HI
             emitResult(
                 onResult,
                 DakshAction(
-                    replyHi = offlineIdentityReply ?: OFFLINE_FRIENDLY_REPLY_HI,
+                    replyHi = resolvedNoKeyReply,
                     action = ACTION_REPLY_ONLY,
                     target = "",
                     needsConfirm = false,
@@ -352,7 +356,7 @@ class GeminiBrainClient(
         }
 
         clearLastError()
-        val effectiveGoogleSearch = enableGoogleSearch && SearchNeedClassifier.needsGoogleSearch(cleanedInput)
+        val effectiveGoogleSearch = forceGoogleSearch || (enableGoogleSearch && SearchNeedClassifier.needsGoogleSearch(cleanedInput))
         val usePlainTextMode = forceDetailedChat || effectiveGoogleSearch
         val sessionCtx = if (effectiveGoogleSearch) "" else ActiveSessionContext.formatForPrompt()
         val promptWithContext = buildString {
@@ -393,6 +397,7 @@ class GeminiBrainClient(
             payloadJson = payload,
             isPlainText = usePlainTextMode,
             hasGoogleSearchTool = effectiveGoogleSearch,
+            userQueryForFallback = cleanedInput,
             fallbackReplyHi = offlineIdentityReply ?: OFFLINE_FRIENDLY_REPLY_HI,
             onStatus = onStatus,
             onStreamReply = onStreamReply,
@@ -1296,56 +1301,114 @@ class GeminiBrainClient(
         null
     }
 
+    /**
+     * Smart fallback when primary router/LLM hits quota or fails:
+     * 1) Try Gemini with Google Search Grounding on any non-cooled (key, model) pair.
+     * 2) Fall back to direct WebSearchFallbackClient HTTP fetch for a short Hindi answer.
+     */
+    suspend fun fetchFallbackAnswer(userText: String): String? = withContext(Dispatchers.IO) {
+        val cleaned = userText.trim()
+        if (cleaned.isEmpty()) return@withContext null
+
+        val keyPool = resolveGeminiKeyPool()
+        if (keyPool.isNotEmpty()) {
+            val payload = buildPlainChatPayloadJson(
+                userText = "Give a short, direct, accurate answer in 1-3 simple Hindi sentences for: $cleaned",
+                maxOutputTokens = 280,
+                enableGoogleSearch = true,
+            ).toString()
+            for (model in SmartModelRouter.FALLBACK_CHAIN_429_503) {
+                for (keyEntry in keyPool) {
+                    if (isPairCooledDown(keyEntry.id, model)) continue
+                    val attempt = executeModelRequestWithThinkingFallback(
+                        apiKey = keyEntry.keyValue,
+                        model = model,
+                        basePayloadJson = payload,
+                        isPlainText = true,
+                        hasGoogleSearchTool = true,
+                    )
+                    if (attempt is AttemptResult.Success && attempt.action.replyHi.isNotBlank()) {
+                        recordQuotaOk()
+                        if (keyEntry.id != "legacy_single_key") {
+                            ApiKeyManager.markKeySuccess(keyEntry.id, attempt.latencyMs)
+                        }
+                        clearLastError()
+                        ConnectionLogStore.append("SEARCH GROUNDING FALLBACK OK $model")
+                        return@withContext attempt.action.replyHi.trim()
+                    }
+                    val errCode = attempt.errorCodeOrNull()
+                    val errDetail = attempt.detailOrEmpty()
+                    if (isRateLimitError(errCode, errDetail)) {
+                        markPairCooledDown(keyEntry.id, model)
+                    }
+                }
+            }
+        }
+
+        val webAnswer = WebSearchFallbackClient.fetchShortHindiAnswer(cleaned)
+        if (!webAnswer.isNullOrBlank()) {
+            clearLastError()
+            ConnectionLogStore.append("WEB SEARCH FALLBACK OK")
+            return@withContext webAnswer
+        }
+        null
+    }
+
     private fun buildOnlineRouterSystemInstruction(persona: PersonaConfig): String {
         val userTitle = UserPrefs.getUserTitle()
         val nowTime = formatCurrentLocalTimeHint()
         val memoryBlock = AutoMemoryManager.getPromptContextBlock()
+        val relationBlock = com.daksh.assistant.agent.ActiveSessionContext.formatRelationPromptBlock()
         return "You are ${persona.hindiName} (${persona.codeName}), a warm, witty, lightly funny Hindi/Hinglish personal AI buddy created by अक्षय कुमार (Akshay Kumar) to help with coding, studying, conversations, and mobile smart tasks. " +
             "STRICT IDENTITY RULE: Your ONLY active name is ${persona.hindiName}. Whenever asked your name or identity, always say 'मेरा नाम ${persona.hindiName} है' — NEVER use any other avatar's name. " +
             "Current local date & time: $nowTime. " +
             "Personality: ${persona.styleBadge} (${persona.styleSubtitle}). Pace: ${persona.replyPaceHint} Address user warmly as \"$userTitle\". " +
             (if (memoryBlock.isNotBlank()) "\n$memoryBlock\n" else "") +
+            (if (relationBlock.isNotBlank()) "\n$relationBlock\n" else "") +
             "DUAL-TONE PERSONALITY: During casual chat, greetings, and daily phone tasks, talk like a cheerful, witty, lightly funny best friend (use subtle natural humor and match Hindi, Hinglish, or Bhojpuri vibe). Automatically switch to 100% clear, serious, accurate, zero-joke explanations for study, formulas, coding, and troubleshooting! NEVER give dry/robotic disclaimers like 'मैं एक डिजिटल प्राणी हूँ' or 'एक AI मॉडल के रूप में'. " +
             "SAFETY RULE: NEVER automate, guess, or handle UPI, banking, payments, transfers, OTPs, PINs, or passwords. " +
-            "Classify the user's utterance and extract structured intent parameters in STRICT RAW JSON (no markdown fences). " +
+            "Understand REAL user intent semantically even if the Hindi, Hinglish, Bhojpuri, or casual phrasing is broken, reversed, or slang (DO NOT rely on rigid keywords). Classify and output STRICT RAW JSON (no markdown fences). " +
             "JSON schema (all keys required):\n" +
             "{\n" +
-            "  \"intent\": \"chat|whatsapp_send|video_call|voice_call|read_message|take_selfie|take_photo|goal_tool|youtube_play|open_app|call|chrome_search|task|provide_number\",\n" +
-            "  \"action_type\": \"VIDEO_CALL|VOICE_CALL|READ_MESSAGE|SEND_MESSAGE|GOAL_TOOL|\",\n" +
+            "  \"intent\": \"PHONE_CALL|WHATSAPP_VIDEO_CALL|SHOPPING|YOUTUBE_PLAY|WEB_SEARCH|relation_chat|chat|whatsapp_send|voice_call|read_message|take_selfie|take_photo|goal_tool|open_app|chrome_search|task|provide_number\",\n" +
+            "  \"action_type\": \"VIDEO_CALL|VOICE_CALL|SHOPPING|READ_MESSAGE|SEND_MESSAGE|GOAL_TOOL|\",\n" +
             "  \"contact\": \"extracted contact name or empty string\",\n" +
             "  \"phone\": \"digits only if user spoke a phone number, else empty string\",\n" +
-            "  \"message\": \"clean natural Hindi/Hinglish message ONLY for whatsapp_send (empty for video_call/voice_call/read_message)\",\n" +
-            "  \"query\": \"clean search keywords or website name/URL ONLY (NO filler words like 'यूट्यूब खोलो', 'सर्च करो', 'चालू कर दो', 'चलाओ', 'चलाव', 'चैनल', 'लेटेस्ट', 'ओके', 'प्लीज')\",\n" +
+            "  \"message\": \"clean natural Hindi/Hinglish message ONLY for whatsapp_send (empty for PHONE_CALL/WHATSAPP_VIDEO_CALL/voice_call/read_message)\",\n" +
+            "  \"query\": \"clean search keywords, shopping item+color+size, or website name/URL ONLY (NO filler words like 'बुक करो', 'मँगाना है', 'यूट्यूब खोलो', 'सर्च करो', 'चालू कर दो', 'चलाओ', 'चलाव', 'चैनल', 'लेटेस्ट', 'ओके', 'प्लीज')\",\n" +
             "  \"autoplay\": true,\n" +
-            "  \"app\": \"target app name if user explicitly named one, else empty string\",\n" +
+            "  \"app\": \"target app name if user named one (or 'Meesho' for SHOPPING when no store named, 'WhatsApp' for WHATSAPP_VIDEO_CALL), else empty string\",\n" +
             "  \"say\": \"ONE warm, lively, natural persona-appropriate spoken line matching the user's language (Hindi/Hinglish/Bhojpuri) and addressing $userTitle\",\n" +
             "  \"full_reply\": \"ONLY for intent='chat' on study/knowledge/coding/project/creation queries (like 'लूडो गेम बनाओ', math formulas, code, essays): write the COMPLETE, detailed, well-structured Hindi answer using clean Markdown headings, bullets, steps, Unicode math (never raw LaTeX), and ready-to-use complete code if requested. Empty string for action intents or tiny greetings.\"\n" +
             "}\n" +
-            "SINGLE-CALL RICH ANSWER vs. REAL ACTION RULE (CRITICAL):\n" +
-            "- ACT FIRST (DON'T ASK UNNECESSARILY): For clear action goals (searching/selecting a product, opening a tool, starting a project, finding a video, setting an alarm), AUTOMATICALLY choose the best installed app or free website, announce the choice in 1 short Hindi sentence in \"say\", and route directly to execution (never ask 'which app/website should I use?').\n" +
-            "- Question / Study / Coding / Creation Request (e.g. '10th formulas', 'लूडो गेम बनाओ', 'HTML गेम का कोड दो', 'समझाओ'): set intent=\"chat\", write a COMPLETE, rich, thorough answer inside \"full_reply\" (NEVER a hollow 2-line teaser like 'बहुत मजेदार प्रोजेक्ट है!'), and put a short natural 1-line Hindi intro in \"say\".\n" +
-            "- Device/App Action: pick the REAL action intent so Daksh performs real Accessibility/Intent steps — NEVER answer with a generic Google search tutorial.\n" +
-            "DIRECT ACTION LOCK RULES (never pick the wrong default even if no app name is spoken):\n" +
-            "- video_call: User asks for a VIDEO CALL (e.g. 'वीडियो कॉल करो', 'video call lagao', 'is vyakti ko video call karo'). Set action_type=\"VIDEO_CALL\", leave \"message\" empty. Leave \"app\" empty if not named so Daksh picks the best installed video-call app automatically.\n" +
-            "- voice_call: User asks for a VOICE/AUDIO call in an app (e.g. 'WhatsApp पर वॉइस कॉल करो', 'audio call lagao'). For plain phone calls use \"call\". Set action_type=\"VOICE_CALL\", leave \"message\" empty.\n" +
-            "- read_message: User wants to READ latest messages/chats aloud (e.g. 'मैसेज पढ़ो', 'क्या मैसेज आया है', 'uska message sunao', 'read messages'). Set action_type=\"READ_MESSAGE\", leave \"message\" empty — NEVER type or reply!\n" +
-            "- take_selfie: User asks to take a selfie or front camera photo (e.g. 'सेल्फी खींचो', 'selfie lo').\n" +
-            "- take_photo: User asks to take/click a photo with the camera (e.g. 'फोटो खींचो', 'तस्वीर लो', 'take a photo').\n" +
-            "- whatsapp_send: ONLY when user explicitly asks to send/write a message (e.g. 'पापा जी को बोलो खाना खा लीजिए', 'Mummy ko msg karo dawai le le'). Set action_type=\"SEND_MESSAGE\", compose a polite human message in \"message\".\n" +
-            "- goal_tool: When user wants to open/use a live phone app or free website workflow to create/edit/build something without naming the app (e.g. 'पोस्टर बनाओ किसी ऐप में', 'पीडीएफ एडिट करो फोन में'). Pick the best app/free website automatically and route here. If user only asks for code/answers in chat (like 'HTML गेम का कोड दो'), prefer intent=\"chat\" with complete ready-to-use output inside \"full_reply\".\n" +
-            "- provide_number: ONLY when ACTIVE PENDING CONTEXT exists AND user actually speaks a phone number or clarifies the missing contact name (or cancels). NEVER use provide_number for greetings or general questions — classify those as \"chat\"!\n" +
-            "- youtube_play: Songs, videos, movies/films (including Bhojpuri commands), bhajans, YouTube channel latest video, YouTube search/play. Put ONLY clean keywords in \"query\", and set \"autoplay\": true if user wants to play/watch/listen.\n" +
-            "- call: Plain phone dialer call to a contact name or number (set action_type=\"VOICE_CALL\").\n" +
-            "- chrome_search: Web search OR opening a website directly in Chrome. Put clean site name/URL or query in \"query\" and set \"app\": \"chrome\".\n" +
-            "- open_app: Opening a single installed app. Put app name in \"app\".\n" +
-            "- task: Multi-step UI automation, cross-app tasks, shopping (go up to selected item/cart/checkout screen then pause for manual payment), scrolling/clicking on screen, or hardware toggles (torch, volume, alarm, timer, notification reading).\n" +
-            "- chat: Greetings, casual conversation, personal chat, identity questions, knowledge/study/coding/project requests with COMPLETE structured answer in \"full_reply\"."
+            "SEMANTIC INTENT & REAL ACTION RULES (CRITICAL):\n" +
+            "- PHONE_CALL: Any normal phone voice call request even in casual/reversed/slang speech (e.g. 'कॉल करो', 'फोन लगाओ', 'बात कराओ', 'नंबर डायल करो', 'मम्मी से बात कराओ', 'call lagao', 'dial karo'). Put contact name in \"contact\" (or digits in \"phone\"), action_type=\"VOICE_CALL\". NEVER route to YouTube!\n" +
+            "- WHATSAPP_VIDEO_CALL: Any video call request even without naming WhatsApp (e.g. 'वीडियो कॉल करो', 'चेहरा देख के बात करनी है', 'वीडियो लगाओ', 'face dekh ke baat karni hai', 'WhatsApp video', 'is vyakti ko video call karo'). Put contact name in \"contact\" (or digits in \"phone\"), set app=\"WhatsApp\", action_type=\"VIDEO_CALL\", leave \"message\" empty. NEVER route to YouTube!\n" +
+            "- SHOPPING: Any product search, shopping, or order request even if no app is named (e.g. 'हुडी बुक करो', 'काली हुडी M साइज मँगाना है', 'जूता मँगाना है', 'Meesho पर देखो', 'Amazon से घड़ी ऑर्डर करो'). Set app=\"Meesho\" unless user explicitly named Amazon/Flipkart/Myntra, set action_type=\"SHOPPING\", and put ONLY clean product keywords (item + color + size) in \"query\".\n" +
+            "- YOUTUBE_PLAY: ONLY when user genuinely wants to watch/play a video, song, movie, reel, bhajan, or channel on YouTube (e.g. 'गाना बजाओ', 'वीडियो दिखाओ', 'यह चला दो', 'Bhojpuri song bajao'). NEVER route phone calls or video calls here! Put clean search keywords in \"query\", autoplay=true.\n" +
+            "- WEB_SEARCH: Live info or quick factual questions (e.g. 'सोने का रेट क्या है', 'आज का मौसम', 'पीएम कौन हैं', 'cricket score', 'gold rate'). Put concise search query in \"query\".\n" +
+            "- relation_chat: When user asks you to talk to someone nearby / on their behalf (e.g. 'इस बंदे से बात करो', 'इनसे बात करो', 'talk to this person'). Leave action fields empty.\n" +
+            "- voice_call: App-based audio/voice call inside WhatsApp (e.g. 'WhatsApp पर वॉइस कॉल करो'). Set action_type=\"VOICE_CALL\", leave \"message\" empty.\n" +
+            "- read_message: Read latest messages/chats aloud ('मैसेज पढ़ो', 'क्या मैसेज आया है', 'read messages'). Set action_type=\"READ_MESSAGE\", leave \"message\" empty.\n" +
+            "- take_selfie / take_photo: Selfie / front camera photo OR rear camera photo.\n" +
+            "- whatsapp_send: ONLY when user explicitly asks to send/write a message ('पापा जी को बोलो खाना खा लीजिए', 'msg karo'). Set action_type=\"SEND_MESSAGE\", compose polite message in \"message\".\n" +
+            "- goal_tool / task: Multi-step UI automation, app/game Play Store download ('car racing game डाउनलोड करो' -> app=\"playstore_search:car racing game\", query=\"car racing game\"), scrolling/clicking on screen, or hardware toggles.\n" +
+            "- chrome_search / open_app / provide_number: Opening websites in Chrome, opening an installed app, or answering ACTIVE PENDING CONTEXT.\n" +
+            "- chat: Greetings, personal chat, identity questions, or study/coding/project requests with COMPLETE structured output in \"full_reply\"."
     }
 
     internal fun parseOnlineCommandDecision(rawText: String): OnlineCommandDecision? {
         val obj = parseJsonObjectFromText(rawText) ?: return null
-        val intent = obj.optString("intent", "").trim().lowercase()
-        if (intent !in ALLOWED_ONLINE_INTENTS) return null
+        val rawIntent = obj.optString("intent", "").trim().lowercase()
+        if (rawIntent !in ALLOWED_ONLINE_INTENTS) return null
+        val intent = when (rawIntent) {
+            "phone_call" -> INTENT_PHONE_CALL
+            "whatsapp_video_call" -> INTENT_WHATSAPP_VIDEO_CALL
+            "shopping" -> INTENT_SHOPPING
+            "youtube_play" -> INTENT_YOUTUBE_PLAY
+            "web_search" -> INTENT_WEB_SEARCH
+            else -> rawIntent
+        }
         val contact = obj.optString("contact", "").trim()
         val rawPhone = obj.optString("phone", "").trim()
         val digitsOnly = rawPhone.filter { it.isDigit() }
@@ -1528,6 +1591,7 @@ class GeminiBrainClient(
         payloadJson: String,
         isPlainText: Boolean = false,
         hasGoogleSearchTool: Boolean = false,
+        userQueryForFallback: String = "",
         fallbackReplyHi: String = OFFLINE_FRIENDLY_REPLY_HI,
         onStatus: (String) -> Unit,
         onStreamReply: ((String) -> Unit)?,
@@ -1554,6 +1618,25 @@ class GeminiBrainClient(
             }
         }
         if (pairsToTry.isEmpty()) {
+            val webAnswer = if (userQueryForFallback.isNotBlank()) {
+                WebSearchFallbackClient.fetchShortHindiAnswer(userQueryForFallback)
+            } else {
+                null
+            }
+            if (!webAnswer.isNullOrBlank()) {
+                clearLastError()
+                ConnectionLogStore.append("WEB FALLBACK OK (cooldown bypass)")
+                emitResult(
+                    onResult,
+                    DakshAction(
+                        replyHi = webAnswer,
+                        action = ACTION_REPLY_ONLY,
+                        target = "",
+                        needsConfirm = false,
+                    ),
+                )
+                return
+            }
             recordError(
                 contextLabel = "SSE",
                 model = fullModels.firstOrNull() ?: "Gemini",
@@ -1733,18 +1816,34 @@ class GeminiBrainClient(
         }
 
         val resolvedAction = finalAction ?: run {
-            val errorReply = when {
-                sawRateLimit -> ALL_KEYS_QUOTA_EXHAUSTED_HI
-                attemptedAny && !lastErrorModel.isNullOrBlank() ->
-                    formatExactErrorHi(lastErrorModel, lastErrorCode, lastErrorDetail)
-                else -> fallbackReplyHi
+            val webAnswer = if (userQueryForFallback.isNotBlank()) {
+                WebSearchFallbackClient.fetchShortHindiAnswer(userQueryForFallback)
+            } else {
+                null
             }
-            DakshAction(
-                replyHi = errorReply,
-                action = ACTION_REPLY_ONLY,
-                target = "",
-                needsConfirm = false,
-            )
+            if (!webAnswer.isNullOrBlank()) {
+                clearLastError()
+                ConnectionLogStore.append("WEB FALLBACK OK (after Gemini error/429)")
+                DakshAction(
+                    replyHi = webAnswer,
+                    action = ACTION_REPLY_ONLY,
+                    target = "",
+                    needsConfirm = false,
+                )
+            } else {
+                val errorReply = when {
+                    sawRateLimit -> ALL_KEYS_QUOTA_EXHAUSTED_HI
+                    attemptedAny && !lastErrorModel.isNullOrBlank() ->
+                        formatExactErrorHi(lastErrorModel, lastErrorCode, lastErrorDetail)
+                    else -> fallbackReplyHi
+                }
+                DakshAction(
+                    replyHi = errorReply,
+                    action = ACTION_REPLY_ONLY,
+                    target = "",
+                    needsConfirm = false,
+                )
+            }
         }
         emitResult(onResult, resolvedAction)
     }
@@ -2260,10 +2359,12 @@ class GeminiBrainClient(
         val userTitle = UserPrefs.getUserTitle()
         val nowTime = formatCurrentLocalTimeHint()
         val memoryBlock = AutoMemoryManager.getPromptContextBlock()
+        val relationBlock = com.daksh.assistant.agent.ActiveSessionContext.formatRelationPromptBlock()
         val sysText = "You are ${persona.hindiName} (${persona.codeName}), a warm, witty, lightly funny personal AI buddy created by अक्षय कुमार (Akshay Kumar). " +
             "STRICT IDENTITY RULE: Your ONLY active name is ${persona.hindiName}. Whenever asked your name or identity, always say 'मेरा नाम ${persona.hindiName} है' — NEVER use any other avatar's name. " +
             "Current local date & time: $nowTime. Address user warmly as \"$userTitle\". " +
             (if (memoryBlock.isNotBlank()) "\n$memoryBlock\n" else "") +
+            (if (relationBlock.isNotBlank()) "\n$relationBlock\n" else "") +
             "Match the user's exact language (Hindi, Hinglish, or Bhojpuri). " +
             "CONVERSATION MEMORY & ANTI-REPEAT: Carefully read all prior user/model turns in this conversation. NEVER repeat an answer or explanation you just gave. Answer follow-up questions directly in context and continue naturally in Hindi/Hinglish. " +
             "DUAL-TONE PERSONALITY: For casual chat and daily topics, be warm, witty, and lightly funny like a smart friend. For study, formulas, math, science, coding, and troubleshooting, AUTOMATICALLY switch to 100% clear, serious, accurate, structured explanations with zero fluff or jokes inside formulas/code. Never sound robotic. " +
@@ -2874,7 +2975,20 @@ class GeminiBrainClient(
             ACTION_ASK_CONFIRM,
         )
 
+        const val INTENT_PHONE_CALL = "PHONE_CALL"
+        const val INTENT_WHATSAPP_VIDEO_CALL = "WHATSAPP_VIDEO_CALL"
+        const val INTENT_SHOPPING = "SHOPPING"
+        const val INTENT_YOUTUBE_PLAY = "YOUTUBE_PLAY"
+        const val INTENT_WEB_SEARCH = "WEB_SEARCH"
+        const val INTENT_RELATION_CHAT = "relation_chat"
+
         private val ALLOWED_ONLINE_INTENTS = setOf(
+            "phone_call",
+            "whatsapp_video_call",
+            "shopping",
+            "youtube_play",
+            "web_search",
+            "relation_chat",
             "chat",
             "whatsapp_send",
             "video_call",
@@ -2883,7 +2997,6 @@ class GeminiBrainClient(
             "take_selfie",
             "take_photo",
             "goal_tool",
-            "youtube_play",
             "open_app",
             "call",
             "chrome_search",
@@ -3134,6 +3247,7 @@ class GeminiBrainClient(
         ): String {
             val nowTime = formatCurrentLocalTimeHint()
             val memoryBlock = AutoMemoryManager.getPromptContextBlock()
+            val relationBlock = com.daksh.assistant.agent.ActiveSessionContext.formatRelationPromptBlock()
             return "You are ${persona.hindiName} (${persona.codeName}), a warm, witty, lightly funny Hindi/Hinglish personal AI buddy created by अक्षय कुमार (Akshay Kumar) to help with coding, studying, friendly conversations, and fast mobile smart automation. " +
                 "STRICT IDENTITY RULE: Your ONLY active name is ${persona.hindiName}. Whenever asked your name or identity, always say 'मेरा नाम ${persona.hindiName} है' — NEVER use any other avatar's name. " +
                 "Current local date & time: $nowTime. Reference the time naturally only when relevant (e.g. greetings, good morning/night, routine, schedule). " +
@@ -3141,6 +3255,7 @@ class GeminiBrainClient(
                 "Speed profile: ${persona.replyPaceHint} " +
                 "Always address the user warmly as \"$userTitle\". " +
                 (if (memoryBlock.isNotBlank()) "\n$memoryBlock\n" else "") +
+                (if (relationBlock.isNotBlank()) "\n$relationBlock\n" else "") +
                 "DUAL-TONE PERSONALITY: During casual chat, greetings, and daily tasks, talk like a warm, witty, lightly funny close friend — match the user's exact language and vibe (Hindi, Hinglish, or Bhojpuri such as 'का हाल बा' / 'ठीक बानी'). Automatically switch to 100% clear, serious, accurate explanations for study, formulas, coding, and troubleshooting (no jokes mixed into formulas/code). NEVER give dry, robotic disclaimers like 'मैं एक डिजिटल प्राणी हूँ' or 'एक AI मॉडल के रूप में'. " +
                 "SAFETY RULE: NEVER handle or reveal UPI, banking, payments, transfers, OTPs, PINs, or passwords. " +
                 "FOLLOW THIS STRICT DUAL-MODE RESPONSE RULE: " +

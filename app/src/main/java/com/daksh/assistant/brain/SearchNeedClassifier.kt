@@ -22,9 +22,11 @@ object SearchNeedClassifier {
     private val LIVE_OR_WEB_INFO_REGEX = Regex(
         "(आज|अभी|ताज़ा|ताजा|लेटेस्ट|कीमत|भाव|सोना|सोने|चाँदी|चांदी|पेट्रोल|डीज़ल|डीजल|मौसम|" +
             "तापमान|खबर|ख़बर|न्यूज़|न्यूज|स्कोर|मैच|रिजल्ट|रिज़ल्ट|एग्जाम|परीक्षा|तारीख|कब\\s*(?:है|हैं|होगा|होगी|होंगे)|कौन\\s*(?:जीता|है|हैं|था|थे|थी)|" +
+            "प्रधानमंत्री|पीएम|मुख्यमंत्री|राष्ट्रपति|राजधानी|" +
             "gold\\s*rate|silver\\s*rate|petrol\\s*price|diesel\\s*price|price|rate|weather|forecast|" +
             "news|headline|score|live|today|latest|current|exam\\s*date|result\\s*date|release\\s*date|" +
-            "who\\s+won|who\\s+is\\s+the\\s+current|when\\s+is|breaking|update|stock\\s*price|crypto|bitcoin|sensex|nifty)",
+            "prime\\s*minister|president|chief\\s*minister|capital\\s*of|" +
+            "who\\s+won|who\\s+is\\s+the\\s+(?:current\\s+)?(?:pm|prime\\s+minister|president|cm)|when\\s+is|breaking|update|stock\\s*price|crypto|bitcoin|sensex|nifty)",
         RegexOption.IGNORE_CASE,
     )
 

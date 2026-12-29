@@ -60,8 +60,14 @@ object VariantMatcher {
     )
 
     private val CHECKOUT_BUY_REGEX = Regex(
-        "(\\bbuy\\s*now\\b|\\bplace\\s*(?:your\\s*)?order\\b|\\bproceed\\s*to\\s*(?:buy|checkout|pay)\\b|\\bcheckout\\b|\\bpay\\s*now\\b|\\bcontinue\\s*to\\s*pay\\b|\\bconfirm\\s*order\\b|" +
+        "(\\bbuy\\s*now\\b|\\bplace\\s*(?:your\\s*)?order\\b|\\bproceed\\s*to\\s*(?:buy|checkout|pay)\\b|\\bcheckout\\b|\\bpay\\s*now\\b|\\bmake\\s*payment\\b|\\bcontinue\\s*to\\s*pay\\b|\\bconfirm\\s*order\\b|" +
             "अभी\\s*खरीदें|खरीदें|ऑर्डर\\s*करें|ऑर्डर\\s*प्लेस|चेकआउट|पेमेंट\\s*करें|भुगतान\\s*करें)",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val FINAL_PAYMENT_REGEX = Regex(
+        "(\\bplace\\s*(?:your\\s*)?order\\b|\\bproceed\\s*to\\s*pay\\b|\\bpay\\s*now\\b|\\bmake\\s*payment\\b|\\bcontinue\\s*to\\s*pay\\b|\\bconfirm\\s*(?:and\\s*)?pay\\b|\\bconfirm\\s*order\\b|\\bpay\\s*using\\b|\\bupi\\s*pin\\b|" +
+            "ऑर्डर\\s*करें|ऑर्डर\\s*प्लेस|पेमेंट\\s*करें|भुगतान\\s*करें|अभी\\s*पे\\s*करें)",
         RegexOption.IGNORE_CASE,
     )
 
@@ -156,4 +162,7 @@ object VariantMatcher {
 
     fun isCheckoutOrBuyButton(nodeText: String): Boolean =
         CHECKOUT_BUY_REGEX.containsMatchIn(nodeText)
+
+    fun isFinalPaymentButton(nodeText: String): Boolean =
+        FINAL_PAYMENT_REGEX.containsMatchIn(nodeText)
 }

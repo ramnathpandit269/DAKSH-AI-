@@ -53,6 +53,8 @@ object LocalCommandParser {
     const val YOUTUBE_AUTOPLAY_MARKER = "||AUTOPLAY"
     const val YOUTUBE_CHANNEL_LATEST_MARKER = "||CHANNEL_LATEST"
     const val YOUTUBE_ASK_MARKER = "||ASK_AFTER_SEARCH"
+    const val PLAY_STORE_SEARCH_PREFIX = "playstore_search:"
+    const val RELATION_ASK_PROMPT_HI = "यह कौन हैं और आपके क्या लगते हैं? मुझे इनसे किस लहजे में बात करनी है?"
     private val YOUTUBE_INDEX_MARKER_REGEX = Regex("""__YT_IDX_(\d+)__""")
 
     fun buildYouTubeTargetWithMarkers(parsed: QueryCleaner.ParsedYouTubeCommand): String = buildString {
@@ -857,6 +859,9 @@ object LocalCommandParser {
             )
         }
 
+        // 10.7 Play Store App / Game Download Task
+        parsePlayStoreDownloadTask(normalizedInput)?.let { return it }
+
         // 11. Dynamic Open App (matches ANY installed app via PackageManager)
         parseOpenAppTarget(normalizedInput, lower)?.let { appName ->
             return LocalCommand(
@@ -1497,6 +1502,13 @@ object LocalCommandParser {
     }
 
     fun extractSearchQueryForAppTask(rawGoal: String, targetApp: String): String? {
+        val explicitHintIdx = rawGoal.indexOf("SEARCH_QUERY:")
+        if (explicitHintIdx >= 0) {
+            val hinted = rawGoal.substring(explicitHintIdx + "SEARCH_QUERY:".length)
+                .substringBefore('|')
+                .trim()
+            if (hinted.length >= 2) return hinted
+        }
         val normalized = normalizeHindiSttTypos(rawGoal.trim())
         if (normalized.isEmpty()) return null
         val lower = normalized.lowercase()
@@ -1511,8 +1523,15 @@ object LocalCommandParser {
             return "https://${domainMatch.groupValues[1]}"
         }
 
+        val appNorm = normalizeName(targetApp)
+        val isShoppingApp = appNorm in ECOMMERCE_APP_TARGETS ||
+            lower.contains("meesho") || lower.contains("amazon") || lower.contains("flipkart") || lower.contains("myntra")
+        val hasShoppingVerb = hasAny(lower, "बुक", "मँगा", "मंगा", "ऑर्डर", "खरीद", "चाहिए", "देखो") ||
+            hasAny(latin, "book", "order", "buy", "shop", "mangao", "mangana", "dekho")
         val hasSearchIntent = hasAny(lower, "सर्च", "ढूंढ", "खोज", "दिखाओ", "दिखा") ||
-            hasAny(latin, "search", "find", "dhundo", "khojo", "dikhao", "show")
+            hasAny(latin, "search", "find", "dhundo", "khojo", "dikhao", "show") ||
+            (isShoppingApp && hasShoppingVerb) ||
+            hasShoppingVerb
         if (!hasSearchIntent) return null
 
         // Focus on the segment up to "सर्च करो" / "search" so trailing steps like "और पहला खोलो" don't pollute query
@@ -1527,7 +1546,6 @@ object LocalCommandParser {
             normalized
         }
 
-        val appNorm = normalizeName(targetApp)
         if (appNorm.isNotEmpty()) {
             slice = slice.replace(Regex("""\b${Regex.escape(appNorm)}\b""", RegexOption.IGNORE_CASE), " ")
         }
@@ -1537,11 +1555,11 @@ object LocalCommandParser {
 
         val cleaned = slice
             .replace(
-                Regex("(हे दक्ष|दक्ष|मेरे लिए|कृपया|प्लीज़|प्लीज|जरा|क्रोम|गूगल|ब्राउज़र|ब्राउजर|ऐप|एप|खोल दो|खोलिए|खोलो|खोल|ओपन करो|ओपन|सर्च करो|सर्च कर दो|सर्च|ढूंढो|खोजो|दिखाओ|दिखा|कर दो|करो|और|पर|पे|में|को|की|का|के)", RegexOption.IGNORE_CASE),
+                Regex("(हे दक्ष|दक्ष|मेरे लिए|कृपया|प्लीज़|प्लीज|जरा|क्रोम|गूगल|ब्राउज़र|ब्राउजर|मीशो|अमेज़न|अमेजन|फ्लिपकार्ट|मिंत्रा|ऐप|एप|खोल दो|खोलिए|खोलो|खोल|ओपन करो|ओपन|सर्च करो|सर्च कर दो|सर्च|ढूंढो|खोजो|दिखाओ|दिखा|देखो|बुक करो|बुक कर दो|बुक|ऑर्डर करो|ऑर्डर कर दो|ऑर्डर|मँगाना है|मंगाना है|मँगाओ|मंगाओ|खरीदना है|खरीदो|चाहिए|कर दो|करो|और|पर|पे|में|से|को|की|का|के|है)", RegexOption.IGNORE_CASE),
                 " ",
             )
             .replace(
-                Regex("\\b(hey daksh|daksh|please|for me|chrome|google|browser|app|open|launch|kholo|khol do|khol|search|find|dhundo|khojo|show|dikhao|karo|kar do|and|aur|then|on|in|par|pe|mein|for|to)\\b", RegexOption.IGNORE_CASE),
+                Regex("\\b(hey daksh|daksh|please|for me|chrome|google|browser|meesho|amazon|flipkart|myntra|app|open|launch|kholo|khol do|khol|search|find|dhundo|khojo|show|dikhao|dekho|book|order|buy|shop|mangao|mangana|karo|kar do|and|aur|then|on|in|par|pe|mein|se|for|to)\\b", RegexOption.IGNORE_CASE),
                 " ",
             )
             .replace(Regex("[.,!?;:'\"|।]+"), " ")
@@ -1551,12 +1569,20 @@ object LocalCommandParser {
     }
 
     private fun parseCallTarget(raw: String, lower: String): String? {
-        val hasCallIntent = hasAny(lower, "कॉल", "फ़ोन लगा", "फोन लगा", "call ") ||
-            lower.endsWith(" call") || lower.contains("को कॉल") || lower.contains("ko call")
+        val latin = transliterateDevanagariToLatin(lower)
+        val isVideoCall = hasAny(lower, "वीडियो", "चेहरा देख") || hasAny(latin, "video", "chehra dekh")
+        if (isVideoCall) return null
+        val hasCallIntent = hasAny(
+            lower,
+            "कॉल", "फ़ोन लगा", "फोन लगा", "फ़ोन मिला", "फोन मिला", "बात करा", "नंबर डायल", "डायल कर", "डायल करो",
+        ) || hasAny(
+            latin,
+            "call ", "call karo", "call lagao", "baat kara", "dial karo", "dial ", "phone laga",
+        ) || lower.endsWith(" call") || lower.contains("को कॉल") || lower.contains("ko call")
         if (!hasCallIntent) return null
         val cleaned = raw
-            .replace(Regex("(हे दक्ष|दक्ष|मेरे लिए|कृपया|प्लीज|प्लीज़|जरा|को|की|का|कॉल|लगाओ|लगा दो|करो|कर दो|मिलाओ|फ़ोन|फोन)", RegexOption.IGNORE_CASE), " ")
-            .replace(Regex("\\b(hey daksh|daksh|please|call|dial|karo|lagao|ko|phone|for me)\\b", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("(हे दक्ष|दक्ष|मेरे लिए|कृपया|प्लीज|प्लीज़|जरा|से|को|की|का|कॉल|लगाओ|लगा दो|करो|कर दो|कराओ|करा दो|मिलाओ|मिला दो|डायल|नंबर|फ़ोन|फोन|बात)", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("\\b(hey daksh|daksh|please|call|dial|karo|karao|lagao|milao|ko|se|phone|number|baat|for me)\\b", RegexOption.IGNORE_CASE), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
         return cleaned.takeIf { it.isNotEmpty() }
@@ -1702,7 +1728,18 @@ object LocalCommandParser {
         }
     }
 
+    private fun looksLikeCallOrVideoCall(lower: String, latin: String): Boolean {
+        return hasAny(
+            lower,
+            "कॉल", "फ़ोन", "फोन", "बात करा", "बात करनी", "चेहरा देख", "डायल", "व्हाट्सएप वीडियो", "वाट्सएप वीडियो",
+        ) || hasAny(
+            latin,
+            "call", "dial", "baat kara", "baat karni", "chehra dekh", "whatsapp video",
+        )
+    }
+
     fun isYouTubeOrMediaCommand(lower: String, latin: String): Boolean {
+        if (looksLikeCallOrVideoCall(lower, latin)) return false
         val hiMatch = hasAny(lower, "यूट्यूब", "गाना", "गाण", "गाने", "सॉन्ग", "वीडियो", "विडियो")
         val enMatch = hasAny(latin, "youtube", "song", "songs", "video", "videos", "gana", "gane", "music")
         return hiMatch || enMatch
@@ -1733,6 +1770,7 @@ object LocalCommandParser {
         lower: String,
         latin: String,
     ): QueryCleaner.ParsedYouTubeCommand? {
+        if (looksLikeCallOrVideoCall(lower, latin)) return null
         if (!isYouTubeOrMediaCommand(lower, latin)) return null
 
         val mentionsYouTube = hasAny(lower, "यूट्यूब") || hasAny(latin, "youtube")
@@ -1798,13 +1836,16 @@ object LocalCommandParser {
             return false
         }
         val hiTriggers = arrayOf(
-            "रहने दो", "बस हो गया", "हो गया", "बंद करो", "रुक जाओ", "छोड़ दो", "छोड़ो",
-            "कुछ नहीं", "बाय", "चुप हो जाओ", "स्टॉप", "कैंसल",
+            "रहने दो", "बस हो गया", "हो गया", "बंद करो", "बंद कर दो", "टास्क बंद करो",
+            "टास्क रोको", "रुको", "रुको ज़रा", "रुको जरा", "रुक जाओ", "छोड़ दो", "छोड़ो",
+            "कुछ नहीं", "बाय", "चुप हो जाओ", "स्टॉप", "कैंसल", "कैंसिल करो", "कैंसिल कर दो",
         )
         val enTriggers = arrayOf(
-            "rehne do", "rahene do", "bas ho gaya", "ho gaya", "band karo", "ruk jao",
-            "chhod do", "chhodo", "kuch nahi", "kuchh nahi", "nothing else", "bye",
-            "chup ho jao", "stop", "cancel", "done", "ok done", "thats it", "that's it",
+            "rehne do", "rahene do", "bas ho gaya", "ho gaya", "band karo", "band kar do",
+            "task band karo", "ruko", "ruko zara", "ruk jao", "chhod do", "chhodo",
+            "kuch nahi", "kuchh nahi", "nothing else", "bye", "chup ho jao",
+            "stop", "stop karo", "cancel", "cancel karo", "cancel kar do",
+            "done", "ok done", "thats it", "that's it",
         )
         if (hasAny(lower, *hiTriggers)) return true
         val latinWords = latin.split(Regex("\\s+")).filter { it.isNotBlank() }
@@ -1812,6 +1853,153 @@ object LocalCommandParser {
             return true
         }
         return false
+    }
+
+    fun parsePlayStoreDownloadTask(rawInput: String): LocalCommand? {
+        val raw = rawInput.trim()
+        if (raw.isEmpty()) return null
+        val normalized = normalizeHindiSttTypos(raw)
+        val lower = normalized.lowercase()
+        val latin = transliterateDevanagariToLatin(lower)
+
+        val hasDownloadCue = hasAny(
+            lower,
+            "डाउनलोड", "इंस्टॉल", "इन्सटॉल", "प्ले स्टोर", "प्लेस्टोर",
+        ) || hasAny(
+            latin,
+            "download", "install", "play store", "playstore",
+        )
+        if (!hasDownloadCue) return null
+
+        // Do not hijack file/document/media/YouTube song downloads
+        if (hasAny(
+                lower,
+                "फाइल", "पीडीएफ", "इमेज", "तस्वीर", "गाना", "सोंग", "मूवी", "फिल्म", "रील", "शॉर्ट",
+            ) || hasAny(
+                latin,
+                "pdf", "song", "audio", "mp3", "mp4", "movie", "film", "reel", "document", "file",
+            )
+        ) {
+            return null
+        }
+
+        val query = stripPlayStoreNoiseWords(normalized)
+        if (query.length < 2) return null
+
+        val title = UserPrefs.getUserTitle()
+        return LocalCommand(
+            action = DakshAction(
+                replyHi = "$title, Google Play Store पर $query खोज रहा हूँ।",
+                action = GeminiBrainClient.ACTION_APP_TASK,
+                target = "$PLAY_STORE_SEARCH_PREFIX$query",
+                needsConfirm = false,
+            ),
+            shouldMinimize = true,
+        )
+    }
+
+    fun stripPlayStoreNoiseWords(raw: String): String {
+        return raw
+            .replace(
+                Regex("(हे दक्ष|दक्ष|मेरे लिए|कृपया|प्लीज़|प्लीज|जरा|Google\\s*Play\\s*Store|Play\\s*Store|playstore|प्ले\\s*स्टोर|प्लेस्टोर|डाउनलोड|इंस्टॉल|इन्सटॉल|खोजो|खोलो|खोल दो|खोल|कर दो|करो|चाहिए|एक|पर|में|से)", RegexOption.IGNORE_CASE),
+                " ",
+            )
+            .replace(
+                Regex("\\b(hey daksh|daksh|please|for me|my|the|google|play|store|download|install|search|open|find|app|karo|kar do|krdo|chahiye|ek|on|in|from|par|pe|me|mein)\\b", RegexOption.IGNORE_CASE),
+                " ",
+            )
+            .replace(Regex("[.,!?;:'\"|।]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
+    data class ParsedRelationDetails(
+        val personName: String,
+        val relationship: String,
+        val tone: String,
+    )
+
+    fun isRelationTalkTrigger(rawInput: String): Boolean {
+        val raw = rawInput.trim()
+        if (raw.isEmpty()) return false
+        val normalized = normalizeHindiSttTypos(raw)
+        val lower = normalized.lowercase()
+        val latin = transliterateDevanagariToLatin(lower)
+        // Exclude normal phone/video call commands that name WhatsApp/Phone
+        if (hasAny(lower, "वीडियो कॉल", "कॉल लगा", "फोन लगा") ||
+            hasAny(latin, "video call", "phone call", "call lagao")
+        ) {
+            return false
+        }
+        return hasAny(
+            lower,
+            "इस बंदे से बात करो",
+            "इस व्यक्ति से बात करो",
+            "इनसे बात करो",
+            "इन से बात करो",
+            "इससे बात करो",
+            "उनसे बात करो",
+            "उन से बात करो",
+            "मेरी तरफ से बात करो",
+            "मेरी जगह बात करो",
+            "बात संभालो",
+        ) || hasAny(
+            latin,
+            "is bande se baat karo",
+            "is vyakti se baat karo",
+            "in se baat karo",
+            "inse baat karo",
+            "isse baat karo",
+            "unse baat karo",
+            "meri taraf se baat karo",
+            "talk to this person",
+            "talk to him",
+            "talk to her",
+            "talk on my behalf",
+            "speak to this person",
+        )
+    }
+
+    fun parseRelationDetails(rawInput: String): ParsedRelationDetails {
+        val raw = rawInput.trim()
+        val lower = raw.lowercase()
+        val latin = transliterateDevanagariToLatin(lower)
+
+        val relationship = when {
+            hasAny(lower, "पापा", "पिता", "अब्बू", "डैड") || hasAny(latin, "papa", "pita", "dad", "father") -> "Father / पापा"
+            hasAny(lower, "मम्मी", "माँ", "मां", "अम्मी", "मॉम") || hasAny(latin, "mummy", "maa", "mom", "mother") -> "Mother / मम्मी"
+            hasAny(lower, "भाई", "भैया", "ब्रदर") || hasAny(latin, "bhai", "bhaiya", "brother") -> "Brother / भाई"
+            hasAny(lower, "बहन", "दीदी", "सिस्टर") || hasAny(latin, "behan", "didi", "sister") -> "Sister / बहन"
+            hasAny(lower, "दोस्त", "मित्र", "यार", "फ्रेंड") || hasAny(latin, "dost", "yaar", "friend") -> "Friend / दोस्त"
+            hasAny(lower, "बॉस", "सर", "मैम", "मैडम", "टीचर", "क्लाइंट") || hasAny(latin, "boss", "sir", "maam", "madam", "teacher", "client") -> "Senior / Boss / Client"
+            hasAny(lower, "चाचा", "मामा", "अंकल", "आंटी", "रिश्तेदार") || hasAny(latin, "chacha", "mama", "uncle", "aunty", "relative") -> "Relative / रिश्तेदार"
+            hasAny(lower, "पत्नी", "वाइफ", "हसबैंड", "पति", "गर्लफ्रेंड", "बॉयफ्रेंड") || hasAny(latin, "wife", "husband", "girlfriend", "boyfriend", "partner") -> "Partner"
+            else -> raw.take(100)
+        }
+
+        val tone = when {
+            hasAny(lower, "अदब", "इज्जत", "सम्मान", "औपचारिक", "सीरियस", "गंभीर") ||
+                hasAny(latin, "adab", "izzat", "respectful", "formal", "serious", "polite") ->
+                "Polite, respectful & formal"
+            hasAny(lower, "मजाक", "मज़ाक", "हंसी", "चिल", "फ्री") ||
+                hasAny(latin, "mazak", "funny", "casual", "chill", "friendly") ->
+                "Warm, friendly & casual"
+            hasAny(lower, "प्यार", "आराम", "मीठे", "नरम", "साफ") ||
+                hasAny(latin, "pyar", "aaram", "sweet", "gentle", "calm") ->
+                "Sweet, gentle & calm"
+            else -> raw.take(80).ifBlank { "Polite, warm & helpful" }
+        }
+
+        val nameMatch = Regex(
+            """(?:नाम\s+([A-Za-z\u0900-\u097F]+)|name\s+is\s+([A-Za-z\u0900-\u097F]+)|ये\s+([A-Za-z\u0900-\u097F]+)\s+(?:हैं|है))""",
+            RegexOption.IGNORE_CASE,
+        ).find(raw)
+        val personName = nameMatch?.groupValues?.drop(1)?.firstOrNull { it.isNotBlank() }.orEmpty()
+        return ParsedRelationDetails(
+            personName = personName,
+            relationship = relationship,
+            tone = tone,
+        )
     }
 
     private fun parseInAppWhatsAppFollowUp(raw: String, lower: String, latin: String): String? {
