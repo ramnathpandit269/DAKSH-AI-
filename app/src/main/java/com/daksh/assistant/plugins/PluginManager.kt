@@ -255,7 +255,7 @@ object PluginManager {
                 status = if (a11yLive) PluginStatus.CONNECTED else PluginStatus.PERMISSION_NEEDED,
                 detail = when {
                     a11yLive -> "सर्विस लाइव जुड़ी हुई है"
-                    a11yEnabled -> "सेटिंग्स में चालू है, री-बाइंड प्रतीक्षारत"
+                    a11yEnabled -> "री-कनेक्ट करें (OFF → ON)"
                     else -> "Accessibility Service अनुमति दें"
                 },
             ),

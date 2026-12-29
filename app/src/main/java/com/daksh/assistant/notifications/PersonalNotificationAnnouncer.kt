@@ -10,6 +10,7 @@ import com.daksh.assistant.actions.IntentActionRouter
 import com.daksh.assistant.brain.GeminiBrainClient
 import com.daksh.assistant.data.UserPrefs
 import com.daksh.assistant.memory.TaskMemoryStore
+import com.daksh.assistant.system.KeepAwakeController
 import com.daksh.assistant.voice.FillerVoiceEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -32,6 +33,7 @@ class PersonalNotificationAnnouncer(
 ) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val wakeToken = "notif_announcer:${System.identityHashCode(this)}"
 
     @Volatile
     var isActive: Boolean = false
@@ -54,6 +56,7 @@ class PersonalNotificationAnnouncer(
             if (voiceEngine.isListening.value || voiceEngine.isSpeaking.value) return@post
 
             isActive = true
+            KeepAwakeController.setActive(appContext, wakeToken, true, holdWakeLock = true)
             activeJob?.cancel()
             listenTimeoutJob?.cancel()
             activeJob = scope.launch(Dispatchers.Main) {
@@ -227,7 +230,7 @@ class PersonalNotificationAnnouncer(
             packageName = record.packageName,
             senderName = record.senderName,
             replyText = autoReplyText,
-        ) || DakshNotificationListener.replyDirect(record.notifKey, autoReplyText)
+        )
 
         if (sent) {
             NotificationPrefs.recordAutoReplySent(appContext, record.packageName, record.senderName)
@@ -265,7 +268,7 @@ class PersonalNotificationAnnouncer(
                     packageName = record.packageName,
                     senderName = record.senderName,
                     replyText = safeReply,
-                ) || DakshNotificationListener.replyDirect(record.notifKey, safeReply)
+                )
                 if (sent) {
                     speakAndFinish(spokenConfirm)
                 } else {
@@ -291,7 +294,7 @@ class PersonalNotificationAnnouncer(
             packageName = record.packageName,
             senderName = record.senderName,
             replyText = manualReply,
-        ) || DakshNotificationListener.replyDirect(record.notifKey, manualReply)
+        )
         if (sent) {
             speakAndFinish(spokenConfirm)
         } else {
@@ -349,6 +352,7 @@ class PersonalNotificationAnnouncer(
         listenTimeoutJob = null
         activeJob?.cancel()
         activeJob = null
+        KeepAwakeController.setActive(appContext, wakeToken, false)
         if (isActive) {
             isActive = false
             voiceEngine.stopListening()
@@ -360,6 +364,7 @@ class PersonalNotificationAnnouncer(
         listenTimeoutJob = null
         activeJob = null
         isActive = false
+        KeepAwakeController.setActive(appContext, wakeToken, false)
         if (!keepGlow) {
             onGlowChanged(false, 0f)
         }

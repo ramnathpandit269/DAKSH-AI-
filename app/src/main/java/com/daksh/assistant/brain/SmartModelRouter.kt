@@ -147,12 +147,23 @@ object SmartModelRouter {
         val lower = cleaned.lowercase()
         if (lower.contains("?") || lower.contains("।?")) return false
         if (DETAIL_QUESTION_KEYWORDS.any { lower.contains(it) }) return false
+        if (ACTION_OR_APP_HIJACK_GUARD.any { lower.contains(it) }) return false
         val words = cleaned.split(Regex("\\s+")).filter { it.isNotBlank() }
         if (words.size > 3) return false
         return LIGHT_CHAT_EXACT_OR_TOKEN.any { token ->
             lower == token || lower.startsWith("$token ") || lower.endsWith(" $token")
         }
     }
+
+    private val ACTION_OR_APP_HIJACK_GUARD = listOf(
+        "खोल", "ओपन", "बुक", "ऑर्डर", "सर्च", "ढूंढ", "खोज", "चला", "प्ले", "कॉल", "मैसेज", "भेज", "करो",
+        "open", "launch", "book", "order", "search", "find", "play", "call", "send", "message",
+        "meesho", "मीशो", "youtube", "यूट्यूब", "whatsapp", "व्हाट्सएप", "व्हाट्सऐप",
+        "amazon", "अमेज़न", "flipkart", "फ्लिपकार्ट", "chrome", "क्रोम", "ola", "ओला",
+        "uber", "उबर", "swiggy", "स्विगी", "zomato", "ज़ोमैटो", "जोमैटो", "myntra", "मिंत्रा",
+        "zepto", "ब्लिंकिट", "blinkit", "instagram", "इंस्टाग्राम", "telegram", "टेलीग्राम",
+        "paytm", "phonepe", "gpay", "maps", "मैप्स", "spotify", "netflix", "hotstar",
+    )
 
     internal fun classifyChatPrimaryModel(
         userText: String,

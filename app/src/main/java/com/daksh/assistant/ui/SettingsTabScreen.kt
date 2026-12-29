@@ -160,6 +160,7 @@ import com.daksh.assistant.ui.theme.TextMuted
 import com.daksh.assistant.ui.theme.TextPrimary
 import com.daksh.assistant.ui.theme.TextSecondary
 import com.daksh.assistant.ui.theme.VoidBlack
+import com.daksh.assistant.voice.ElevenLabsTtsClient
 import com.example.R
 
 @Composable
@@ -183,6 +184,7 @@ fun SettingsTabScreen(
     hasPhoneContactsPermission: Boolean,
     hasCameraPermission: Boolean,
     isAccessibilityEnabled: Boolean,
+    isAccessibilityEnabledInSettings: Boolean = false,
     isNotificationListenerEnabled: Boolean = false,
     autoReadNotifications: Boolean = true,
     isOverlayServiceRunning: Boolean,
@@ -211,6 +213,8 @@ fun SettingsTabScreen(
     var currentSubPage by rememberSaveable { mutableStateOf(SettingsSubPage.MENU) }
     var toolsSearchQuery by rememberSaveable { mutableStateOf("") }
     val managedKeys by ApiKeyManager.keysFlow.collectAsStateWithLifecycle()
+    val humanVoiceEnabled by ElevenLabsTtsClient.humanVoiceEnabledFlow.collectAsStateWithLifecycle()
+    val feelingsModeEnabled by ElevenLabsTtsClient.feelingsModeEnabledFlow.collectAsStateWithLifecycle()
     val geminiKeyCount = remember(managedKeys) {
         managedKeys.count { it.provider == ApiProvider.GEMINI && it.isEnabled }
     }
@@ -277,6 +281,28 @@ fun SettingsTabScreen(
                             onClick = {
                                 focusManager.clearFocus()
                                 currentSubPage = SettingsSubPage.API_KEYS_MODEL
+                            },
+                        )
+
+                        SettingsMenuCard(
+                            icon = Icons.Rounded.VolumeUp,
+                            title = "वॉइस इंजन (Voice Provider)",
+                            subtitle = "Offline / Phone TTS (डिफ़ॉल्ट 0₹), इंसानी आवाज़ व Feelings Demo",
+                            badgeText = when {
+                                humanVoiceEnabled && feelingsModeEnabled -> "FEELINGS"
+                                humanVoiceEnabled -> "ELEVENLABS"
+                                else -> "OFFLINE"
+                            },
+                            badgeColor = when {
+                                humanVoiceEnabled && feelingsModeEnabled -> SignalAmber
+                                humanVoiceEnabled -> SignalEmerald
+                                else -> TextSecondary
+                            },
+                            accentColor = TealCyan,
+                            testTag = "settings_menu_voice_provider",
+                            onClick = {
+                                focusManager.clearFocus()
+                                currentSubPage = SettingsSubPage.VOICE_PROVIDER
                             },
                         )
 
@@ -393,6 +419,20 @@ fun SettingsTabScreen(
                                 onSpeakButtonClicked()
                             },
                         )
+                    }
+
+                    SettingsSubPage.VOICE_PROVIDER -> {
+                        SettingsSubPageTopBar(
+                            title = "वॉइस इंजन (Voice Provider)",
+                            subtitle = "Offline TTS या ElevenLabs (BYOK) हिंदी आवाज़ व सैंपल प्रीव्यू",
+                            accentColor = TealCyan,
+                            onBack = {
+                                focusManager.clearFocus()
+                                currentSubPage = SettingsSubPage.MENU
+                            },
+                        )
+
+                        VoiceProviderSettingsPanel(accentColor = TealCyan)
                     }
 
                     SettingsSubPage.BUBBLE_AVATAR -> {
@@ -524,6 +564,7 @@ fun SettingsTabScreen(
                         PermissionsLiveStatusCard(
                             hasOverlayPermission = hasOverlayPermission,
                             isAccessibilityEnabled = isAccessibilityEnabled,
+                            isAccessibilityEnabledInSettings = isAccessibilityEnabledInSettings,
                             hasNotificationPermission = hasNotificationPermission,
                             hasPhoneContactsPermission = hasPhoneContactsPermission,
                             hasCameraPermission = hasCameraPermission,
@@ -552,6 +593,7 @@ fun SettingsTabScreen(
                             hasPhoneContactsPermission = hasPhoneContactsPermission,
                             hasCameraPermission = hasCameraPermission,
                             isAccessibilityEnabled = isAccessibilityEnabled,
+                            isAccessibilityEnabledInSettings = isAccessibilityEnabledInSettings,
                             isServiceRunning = isOverlayServiceRunning,
                             recentTaskLog = recentTaskLog,
                             onRequestOverlayPermission = onRequestOverlayPermission,
@@ -1666,6 +1708,7 @@ private fun OverlayServicePanel(
     hasPhoneContactsPermission: Boolean,
     hasCameraPermission: Boolean,
     isAccessibilityEnabled: Boolean,
+    isAccessibilityEnabledInSettings: Boolean = false,
     isServiceRunning: Boolean,
     recentTaskLog: TaskLogEntry?,
     onRequestOverlayPermission: () -> Unit,
@@ -1801,7 +1844,11 @@ private fun OverlayServicePanel(
                 granted = isAccessibilityEnabled,
                 onClick = onOpenAccessibilitySettings,
                 testTag = "accessibility_service_button",
-                deniedBadgeText = stringResource(R.string.status_off),
+                deniedBadgeText = if (isAccessibilityEnabledInSettings && !isAccessibilityEnabled) {
+                    stringResource(R.string.accessibility_reconnect_badge)
+                } else {
+                    stringResource(R.string.status_off)
+                },
             )
         }
 

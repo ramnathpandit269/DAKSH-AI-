@@ -1,11 +1,14 @@
 package com.daksh.assistant.actions
 
+import android.content.Context
+import android.content.Intent
 import com.daksh.assistant.brain.DakshAction
 import com.daksh.assistant.brain.GeminiBrainClient
 import com.daksh.assistant.data.PersonaRegistry
 import com.daksh.assistant.data.UserPrefs
 import com.daksh.assistant.media.DownloadsShareHelper
 import com.daksh.assistant.memory.WorkflowMemoryStore
+import com.daksh.assistant.scheduler.ScheduledActionManager
 
 data class LocalCommand(
     val action: DakshAction,
@@ -108,6 +111,10 @@ object LocalCommandParser {
                 ),
                 shouldMinimize = false,
             )
+        }
+
+        if (isPureQuestionWithoutActionVerb(lower, latin)) {
+            return null
         }
 
         if (matchesTorchOff(lower, latin)) {
@@ -320,7 +327,7 @@ object LocalCommandParser {
      */
     fun parseFastYouTubeSearchOnly(rawInput: String): LocalCommand? {
         val input = rawInput.trim()
-        if (input.isEmpty()) return null
+        if (input.isEmpty() || ScheduledActionManager.hasTimeDelayCue(input)) return null
         val normalizedInput = normalizeHindiSttTypos(input)
         val lower = normalizedInput.lowercase()
         val latin = transliterateDevanagariToLatin(lower)
@@ -349,6 +356,7 @@ object LocalCommandParser {
     fun parse(rawInput: String): LocalCommand? {
         val input = rawInput.trim()
         if (input.isEmpty()) return null
+        if (ScheduledActionManager.hasTimeDelayCue(input)) return null
 
         val normalizedInput = normalizeHindiSttTypos(input)
         val lower = normalizedInput.lowercase()
@@ -826,7 +834,7 @@ object LocalCommandParser {
      */
     fun parseLocalAppLaunchOnly(rawInput: String): LocalCommand? {
         val input = rawInput.trim()
-        if (input.isEmpty()) return null
+        if (input.isEmpty() || ScheduledActionManager.hasTimeDelayCue(input)) return null
         if (!WorkflowMemoryStore.isSimpleLaunchUtterance(input)) return null
         val normalizedInput = normalizeHindiSttTypos(input)
         val lower = normalizedInput.lowercase()
@@ -847,6 +855,88 @@ object LocalCommandParser {
         }
 
         return parseKnownAppAliasOrFuzzy(normalizedInput)
+    }
+
+    /**
+     * Prevents online "chat" classification or casual-greeting fast paths from hijacking
+     * commands that explicitly reference an installed/known app or deterministic action.
+     */
+    fun parseExplicitAppOrActionFallback(context: Context, rawInput: String): LocalCommand? {
+        val input = rawInput.trim()
+        if (input.isEmpty() || ScheduledActionManager.hasTimeDelayCue(input)) return null
+
+        val parsed = parse(input)
+        if (parsed != null && parsed.action.action != GeminiBrainClient.ACTION_REPLY_ONLY) {
+            return parsed
+        }
+
+        val normalizedInput = normalizeHindiSttTypos(input)
+        val lower = normalizedInput.lowercase()
+        val latin = transliterateDevanagariToLatin(lower)
+        if (isPureQuestionWithoutActionVerb(lower, latin)) return null
+        val title = UserPrefs.getUserTitle(context)
+
+        val matchedCanonical = CANONICAL_APP_TARGETS.firstOrNull { appKey ->
+            Regex("""\b${Regex.escape(appKey)}\b""", RegexOption.IGNORE_CASE).containsMatchIn(latin) ||
+                Regex("""\b${Regex.escape(appKey)}\b""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+        }
+        val matchedInstalledLabel: String? = if (matchedCanonical == null) {
+            runCatching {
+                val pm = context.packageManager
+                val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                val normWords = latin.split(Regex("\\s+")).map { normalizeName(it) }.filter { it.length >= 3 }
+                pm.queryIntentActivities(mainIntent, 0)
+                    .mapNotNull { info -> info.loadLabel(pm)?.toString()?.trim()?.takeIf { it.length >= 3 } }
+                    .distinct()
+                    .firstOrNull { label ->
+                        val labelNorm = normalizeName(label)
+                        labelNorm.length >= 3 && (
+                            normalizeName(normalizedInput).contains(labelNorm) ||
+                                normWords.any { it == labelNorm }
+                            )
+                    }
+            }.getOrNull()
+        } else {
+            null
+        }
+
+        val targetApp = matchedCanonical ?: matchedInstalledLabel ?: return null
+        val displayApp = getDisplayNameForApp(targetApp)
+        val hasOpenTrigger = hasAny(
+            lower,
+            "खोलो", "खोल दो", "खोलिए", "खोल", "ओपन", "चालू", "ऑन",
+        ) || hasAny(latin, "open", "launch", "start", "kholo", "khol do")
+        val hasMultiStepAction = hasAny(
+            lower,
+            "बुक", "ऑर्डर", "खरीद", "सर्च", "ढूंढ", "खोज", "चला", "प्ले", "भेज", "मैसेज", "क्लिक", "स्क्रॉल", "दिखा",
+        ) || hasAny(
+            latin,
+            "book", "order", "buy", "search", "find", "play", "send", "message", "click", "scroll", "dhundo", "khojo",
+        )
+
+        return if (hasMultiStepAction) {
+            LocalCommand(
+                action = DakshAction(
+                    replyHi = "$title, $displayApp खोलकर काम शुरू कर रहा हूँ।",
+                    action = GeminiBrainClient.ACTION_APP_TASK,
+                    target = targetApp,
+                    needsConfirm = false,
+                ),
+                shouldMinimize = true,
+            )
+        } else if (hasOpenTrigger || WorkflowMemoryStore.isSimpleLaunchUtterance(input)) {
+            LocalCommand(
+                action = DakshAction(
+                    replyHi = "खोल रहा हूँ $title: $displayApp",
+                    action = ACTION_OPEN_APP,
+                    target = targetApp,
+                    needsConfirm = false,
+                ),
+                shouldMinimize = true,
+            )
+        } else {
+            null
+        }
     }
 
     fun levenshteinDistance(a: String, b: String): Int {
@@ -1290,11 +1380,24 @@ object LocalCommandParser {
         val hasOpenTrigger = hasAny(lower, "खोल", "ओपन", "चला") ||
             hasAny(latin, "open", "launch", "khol")
 
-        val isShoppingApp = matchedApp in ECOMMERCE_APP_TARGETS
+        val isShoppingOrBookingApp = matchedApp in ECOMMERCE_APP_TARGETS ||
+            matchedApp in setOf("ola", "uber", "rapido", "makemytrip", "irctc", "bookmyshow")
+        val hasDirectVerbTask = hasAny(
+            lower,
+            "सर्च", "ढूंढ", "खोज", "खरीद", "ऑर्डर", "बुक", "कार्ट",
+        ) || hasAny(
+            latin,
+            "search", "find", "dhundo", "khojo", "buy", "order", "book", "cart",
+        )
         return when {
             matchedApp == "gemini" && (hasConnector || isCrossAppCopyPaste || hasOpenTrigger) -> "gemini"
             matchedApp == "chrome" && (hasConnector || (hasOpenTrigger && hasTaskAction)) -> "chrome"
-            matchedApp != "chrome" && (hasConnector || isCrossAppCopyPaste || (isShoppingApp && (hasOpenTrigger || hasPrep))) -> matchedApp
+            matchedApp != "chrome" && (
+                hasConnector ||
+                    isCrossAppCopyPaste ||
+                    (isShoppingOrBookingApp && (hasOpenTrigger || hasPrep || hasDirectVerbTask)) ||
+                    (hasOpenTrigger && hasTaskAction)
+                ) -> matchedApp
             else -> null
         }
     }
@@ -1562,6 +1665,7 @@ object LocalCommandParser {
     }
 
     private fun parseMapsQuery(raw: String, lower: String, latin: String): String? {
+        if (isPureQuestionWithoutActionVerb(lower, latin)) return null
         val hasMapsIntent = hasAny(lower, "मैप", "मैप्स", "रास्ता", "नेविगेट") ||
             hasAny(latin, "maps", "map ", "navigate", "route to", "directions")
         if (!hasMapsIntent) return null
@@ -1574,6 +1678,7 @@ object LocalCommandParser {
     }
 
     private fun parseChromeQuery(raw: String, lower: String, latin: String): String? {
+        if (isPureQuestionWithoutActionVerb(lower, latin)) return null
         val isUrl = raw.contains("http://", ignoreCase = true) || raw.contains("https://", ignoreCase = true)
         if (isUrl) {
             val urlMatch = Regex("https?://\\S+", RegexOption.IGNORE_CASE).find(raw)
@@ -1590,7 +1695,7 @@ object LocalCommandParser {
             hasAny(latin, "google", "chrome", "browser")
         if (!explicitWebBrowser) return null
         val hasSearchIntent = hasAny(lower, "सर्च", "गूगल पर", "क्रोम में", "ढूंढो", "खोलो") ||
-            hasAny(latin, "google ", "search ", "chrome", "find ")
+            hasAny(latin, "google par", "search ", "open chrome", "chrome kholo", "find ")
         if (!hasSearchIntent) return null
         val query = stripStopWords(
             raw
@@ -1685,8 +1790,16 @@ object LocalCommandParser {
     }
 
     private fun parseInAppSearch(raw: String, lower: String, latin: String): String? {
+        if (isPureQuestionWithoutActionVerb(lower, latin)) return null
         if (isYouTubeOrMediaCommand(lower, latin)) return null
         if (hasAny(lower, "गूगल", "क्रोम", "मैप", "मैप्स") || hasAny(latin, "google", "chrome", "maps")) {
+            return null
+        }
+        // Live-info queries (gold price, weather, score, news) without an explicit in-app cue belong in (d) Google Search Q&A
+        if (GeminiBrainClient.isLiveInfoQuery(raw) &&
+            !hasAny(lower, "इसमें", "यहाँ", "यहा") &&
+            !hasAny(latin, "isme", "here")
+        ) {
             return null
         }
         val hasSearchIntent = hasAny(lower, "सर्च", "ढूंढो", "खोजो") ||
@@ -1699,6 +1812,30 @@ object LocalCommandParser {
             .replace(Regex("\\s+"), " ")
             .trim()
         return cleaned.takeIf { it.isNotBlank() }
+    }
+
+    fun isPureQuestionWithoutActionVerb(lower: String, latin: String): Boolean {
+        val hasQuestionCue = hasAny(
+            lower,
+            "क्या है", "क्या होता", "क्या होती", "कैसे काम", "क्यों ", "किसने बनाया",
+            "कौन है", "क्या मतलब", "के बारे में बता",
+        ) || hasAny(
+            latin,
+            "what is ", "what are ", "who is ", "who made ", "how does ", "why does ",
+            "kya hai", "kya hota", "kya hoti", "kaise kaam", "kisne banaya", "kaun hai",
+        )
+        if (!hasQuestionCue) return false
+        val hasExplicitCommandVerb = hasAny(
+            lower,
+            "खोलो", "खोल दो", "ओपन", "चालू", "बंद करो", "चलाओ", "चला दो", "प्ले",
+            "भेजो", "भेज दो", "कॉल", "सर्च करो", "स्क्रॉल", "क्लिक", "सेट करो",
+            "लगाओ", "हटाओ", "डिलीट", "खींच",
+        ) || hasAny(
+            latin,
+            "open ", "launch ", "start ", "turn on", "turn off", "play ", "send ",
+            "call ", "search karo", "scroll ", "click ", "set ", "take ", "kholo", "bhejo",
+        )
+        return !hasExplicitCommandVerb
     }
 
     private fun parseOpenAppTarget(raw: String, lower: String): String? {

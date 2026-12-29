@@ -72,6 +72,7 @@
     <string name="accessibility_service_button">Accessibility Service चालू करें</string>
     <string name="accessibility_service_description">DAKSH reads visible screen controls on demand to assist with voice commands and blocks sensitive payment or order clicks without confirmation.</string>
     <string name="status_off">OFF</string>
+    <string name="accessibility_reconnect_badge">री-कनेक्ट करें (OFF → ON)</string>
     <string name="recent_task_log_label">RECENT TASK LOG</string>
     <string name="recent_task_empty">No autonomous tasks logged yet.</string>
     <string name="task_step_badge">STEP %1$d</string>

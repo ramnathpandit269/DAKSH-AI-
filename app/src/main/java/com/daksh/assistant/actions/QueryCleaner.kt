@@ -68,6 +68,13 @@ object QueryCleaner {
         "ज़रा",
         "मेरे लिए",
         "मेरे को",
+        "तुमको",
+        "तुम्हें",
+        "तुम्हे",
+        "आपको",
+        "तुझे",
+        "मुझे",
+        "हमें",
     )
 
     private val TRAILING_COMMAND_PHRASES = listOf(
@@ -87,14 +94,17 @@ object QueryCleaner {
         "प्ले कर दो",
         "प्ले करो",
         "प्ले मत करना",
+        "चला देना है",
         "चला देना",
         "चला दो",
         "चलाओ",
         "चलाव",
         "चलावा",
+        "चालू कर देना है",
         "चालू कर देना",
         "चालू कर दो",
         "चालू करो",
+        "बजा देना है",
         "बजा देना",
         "बजा दो",
         "बजाओ",
@@ -113,6 +123,7 @@ object QueryCleaner {
         "ओपन कर देना",
         "ओपन कर दो",
         "ओपन करो",
+        "खोल देना है",
         "खोल देना",
         "खोल दो",
         "खोलिए",
@@ -123,6 +134,11 @@ object QueryCleaner {
         "पूछ लेना",
         "पूछना",
         "मत चलाना",
+        "देना है",
+        "कर देना है",
+        "कर देना",
+        "कर दो",
+        "करो",
         "search kar dena",
         "search kar do",
         "search karke",
@@ -193,8 +209,18 @@ object QueryCleaner {
         RegexOption.IGNORE_CASE,
     )
 
+    private val TIME_DELAY_PREFIX_REGEX = Regex(
+        """(?:आज\s*)?(?:(?:सुबह|दोपहर|शाम|रात)\s*)?(?:(?:\d+|एक|दो|तीन|चार|पांच|पाँच|छह|सात|आठ|नौ|दस|पंद्रह|बीस|तीस|आधे|आधा)\s*(?:मिनट|मिनटों|minute|minutes|min|घंटे|घंटा|घण्टे|hour|hours|hr|hrs)\s*(?:के\s*बाद|बाद|में|later)|(?:\d{1,2}(?:[:.]\d{2})?|एक|दो|तीन|चार|पांच|पाँच|छह|सात|आठ|नौ|दस|ग्यारह|बारह)\s*(?:बजे|baje)\s*(?:को|पर|पे|में)?)\s*""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val PRONOUN_AND_FILLER_REGEX = Regex(
+        """(?<![\p{L}\p{M}])(?:तुमको|तुम्हें|तुम्हे|आपको|तुझे|मुझे|मेरे\s+को|हमें)(?![\p{L}\p{M}])""",
+        RegexOption.IGNORE_CASE,
+    )
+
     private val INLINE_APP_COMMAND_REGEX = Regex(
-        """(?i)(?:(?:और|फिर|and|then)\s+)?(?:\b(?:youtube\s+open|open\s+youtube|youtube\s+kholo|search\s+kar(?:\s*(?:do|dena|o))?|play\s+kar(?:\s*(?:do|dena|o))?|chala\s*(?:do|dena)|chalao|order\s+karo|book\s+karo)\b|यूट्यूब\s*खोलो|youtube\s*खोलो|यूट्यूब\s*ओपन\s*करो|ओपन\s*करो|सर्च\s*करके\s*दिखाओ|सर्च\s*करके|सर्च\s*कर\s*देना|सर्च\s*कर\s*दो|सर्च\s*करो|प्ले\s*कर\s*देना|प्ले\s*कर\s*दो|प्ले\s*करो|चला\s*देना|चला\s*दो|चलाओ|बजा\s*दो|बजाओ|सुनाओ|ऑर्डर\s*करो|बुक\s*करो|ढूंढो|खोजो|खोलो)""",
+        """(?i)(?:(?:और|फिर|and|then)\s+)?(?:\b(?:youtube\s+open|open\s+youtube|youtube\s+kholo|search\s+kar(?:\s*(?:do|dena|o))?|play\s+kar(?:\s*(?:do|dena|o))?|chala\s*(?:do|dena)|chalao|order\s+karo|book\s+karo)\b|यूट्यूब\s*(?:खोलो|पर|पे|में)|youtube\s*(?:खोलो|पर|पे|में)|यूट्यूब\s*ओपन\s*करो|ओपन\s*करो|सर्च\s*करके\s*दिखाओ|सर्च\s*करके|सर्च\s*कर\s*देना(?:\s*है)?|सर्च\s*कर\s*दो|सर्च\s*करो|प्ले\s*कर\s*देना(?:\s*है)?|प्ले\s*कर\s*दो|प्ले\s*करो|चला\s*देना(?:\s*है)?|चला\s*दो|चलाओ|बजा\s*दो|बजाओ|सुनाओ|ऑर्डर\s*करो|बुक\s*करो|ढूंढो|खोजो|खोलो)""",
     )
 
     private val CONNECTOR_BEFORE_MEDIA_REGEX = Regex(
@@ -327,7 +353,9 @@ object QueryCleaner {
             .replace(Regex("\\s+"), " ")
         if (s.isEmpty()) return ""
 
-        // Strip ordinal + ask clauses anywhere so raw commands never leak into any app's search bar
+        // Strip time-delay clauses, conversational pronouns, ordinal + ask clauses anywhere
+        s = TIME_DELAY_PREFIX_REGEX.replace(s, " ")
+        s = PRONOUN_AND_FILLER_REGEX.replace(s, " ")
         s = ASK_CLAUSE_REGEX.replace(s, " ")
         s = ORDINAL_PLAY_CLAUSE_REGEX.replace(s, " ")
 

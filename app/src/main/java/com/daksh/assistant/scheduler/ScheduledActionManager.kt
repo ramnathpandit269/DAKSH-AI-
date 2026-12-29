@@ -15,6 +15,7 @@ import com.daksh.assistant.MainActivity
 import com.daksh.assistant.actions.ContactMatcher
 import com.daksh.assistant.actions.LocalCommandParser
 import com.daksh.assistant.actions.PendingTaskManager
+import com.daksh.assistant.actions.QueryCleaner
 import com.daksh.assistant.data.UserPrefs
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -91,7 +92,78 @@ object ScheduledActionManager {
     )
 
     private val CLOCK_TIME_REGEX = Regex(
-        "(?:आज\\s*)?(सुबह|दोपहर|शाम|रात)?\\s*(\\d{1,2})(?:[:.](\\d{2}))?\\s*(?:बजे|baje|am|pm)?\\s*(.+)",
+        "(?:आज\\s*)?(सुबह|दोपहर|शाम|रात)?\\s*(\\d{1,2})(?:[:.](\\d{2}))?\\s*(?:बजे|baje|\\bam\\b|\\bpm\\b)\\s*(?:को|पर|पे|में|से)?\\s*(.+)",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val TIME_QUESTION_GUARD_REGEX = Regex(
+        "(कितने\\s*बजे|क्या\\s*बजे|कौन\\s*से\\s*बजे|बजे\\s*हैं|बजे\\s*है|kitne\\s*baje|kya\\s*baje|what\\s*time)",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val HINDI_TIME_WORD_MAP = listOf(
+        "पंद्रह" to "15",
+        "पन्द्रह" to "15",
+        "ग्यारह" to "11",
+        "बारह" to "12",
+        "चौदह" to "14",
+        "तेरह" to "13",
+        "अठारह" to "18",
+        "उन्नीस" to "19",
+        "पच्चीस" to "25",
+        "पैंतालीस" to "45",
+        "तीस" to "30",
+        "बीस" to "20",
+        "सोलह" to "16",
+        "सत्रह" to "17",
+        "पाँच" to "5",
+        "पांच" to "5",
+        "चार" to "4",
+        "तीन" to "3",
+        "सात" to "7",
+        "आठ" to "8",
+        "दस" to "10",
+        "नौ" to "9",
+        "छह" to "6",
+        "छे" to "6",
+        "एक" to "1",
+        "दो" to "2",
+        "fifteen" to "15",
+        "thirty" to "30",
+        "twenty" to "20",
+        "twelve" to "12",
+        "eleven" to "11",
+        "three" to "3",
+        "seven" to "7",
+        "eight" to "8",
+        "four" to "4",
+        "five" to "5",
+        "nine" to "9",
+        "six" to "6",
+        "ten" to "10",
+        "two" to "2",
+        "one" to "1",
+        "paanch" to "5",
+        "panch" to "5",
+        "pandrah" to "15",
+        "char" to "4",
+        "teen" to "3",
+        "saat" to "7",
+        "aath" to "8",
+        "das" to "10",
+        "nau" to "9",
+        "chhe" to "6",
+        "ek" to "1",
+        "do" to "2",
+    )
+
+    private val HALF_HOUR_REGEX = Regex(
+        "(?:आधे|आधा|half\\s*(?:an)?)\\s*(?:घंटे|घंटा|घण्टे|hour)",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val TIME_WORD_BEFORE_UNIT_REGEX = Regex(
+        """(?<![\p{L}\p{M}0-9])(${HINDI_TIME_WORD_MAP.joinToString("|") { Regex.escape(it.first) }})\s+(?=(?:मिनट|मिनटों|minute|minutes|min|घंटे|घंटा|घण्टे|hour|hours|hr|hrs|बजे|baje)(?![\p{L}\p{M}]))""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -125,15 +197,23 @@ object ScheduledActionManager {
         RegexOption.IGNORE_CASE,
     )
 
+    fun hasTimeDelayCue(rawInput: String): Boolean {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) return false
+        if (isCancelCommand(trimmed)) return true
+        return parse(trimmed) != null
+    }
+
     fun parse(rawInput: String, nowMs: Long = System.currentTimeMillis()): ParsedScheduledCommand? {
         val trimmedRaw = rawInput.trim()
         if (trimmedRaw.isEmpty() || isCancelCommand(trimmedRaw)) return null
 
-        val normalized = normalizeDevanagariDigits(trimmedRaw)
+        val normalized = normalizeTimeWordsAndDigits(trimmedRaw)
         val lowerWhole = normalized.lowercase()
-        // Never hijack explicit alarm/timer commands
+        // Never hijack explicit alarm/timer commands or "what time is it?" questions
         if (lowerWhole.contains("अलार्म") || lowerWhole.contains("alarm") ||
-            lowerWhole.contains("टाइमर") || lowerWhole.contains("timer")
+            lowerWhole.contains("टाइमर") || lowerWhole.contains("timer") ||
+            TIME_QUESTION_GUARD_REGEX.containsMatchIn(lowerWhole)
         ) {
             return null
         }
@@ -152,7 +232,7 @@ object ScheduledActionManager {
             }
             triggerAtMillis = nowMs + (amount * multiplier)
             body = relativeMatch.groupValues[3].trim()
-        } else if (normalized.contains("आज") && (normalized.contains("बजे") || normalized.contains("baje", ignoreCase = true))) {
+        } else {
             val clockMatch = CLOCK_TIME_REGEX.find(normalized) ?: return null
             val dayPart = clockMatch.groupValues[1].trim()
             var hour = clockMatch.groupValues[2].toIntOrNull() ?: return null
@@ -161,10 +241,10 @@ object ScheduledActionManager {
 
             val lowerNorm = normalized.lowercase()
             when {
-                (dayPart == "शाम" || dayPart == "रात" || lowerNorm.contains("pm")) && hour in 1..11 -> hour += 12
+                (dayPart == "शाम" || dayPart == "रात" || Regex("""\bpm\b""").containsMatchIn(lowerNorm)) && hour in 1..11 -> hour += 12
                 dayPart == "दोपहर" && hour in 1..6 -> hour += 12
                 dayPart == "रात" && hour == 12 -> hour = 0
-                lowerNorm.contains("am") && hour == 12 -> hour = 0
+                Regex("""\bam\b""").containsMatchIn(lowerNorm) && hour == 12 -> hour = 0
             }
             if (hour !in 0..23) return null
 
@@ -179,8 +259,6 @@ object ScheduledActionManager {
                 cal.add(Calendar.DAY_OF_YEAR, 1)
             }
             triggerAtMillis = cal.timeInMillis
-        } else {
-            return null
         }
 
         val cleanedBody = body.trim().trimEnd('.', '।', '!', '?')
@@ -211,12 +289,7 @@ object ScheduledActionManager {
 
         return when {
             mentionsYouTube -> {
-                val mediaQuery = cleanedBody
-                    .replace(Regex("(?i)(youtube|यूट्यूब)\\s*(par|pe|पर)?"), " ")
-                    .replace(Regex("(चला\\s*देना|चलाना|प्ले\\s*करना|प्ले\\s*करो|बजा\\s*देना|चलाओ|play)"), " ")
-                    .replace(Regex("\\s+"), " ")
-                    .trim()
-                    .ifBlank { "Music" }
+                val mediaQuery = QueryCleaner.cleanYouTubeQuery(cleanedBody).ifBlank { "Music" }
                 ParsedScheduledCommand(
                     type = ScheduledActionType.YOUTUBE_PLAY,
                     target = mediaQuery,
@@ -811,6 +884,17 @@ object ScheduledActionManager {
 
     fun formatTimeHi(millis: Long): String {
         return SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date(millis))
+    }
+
+    private fun normalizeTimeWordsAndDigits(input: String): String {
+        var text = normalizeDevanagariDigits(input)
+        text = HALF_HOUR_REGEX.replace(text, "30 मिनट")
+        text = TIME_WORD_BEFORE_UNIT_REGEX.replace(text) { m ->
+            val key = m.groupValues[1].lowercase()
+            val num = HINDI_TIME_WORD_MAP.firstOrNull { it.first.equals(key, ignoreCase = true) }?.second ?: key
+            "$num "
+        }
+        return text.replace(Regex("\\s+"), " ").trim()
     }
 
     private fun normalizeDevanagariDigits(input: String): String {

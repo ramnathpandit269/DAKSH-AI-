@@ -14,6 +14,7 @@ import android.speech.tts.UtteranceProgressListener
 import androidx.core.app.NotificationCompat
 import com.daksh.assistant.MainActivity
 import com.daksh.assistant.data.UserPrefs
+import com.daksh.assistant.system.KeepAwakeController
 import com.daksh.assistant.ui.FloatingDakshService
 import com.example.R
 import kotlinx.coroutines.CoroutineScope
@@ -43,7 +44,10 @@ class ScheduledActionReceiver : BroadcastReceiver() {
         if (intent.action != ScheduledActionManager.ACTION_FIRE_SCHEDULED) return
 
         val pendingResult = goAsync()
+        val wakeToken = "sched_cue:$actionId"
+        KeepAwakeController.setActive(appCtx, wakeToken, true, holdWakeLock = true)
         CoroutineScope(Dispatchers.IO).launch {
+            var handedOffToTts = false
             try {
                 val scheduled = ScheduledActionStore.getById(appCtx, actionId) ?: return@launch
                 if (scheduled.status != ScheduledActionStore.STATUS_PENDING) return@launch
@@ -110,19 +114,27 @@ class ScheduledActionReceiver : BroadcastReceiver() {
                     runCatching { appCtx.startActivity(resolved.intent) }
                 }
 
-                speakShortAlertSafe(appCtx, spokenAlert)
+                handedOffToTts = true
+                speakShortAlertSafe(appCtx, spokenAlert, wakeToken)
             } finally {
+                if (!handedOffToTts) {
+                    KeepAwakeController.setActive(appCtx, wakeToken, false)
+                }
                 pendingResult.finish()
             }
         }
     }
 
-    private fun speakShortAlertSafe(context: Context, text: String) {
+    private fun speakShortAlertSafe(context: Context, text: String, wakeToken: String) {
         val mainHandler = Handler(Looper.getMainLooper())
         mainHandler.post {
             var ttsRef: TextToSpeech? = null
-            val shutdownRunnable = Runnable {
+            val releaseTtsAndLock = {
                 runCatching { ttsRef?.shutdown() }
+                KeepAwakeController.setActive(context, wakeToken, false)
+            }
+            val shutdownRunnable = Runnable {
+                releaseTtsAndLock()
             }
             try {
                 ttsRef = TextToSpeech(context) { status ->
@@ -132,23 +144,45 @@ class ScheduledActionReceiver : BroadcastReceiver() {
                             ttsRef?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                                 override fun onStart(utteranceId: String?) = Unit
                                 override fun onDone(utteranceId: String?) {
-                                    mainHandler.post { runCatching { ttsRef?.shutdown() } }
+                                    mainHandler.post {
+                                        mainHandler.removeCallbacks(shutdownRunnable)
+                                        releaseTtsAndLock()
+                                    }
                                 }
 
                                 @Deprecated("Deprecated in Java")
                                 override fun onError(utteranceId: String?) {
-                                    mainHandler.post { runCatching { ttsRef?.shutdown() } }
+                                    mainHandler.post {
+                                        mainHandler.removeCallbacks(shutdownRunnable)
+                                        releaseTtsAndLock()
+                                    }
+                                }
+
+                                override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                                    mainHandler.post {
+                                        mainHandler.removeCallbacks(shutdownRunnable)
+                                        releaseTtsAndLock()
+                                    }
                                 }
                             })
-                            ttsRef?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "daksh_sched_alert")
+                            val res = ttsRef?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "daksh_sched_alert")
+                            if (res == TextToSpeech.ERROR) {
+                                mainHandler.removeCallbacks(shutdownRunnable)
+                                releaseTtsAndLock()
+                            }
+                        }.onFailure {
+                            mainHandler.removeCallbacks(shutdownRunnable)
+                            releaseTtsAndLock()
                         }
                     } else {
-                        runCatching { ttsRef?.shutdown() }
+                        mainHandler.removeCallbacks(shutdownRunnable)
+                        releaseTtsAndLock()
                     }
                 }
-                mainHandler.postDelayed(shutdownRunnable, 10_000L)
+                mainHandler.postDelayed(shutdownRunnable, 12_000L)
             } catch (_: Throwable) {
-                runCatching { ttsRef?.shutdown() }
+                mainHandler.removeCallbacks(shutdownRunnable)
+                releaseTtsAndLock()
             }
         }
     }

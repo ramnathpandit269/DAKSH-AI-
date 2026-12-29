@@ -35,9 +35,9 @@ import com.daksh.assistant.agent.DakshTaskLoop
 import com.daksh.assistant.automation.DakshAccessibilityService
 import com.daksh.assistant.data.UserPrefs
 import com.daksh.assistant.memory.TaskMemoryStore
-import com.daksh.assistant.notifications.DakshNotificationListener
 import com.daksh.assistant.notifications.NotificationPrefs
 import com.daksh.assistant.notifications.NotificationRadarService
+import com.daksh.assistant.system.KeepAwakeController
 import com.daksh.assistant.ui.DakshScreen
 import com.daksh.assistant.ui.DakshViewModel
 import com.daksh.assistant.ui.FloatingDakshService
@@ -87,13 +87,15 @@ class MainActivity : ComponentActivity() {
                 var hasCameraPermission by remember {
                     mutableStateOf(checkCameraPermission())
                 }
-                var isAccessibilityEnabled by remember {
+                val isAccessibilityLive by DakshAccessibilityService.isConnectedFlow.collectAsStateWithLifecycle()
+                var isAccessibilityEnabledInSettings by remember {
                     mutableStateOf(DakshAccessibilityService.isEnabledInSettings(this))
                 }
+                val isAccessibilityEnabled = isAccessibilityLive || DakshAccessibilityService.instance != null
+                val keepScreenAwake by KeepAwakeController.isScreenKeepOnFlow.collectAsStateWithLifecycle()
                 var isNotificationListenerEnabled by remember {
                     mutableStateOf(
-                        NotificationRadarService.isEnabledInSettings(this) ||
-                            DakshNotificationListener.isEnabledInSettings(this),
+                        NotificationRadarService.isEnabledInSettings(this),
                     )
                 }
                 var autoReadNotifications by remember {
@@ -138,11 +140,19 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                LaunchedEffect(keepScreenAwake) {
+                    KeepAwakeController.applyWindowKeepScreenOn(this@MainActivity.window, keepScreenAwake)
+                }
+
                 val lifecycleOwner = LocalLifecycleOwner.current
                 DisposableEffect(lifecycleOwner) {
                     val observer = LifecycleEventObserver { _, event ->
                         when (event) {
                             Lifecycle.Event.ON_RESUME -> {
+                                KeepAwakeController.applyWindowKeepScreenOn(
+                                    this@MainActivity.window,
+                                    KeepAwakeController.isScreenKeepOnFlow.value,
+                                )
                                 viewModel.setAppForeground(true)
                                 viewModel.refreshUsageAccessStatus()
                                 viewModel.refreshScheduledActions()
@@ -150,11 +160,11 @@ class MainActivity : ComponentActivity() {
                                 hasNotificationPermission = checkNotificationPermission()
                                 hasPhoneContactsPermission = checkPhoneContactsPermission()
                                 hasCameraPermission = checkCameraPermission()
-                                isAccessibilityEnabled = DakshAccessibilityService.isEnabledInSettings(this@MainActivity)
-                                isNotificationListenerEnabled = NotificationRadarService.isEnabledInSettings(this@MainActivity) ||
-                                    DakshNotificationListener.isEnabledInSettings(this@MainActivity)
+                                isAccessibilityEnabledInSettings = DakshAccessibilityService.isEnabledInSettings(this@MainActivity)
+                                isNotificationListenerEnabled = NotificationRadarService.isEnabledInSettings(this@MainActivity)
                                 autoReadNotifications = NotificationPrefs.isAutoReadEnabled(this@MainActivity)
                                 lifecycleScope.launch(Dispatchers.IO) {
+                                    runCatching { taskMemoryStore.clearStalePausedConfirmTasks() }
                                     val updatedList = runCatching { taskMemoryStore.getRecentTasks(limit = 20) }.getOrDefault(emptyList())
                                     val updatedChats = runCatching { taskMemoryStore.getRecentChats(limit = 80) }.getOrDefault(emptyList())
                                     val lastTask = runCatching { taskMemoryStore.getLastActiveTask() }.getOrNull()
@@ -168,7 +178,12 @@ class MainActivity : ComponentActivity() {
                             }
 
                             Lifecycle.Event.ON_PAUSE -> {
+                                KeepAwakeController.applyWindowKeepScreenOn(this@MainActivity.window, false)
                                 viewModel.setAppForeground(false)
+                            }
+
+                            Lifecycle.Event.ON_STOP -> {
+                                KeepAwakeController.applyWindowKeepScreenOn(this@MainActivity.window, false)
                             }
 
                             else -> Unit
@@ -176,6 +191,7 @@ class MainActivity : ComponentActivity() {
                     }
                     lifecycleOwner.lifecycle.addObserver(observer)
                     onDispose {
+                        KeepAwakeController.applyWindowKeepScreenOn(this@MainActivity.window, false)
                         viewModel.setAppForeground(false)
                         lifecycleOwner.lifecycle.removeObserver(observer)
                     }
@@ -331,6 +347,7 @@ class MainActivity : ComponentActivity() {
                     hasPhoneContactsPermission = hasPhoneContactsPermission,
                     hasCameraPermission = hasCameraPermission,
                     isAccessibilityEnabled = isAccessibilityEnabled,
+                    isAccessibilityEnabledInSettings = isAccessibilityEnabledInSettings,
                     isNotificationListenerEnabled = isNotificationListenerEnabled,
                     autoReadNotifications = autoReadNotifications,
                     isOverlayServiceRunning = isOverlayRunning,

@@ -5,6 +5,7 @@ import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
@@ -18,14 +19,17 @@ import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import android.util.Log
 import com.daksh.assistant.actions.LocalCommandParser
+import com.daksh.assistant.brain.NetworkUtils
 import com.daksh.assistant.data.PersonaRegistry
 import com.daksh.assistant.data.PersonaVoiceGender
 import com.daksh.assistant.data.UserPrefs
+import com.daksh.assistant.system.KeepAwakeController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -33,6 +37,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -67,6 +73,23 @@ class FillerVoiceEngine(context: Context) {
 
     private val _selectedVoiceName = MutableStateFlow<String?>(null)
     val selectedVoiceName: StateFlow<String?> = _selectedVoiceName.asStateFlow()
+
+    private val listeningWakeToken = "voice_listen:${System.identityHashCode(this)}"
+    private val speakingWakeToken = "voice_speak:${System.identityHashCode(this)}"
+
+    private fun setListeningActive(active: Boolean) {
+        if (_isListening.value != active) {
+            _isListening.value = active
+        }
+        KeepAwakeController.setActive(appContext, listeningWakeToken, active, holdWakeLock = true)
+    }
+
+    private fun setSpeakingActive(active: Boolean) {
+        if (_isSpeaking.value != active) {
+            _isSpeaking.value = active
+        }
+        KeepAwakeController.setActive(appContext, speakingWakeToken, active, holdWakeLock = true)
+    }
 
     private val isTtsReady = AtomicBoolean(false)
 
@@ -108,6 +131,20 @@ class FillerVoiceEngine(context: Context) {
     private var streamFallbackJob: Job? = null
     private var chunkWatchdogJob: Job? = null
     private val streamFirstChunkSent = AtomicBoolean(false)
+
+    // Optional ElevenLabs BYOK playback state (falls back silently to local TTS on any failure/timeout)
+    private val elevenLabsPlayerLock = Any()
+    private var elevenLabsPlayer: MediaPlayer? = null
+    private var elevenLabsActiveFile: File? = null
+    private var elevenLabsJob: Job? = null
+    private var elevenLabsStreamJob: Job? = null
+    private var elevenLabsStreamChannel: Channel<String>? = null
+    private var elevenLabsStreamFinishCallback: (() -> Unit)? = null
+    private val elevenLabsSpeechSeq = AtomicInteger(0)
+    private val elevenLabsStreamActive = AtomicBoolean(false)
+    @Volatile
+    private var elevenLabsStreamFallenBack = false
+
     @Volatile
     private var lastStepCueAtMs: Long = 0L
     @Volatile
@@ -133,7 +170,11 @@ class FillerVoiceEngine(context: Context) {
     init {
         UserPrefs.init(appContext)
         PersonaRegistry.init(appContext)
+        ElevenLabsTtsClient.initPrefs(appContext)
         currentVoiceGender = PersonaRegistry.getActiveVoiceGender(appContext)
+        scope.launch {
+            ElevenLabsTtsClient.warmUpIo(appContext)
+        }
         mainHandler.postDelayed({
             if (!isReleased.get()) {
                 initTts(isRetry = false)
@@ -162,6 +203,7 @@ class FillerVoiceEngine(context: Context) {
             ) { activePersona, voiceMap ->
                 voiceMap[activePersona.id] ?: activePersona.defaultVoice
             }.collect { desiredGender ->
+                ElevenLabsTtsClient.onAvatarGenderChanged(appContext, desiredGender)
                 if (desiredGender != currentVoiceGender || isTtsReady.get()) {
                     currentVoiceGender = desiredGender
                     runOnMain {
@@ -491,7 +533,7 @@ class FillerVoiceEngine(context: Context) {
             object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {
                     if (isReleased.get()) return
-                    _isSpeaking.value = true
+                    setSpeakingActive(true)
                     startSpeechPulseWave()
                 }
 
@@ -528,7 +570,7 @@ class FillerVoiceEngine(context: Context) {
             cancelChunkWatchdog()
             stopSpeechPulseWave()
             abandonAudioFocusSafe()
-            _isSpeaking.value = false
+            setSpeakingActive(false)
             emitAmplitude(0f)
         } else {
             scheduleChunkWatchdog()
@@ -691,7 +733,7 @@ class FillerVoiceEngine(context: Context) {
             mediaRecorder = recorder
             activeRecordingFile = outFile
             isHighAccuracyRecording.set(true)
-            _isListening.value = true
+            setListeningActive(true)
 
             recordingAmpJob?.cancel()
             recordingAmpJob = scope.launch {
@@ -727,7 +769,7 @@ class FillerVoiceEngine(context: Context) {
             mediaRecorder = null
             activeRecordingFile = null
             isHighAccuracyRecording.set(false)
-            _isListening.value = false
+            setListeningActive(false)
             emitAmplitude(0f)
             onError(e.localizedMessage ?: "माइक्रोफ़ोन रिकॉर्डिंग शुरू नहीं हो सकी।")
             false
@@ -744,7 +786,7 @@ class FillerVoiceEngine(context: Context) {
         val file = activeRecordingFile
         mediaRecorder = null
         activeRecordingFile = null
-        _isListening.value = false
+        setListeningActive(false)
         emitAmplitude(0f)
 
         if (recorder != null) {
@@ -785,7 +827,7 @@ class FillerVoiceEngine(context: Context) {
         releaseMediaRecorder(deleteFile = true)
         runOnMain {
             if (listenSessionSeq.get() != nextSeq) return@runOnMain
-            _isListening.value = false
+            setListeningActive(false)
             if (!_isSpeaking.value) {
                 emitAmplitude(0f)
             }
@@ -824,7 +866,7 @@ class FillerVoiceEngine(context: Context) {
             stopTtsPlayback()
 
             if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
-                _isListening.value = false
+                setListeningActive(false)
                 emitAmplitude(0f)
                 onError("${UserPrefs.getUserTitle(appContext)}, इस डिवाइस पर Speech Recognition उपलब्ध नहीं है।")
                 return@runOnMain
@@ -841,13 +883,13 @@ class FillerVoiceEngine(context: Context) {
 
                         override fun onReadyForSpeech(params: Bundle?) {
                             if (sessionId == listenSessionSeq.get()) {
-                                _isListening.value = true
+                                setListeningActive(true)
                             }
                         }
 
                         override fun onBeginningOfSpeech() {
                             if (sessionId == listenSessionSeq.get()) {
-                                _isListening.value = true
+                                setListeningActive(true)
                             }
                         }
 
@@ -863,7 +905,7 @@ class FillerVoiceEngine(context: Context) {
 
                         override fun onEndOfSpeech() {
                             if (sessionId != listenSessionSeq.get()) return
-                            _isListening.value = false
+                            setListeningActive(false)
                             emitAmplitude(0f)
                             onAmplitude?.invoke(0f)
                         }
@@ -873,7 +915,7 @@ class FillerVoiceEngine(context: Context) {
                                 destroyRecognizerOnMain()
                                 return
                             }
-                            _isListening.value = false
+                            setListeningActive(false)
                             emitAmplitude(0f)
                             onAmplitude?.invoke(0f)
                             if (delivered) {
@@ -919,7 +961,7 @@ class FillerVoiceEngine(context: Context) {
                                 destroyRecognizerOnMain()
                                 return
                             }
-                            _isListening.value = false
+                            setListeningActive(false)
                             emitAmplitude(0f)
                             onAmplitude?.invoke(0f)
                             if (delivered) return
@@ -965,10 +1007,10 @@ class FillerVoiceEngine(context: Context) {
                     putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
                 }
 
-                _isListening.value = true
+                setListeningActive(true)
                 recognizer.startListening(intent)
             } catch (e: Exception) {
-                _isListening.value = false
+                setListeningActive(false)
                 emitAmplitude(0f)
                 onAmplitude?.invoke(0f)
                 destroyRecognizerOnMain()
@@ -980,6 +1022,7 @@ class FillerVoiceEngine(context: Context) {
     fun beginStreamingSpeech() {
         finalDelivered.set(true)
         cancelFillerTimer()
+        cancelElevenLabsPlayback(incrementSeq = true)
         cancelChunkWatchdog()
         finalFallbackJob?.cancel()
         finalFallbackJob = null
@@ -991,6 +1034,18 @@ class FillerVoiceEngine(context: Context) {
         lastStreamUtteranceId = null
         streamCharBudget = 0
         streamFirstChunkSent.set(false)
+        elevenLabsStreamFallenBack = false
+
+        if (shouldUseElevenLabs()) {
+            val seq = elevenLabsSpeechSeq.incrementAndGet()
+            val channel = Channel<String>(Channel.UNLIMITED)
+            elevenLabsStreamChannel = channel
+            elevenLabsStreamActive.set(true)
+            elevenLabsStreamFinishCallback = null
+            elevenLabsStreamJob = scope.launch {
+                runElevenLabsStreamWorker(seq, channel)
+            }
+        }
     }
 
     fun speakStreamSentence(sentence: String) {
@@ -999,6 +1054,16 @@ class FillerVoiceEngine(context: Context) {
         finalDelivered.set(true)
         cancelFillerTimer()
 
+        if (elevenLabsStreamActive.get() && !elevenLabsStreamFallenBack) {
+            val channel = elevenLabsStreamChannel
+            if (channel != null && channel.trySend(cleaned).isSuccess) {
+                return
+            }
+        }
+        speakStreamSentenceOffline(cleaned)
+    }
+
+    private fun speakStreamSentenceOffline(cleaned: String) {
         val chunks = splitSpeechChunks(cleaned, MAX_TTS_CHUNK_CHARS)
         runOnMain {
             if (isReleased.get()) return@runOnMain
@@ -1028,6 +1093,15 @@ class FillerVoiceEngine(context: Context) {
     }
 
     fun finishStreamingSpeech(onFinished: (() -> Unit)? = null) {
+        if (elevenLabsStreamActive.get() && !elevenLabsStreamFallenBack) {
+            elevenLabsStreamFinishCallback = onFinished
+            elevenLabsStreamChannel?.close()
+            return
+        }
+        finishStreamingSpeechOffline(onFinished)
+    }
+
+    private fun finishStreamingSpeechOffline(onFinished: (() -> Unit)?) {
         if (onFinished == null) return
         runOnMain {
             if (isReleased.get()) return@runOnMain
@@ -1083,8 +1157,17 @@ class FillerVoiceEngine(context: Context) {
     }
 
     fun speakNarration(text: String) {
-        val cleaned = text.trim()
+        val cleaned = stripMarkdownAndEmojiForTts(text)
         if (cleaned.isEmpty() || isReleased.get()) return
+        if (shouldUseElevenLabs()) {
+            speakWithElevenLabsOrFallback(
+                cleanedText = cleaned,
+                moodSourceText = text,
+                isFinal = false,
+                onFinished = null,
+            )
+            return
+        }
         val utteranceId = "${UTTERANCE_NARRATION_PREFIX}_${finalUtteranceSeq.incrementAndGet()}"
         speakOnMain(cleaned, utteranceId = utteranceId, flush = true)
     }
@@ -1131,6 +1214,7 @@ class FillerVoiceEngine(context: Context) {
     fun speakFinal(text: String, onFinished: (() -> Unit)? = null) {
         finalDelivered.set(true)
         cancelFillerTimer()
+        cancelElevenLabsPlayback(incrementSeq = true)
         finalFallbackJob?.cancel()
         finalFallbackJob = null
         streamFallbackJob?.cancel()
@@ -1148,6 +1232,21 @@ class FillerVoiceEngine(context: Context) {
             return
         }
 
+        if (shouldUseElevenLabs()) {
+            speakWithElevenLabsOrFallback(
+                cleanedText = cleaned,
+                moodSourceText = text,
+                isFinal = true,
+                onFinished = onFinished,
+            )
+            return
+        }
+
+        speakFinalOfflineInternal(cleaned, onFinished)
+    }
+
+    private fun speakFinalOfflineInternal(cleaned: String, onFinished: (() -> Unit)?) {
+        if (isReleased.get()) return
         val chunks = splitSpeechChunks(cleaned, MAX_TTS_CHUNK_CHARS)
             .map { it.trim() }
             .filter { it.isNotEmpty() }
@@ -1211,6 +1310,324 @@ class FillerVoiceEngine(context: Context) {
         }
     }
 
+    private fun shouldUseElevenLabs(): Boolean {
+        return ElevenLabsTtsClient.isReadyForSpeech(appContext) &&
+            NetworkUtils.isOnline(appContext)
+    }
+
+    private fun speakWithElevenLabsOrFallback(
+        cleanedText: String,
+        moodSourceText: String,
+        isFinal: Boolean,
+        onFinished: (() -> Unit)?,
+    ) {
+        val seq = elevenLabsSpeechSeq.incrementAndGet()
+        val voiceId = ElevenLabsTtsClient.getEffectiveSelectedVoiceId(appContext)
+        if (voiceId.isBlank() || ElevenLabsTtsClient.getCachedApiKey().isBlank()) {
+            if (isFinal) {
+                speakFinalOfflineInternal(cleanedText, onFinished)
+            } else {
+                val utteranceId = "${UTTERANCE_NARRATION_PREFIX}_${finalUtteranceSeq.incrementAndGet()}"
+                speakOnMain(cleanedText, utteranceId = utteranceId, flush = true)
+            }
+            return
+        }
+
+        // Stop offline TTS & SpeechRecognizer cleanly before starting ElevenLabs audio
+        runOnMain {
+            try {
+                tts?.stop()
+            } catch (_: Exception) {
+            }
+            if (speechRecognizer != null || _isListening.value) {
+                listenSessionSeq.incrementAndGet()
+                setListeningActive(false)
+                destroyRecognizerOnMain()
+            }
+        }
+
+        val chunks = if (cleanedText.length <= ELEVENLABS_CHUNK_MAX_CHARS) {
+            listOf(cleanedText)
+        } else {
+            splitSpeechChunks(cleanedText, ELEVENLABS_CHUNK_MAX_CHARS)
+                .ifEmpty { listOf(cleanedText.take(ELEVENLABS_CHUNK_MAX_CHARS)) }
+        }
+
+        elevenLabsJob = scope.launch {
+            KeepAwakeController.setActive(appContext, speakingWakeToken, true, holdWakeLock = true)
+            try {
+                for (idx in chunks.indices) {
+                    if (!isActive || isReleased.get() || seq != elevenLabsSpeechSeq.get()) {
+                        return@launch
+                    }
+                    val chunk = chunks[idx]
+                    val synthResult = withTimeoutOrNull(ELEVENLABS_STRICT_TIMEOUT_GUARD_MS) {
+                        ElevenLabsTtsClient.synthesizeToTempFile(
+                            context = appContext,
+                            text = chunk,
+                            voiceId = voiceId,
+                            moodSourceText = moodSourceText,
+                            isPreview = false,
+                        )
+                    } ?: ElevenLabsSynthesisResult.Failure(null, "4s timeout")
+
+                    if (!isActive || isReleased.get() || seq != elevenLabsSpeechSeq.get()) {
+                        return@launch
+                    }
+
+                    when (synthResult) {
+                        is ElevenLabsSynthesisResult.Failure -> {
+                            Log.w(
+                                TAG,
+                                "ElevenLabs silent fallback (http=${synthResult.httpCode}, reason=${synthResult.detail})",
+                            )
+                            stopElevenLabsMediaPlayerOnly()
+                            stopSpeechPulseWave()
+                            abandonAudioFocusSafe()
+                            setSpeakingActive(false)
+                            emitAmplitude(0f)
+                            val remaining = chunks.drop(idx).joinToString(" ").trim()
+                            if (isFinal) {
+                                speakFinalOfflineInternal(remaining.ifEmpty { cleanedText }, onFinished)
+                            } else {
+                                val uid = "${UTTERANCE_NARRATION_PREFIX}_${finalUtteranceSeq.incrementAndGet()}"
+                                speakOnMain(remaining.ifEmpty { cleanedText }, utteranceId = uid, flush = true)
+                            }
+                            return@launch
+                        }
+
+                        is ElevenLabsSynthesisResult.Success -> {
+                            val playedOk = playElevenLabsFileAwait(seq, synthResult.audioFile)
+                            if (!isActive || isReleased.get() || seq != elevenLabsSpeechSeq.get()) {
+                                return@launch
+                            }
+                            if (!playedOk) {
+                                stopElevenLabsMediaPlayerOnly()
+                                stopSpeechPulseWave()
+                                abandonAudioFocusSafe()
+                                setSpeakingActive(false)
+                                emitAmplitude(0f)
+                                val remaining = chunks.drop(idx).joinToString(" ").trim()
+                                if (isFinal) {
+                                    speakFinalOfflineInternal(remaining.ifEmpty { cleanedText }, onFinished)
+                                } else {
+                                    val uid = "${UTTERANCE_NARRATION_PREFIX}_${finalUtteranceSeq.incrementAndGet()}"
+                                    speakOnMain(remaining.ifEmpty { cleanedText }, utteranceId = uid, flush = true)
+                                }
+                                return@launch
+                            }
+                        }
+                    }
+                }
+
+                if (isActive && !isReleased.get() && seq == elevenLabsSpeechSeq.get()) {
+                    stopSpeechPulseWave()
+                    abandonAudioFocusSafe()
+                    setSpeakingActive(false)
+                    emitAmplitude(0f)
+                    if (isFinal && onFinished != null) {
+                        mainHandler.post {
+                            if (!isReleased.get() && seq == elevenLabsSpeechSeq.get()) {
+                                onFinished()
+                            }
+                        }
+                    }
+                }
+            } finally {
+                if (seq == elevenLabsSpeechSeq.get()) {
+                    stopElevenLabsMediaPlayerOnly()
+                    stopSpeechPulseWave()
+                    abandonAudioFocusSafe()
+                    setSpeakingActive(false)
+                    emitAmplitude(0f)
+                }
+            }
+        }
+    }
+
+    private suspend fun runElevenLabsStreamWorker(seq: Int, channel: Channel<String>) {
+        val voiceId = ElevenLabsTtsClient.getEffectiveSelectedVoiceId(appContext)
+        var fellBack = false
+        try {
+            KeepAwakeController.setActive(appContext, speakingWakeToken, true, holdWakeLock = true)
+            for (sentence in channel) {
+                if (isReleased.get() || seq != elevenLabsSpeechSeq.get()) return
+                if (!fellBack && voiceId.isNotBlank() && shouldUseElevenLabs()) {
+                    val synth = withTimeoutOrNull(ELEVENLABS_STRICT_TIMEOUT_GUARD_MS) {
+                        ElevenLabsTtsClient.synthesizeToTempFile(
+                            context = appContext,
+                            text = sentence,
+                            voiceId = voiceId,
+                            moodSourceText = sentence,
+                            isPreview = false,
+                        )
+                    } ?: ElevenLabsSynthesisResult.Failure(null, "4s timeout")
+
+                    if (isReleased.get() || seq != elevenLabsSpeechSeq.get()) return
+                    val played = if (synth is ElevenLabsSynthesisResult.Success) {
+                        playElevenLabsFileAwait(seq, synth.audioFile)
+                    } else {
+                        val fail = synth as ElevenLabsSynthesisResult.Failure
+                        Log.w(TAG, "ElevenLabs stream silent fallback (http=${fail.httpCode}, reason=${fail.detail})")
+                        false
+                    }
+                    if (!played) {
+                        fellBack = true
+                        elevenLabsStreamFallenBack = true
+                        elevenLabsStreamActive.set(false)
+                        stopElevenLabsMediaPlayerOnly()
+                        stopSpeechPulseWave()
+                        abandonAudioFocusSafe()
+                        setSpeakingActive(false)
+                        emitAmplitude(0f)
+                        speakStreamSentenceOffline(sentence)
+                    }
+                } else {
+                    fellBack = true
+                    speakStreamSentenceOffline(sentence)
+                }
+            }
+        } finally {
+            elevenLabsStreamActive.set(false)
+            if (seq == elevenLabsSpeechSeq.get() && !isReleased.get()) {
+                val cb = elevenLabsStreamFinishCallback
+                elevenLabsStreamFinishCallback = null
+                if (fellBack) {
+                    finishStreamingSpeechOffline(cb)
+                } else {
+                    stopElevenLabsMediaPlayerOnly()
+                    stopSpeechPulseWave()
+                    abandonAudioFocusSafe()
+                    setSpeakingActive(false)
+                    emitAmplitude(0f)
+                    if (cb != null) {
+                        mainHandler.post {
+                            if (!isReleased.get() && seq == elevenLabsSpeechSeq.get()) {
+                                cb()
+                            }
+                        }
+                    }
+                }
+            } else {
+                stopElevenLabsMediaPlayerOnly()
+            }
+        }
+    }
+
+    private suspend fun playElevenLabsFileAwait(seq: Int, audioFile: File): Boolean {
+        if (!audioFile.exists() || audioFile.length() <= 0L || isReleased.get() || seq != elevenLabsSpeechSeq.get()) {
+            return false
+        }
+        return suspendCancellableCoroutine { cont ->
+            val finished = AtomicBoolean(false)
+            fun complete(success: Boolean) {
+                if (finished.compareAndSet(false, true)) {
+                    stopElevenLabsMediaPlayerOnly()
+                    if (cont.isActive) {
+                        cont.resumeWith(Result.success(success))
+                    }
+                }
+            }
+
+            cont.invokeOnCancellation {
+                finished.set(true)
+                stopElevenLabsMediaPlayerOnly()
+            }
+
+            runOnMain {
+                if (isReleased.get() || seq != elevenLabsSpeechSeq.get() || finished.get()) {
+                    complete(false)
+                    return@runOnMain
+                }
+                if (speechRecognizer != null || _isListening.value) {
+                    listenSessionSeq.incrementAndGet()
+                    setListeningActive(false)
+                    destroyRecognizerOnMain()
+                }
+                checkAudioVolumeDiagnostics()
+                requestAudioFocusDuck()
+
+                val mp = MediaPlayer()
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+
+                synchronized(elevenLabsPlayerLock) {
+                    elevenLabsPlayer = mp
+                    elevenLabsActiveFile = audioFile
+                }
+
+                try {
+                    mp.setAudioAttributes(attrs)
+                    @Suppress("DEPRECATION")
+                    mp.setAudioStreamType(AudioManager.STREAM_MUSIC)
+                    mp.setDataSource(audioFile.absolutePath)
+                    mp.setOnPreparedListener { ready ->
+                        if (isReleased.get() || seq != elevenLabsSpeechSeq.get() || finished.get()) {
+                            complete(false)
+                            return@setOnPreparedListener
+                        }
+                        setSpeakingActive(true)
+                        startSpeechPulseWave()
+                        runCatching { ready.start() }.onFailure {
+                            complete(false)
+                        }
+                    }
+                    mp.setOnCompletionListener {
+                        complete(true)
+                    }
+                    mp.setOnErrorListener { _, _, _ ->
+                        complete(false)
+                        true
+                    }
+                    mp.prepareAsync()
+                } catch (_: Exception) {
+                    complete(false)
+                }
+            }
+        }
+    }
+
+    private fun stopElevenLabsMediaPlayerOnly() {
+        val toRelease: MediaPlayer?
+        val fileToClean: File?
+        synchronized(elevenLabsPlayerLock) {
+            toRelease = elevenLabsPlayer
+            fileToClean = elevenLabsActiveFile
+            elevenLabsPlayer = null
+            elevenLabsActiveFile = null
+        }
+        if (toRelease != null) {
+            runCatching {
+                if (toRelease.isPlaying) {
+                    toRelease.stop()
+                }
+            }
+            runCatching { toRelease.reset() }
+            runCatching { toRelease.release() }
+        }
+        if (fileToClean != null) {
+            runCatching { fileToClean.delete() }
+        }
+    }
+
+    private fun cancelElevenLabsPlayback(incrementSeq: Boolean) {
+        if (incrementSeq) {
+            elevenLabsSpeechSeq.incrementAndGet()
+        }
+        elevenLabsJob?.cancel()
+        elevenLabsJob = null
+        elevenLabsStreamActive.set(false)
+        elevenLabsStreamFallenBack = false
+        elevenLabsStreamFinishCallback = null
+        elevenLabsStreamChannel?.close()
+        elevenLabsStreamChannel = null
+        elevenLabsStreamJob?.cancel()
+        elevenLabsStreamJob = null
+        stopElevenLabsMediaPlayerOnly()
+    }
+
     private fun dispatchQueuedSpeechOnMain(item: PendingSpeech) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             mainHandler.post { dispatchQueuedSpeechOnMain(item) }
@@ -1233,7 +1650,7 @@ class FillerVoiceEngine(context: Context) {
         // Release/cancel SpeechRecognizer BEFORE tts.speak() so AudioFocus never clashes
         if (speechRecognizer != null || _isListening.value) {
             listenSessionSeq.incrementAndGet()
-            _isListening.value = false
+            setListeningActive(false)
             destroyRecognizerOnMain()
         }
 
@@ -1250,6 +1667,7 @@ class FillerVoiceEngine(context: Context) {
             applyLoudnessBoost(UserPrefs.isVoiceBoostEnabled(appContext))
             val queueMode = if (item.flush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
             scheduleChunkWatchdog(item.text.length)
+            KeepAwakeController.setActive(appContext, speakingWakeToken, true, holdWakeLock = true)
             val result = engine.speak(item.text, queueMode, buildSpeakParams(), item.utteranceId)
             if (result == TextToSpeech.ERROR) {
                 val activeVoice = _selectedVoiceName.value ?: "default"
@@ -1265,7 +1683,7 @@ class FillerVoiceEngine(context: Context) {
                     recordTtsError("TTS replay after reinit still returned ERROR — releasing state")
                     cancelChunkWatchdog()
                     stopSpeechPulseWave()
-                    _isSpeaking.value = false
+                    setSpeakingActive(false)
                     emitAmplitude(0f)
                     if (item.isFinal) {
                         finalCallbacks.remove(item.utteranceId)?.invoke()
@@ -1279,7 +1697,7 @@ class FillerVoiceEngine(context: Context) {
             recordTtsError("TTS speak exception: ${e.message ?: e.javaClass.simpleName}")
             cancelChunkWatchdog()
             stopSpeechPulseWave()
-            _isSpeaking.value = false
+            setSpeakingActive(false)
             emitAmplitude(0f)
             if (item.isFinal) {
                 finalCallbacks.remove(item.utteranceId)?.invoke()
@@ -1301,7 +1719,7 @@ class FillerVoiceEngine(context: Context) {
                 activeStreamUtterances.clear()
                 stopSpeechPulseWave()
                 abandonAudioFocusSafe()
-                _isSpeaking.value = false
+                setSpeakingActive(false)
                 emitAmplitude(0f)
                 val callback = pendingStreamFinishCallback
                 pendingStreamFinishCallback = null
@@ -1358,7 +1776,7 @@ class FillerVoiceEngine(context: Context) {
                 cancelChunkWatchdog()
                 stopSpeechPulseWave()
                 abandonAudioFocusSafe()
-                _isSpeaking.value = false
+                setSpeakingActive(false)
                 emitAmplitude(0f)
                 mainHandler.post {
                     if (!isReleased.get()) callback()
@@ -1378,7 +1796,7 @@ class FillerVoiceEngine(context: Context) {
                 cancelChunkWatchdog()
                 stopSpeechPulseWave()
                 abandonAudioFocusSafe()
-                _isSpeaking.value = false
+                setSpeakingActive(false)
                 emitAmplitude(0f)
                 mainHandler.post {
                     if (!isReleased.get()) pending()
@@ -1391,6 +1809,7 @@ class FillerVoiceEngine(context: Context) {
         val nextSeq = listenSessionSeq.incrementAndGet()
         finalDelivered.set(true)
         cancelFillerTimer()
+        cancelElevenLabsPlayback(incrementSeq = true)
         cancelChunkWatchdog()
         finalFallbackJob?.cancel()
         finalFallbackJob = null
@@ -1406,9 +1825,9 @@ class FillerVoiceEngine(context: Context) {
         releaseMediaRecorder(deleteFile = true)
         runOnMain {
             if (listenSessionSeq.get() == nextSeq) {
-                _isListening.value = false
+                setListeningActive(false)
             }
-            _isSpeaking.value = false
+            setSpeakingActive(false)
             emitAmplitude(0f)
             destroyRecognizerOnMain()
         }
@@ -1421,6 +1840,7 @@ class FillerVoiceEngine(context: Context) {
      */
     fun stopAndResetAudioBuffer() {
         cancelFillerTimer()
+        cancelElevenLabsPlayback(incrementSeq = true)
         cancelChunkWatchdog()
         finalFallbackJob?.cancel()
         finalFallbackJob = null
@@ -1435,7 +1855,7 @@ class FillerVoiceEngine(context: Context) {
         pendingSpeech = null
         stopSpeechPulseWave()
         abandonAudioFocusSafe()
-        _isSpeaking.value = false
+        setSpeakingActive(false)
         emitAmplitude(0f)
         runOnMain {
             try {
@@ -1449,6 +1869,9 @@ class FillerVoiceEngine(context: Context) {
     fun release() {
         if (!isReleased.compareAndSet(false, true)) return
         stopAll()
+        stopElevenLabsMediaPlayerOnly()
+        KeepAwakeController.setActive(appContext, listeningWakeToken, false)
+        KeepAwakeController.setActive(appContext, speakingWakeToken, false)
         globalAmplitudeListener = null
         scope.cancel()
         mainHandler.post {
@@ -1501,9 +1924,10 @@ class FillerVoiceEngine(context: Context) {
     }
 
     private fun stopTtsPlayback() {
+        cancelElevenLabsPlayback(incrementSeq = true)
         stopSpeechPulseWave()
         abandonAudioFocusSafe()
-        _isSpeaking.value = false
+        setSpeakingActive(false)
         emitAmplitude(0f)
         mainHandler.post {
             try {
@@ -1599,6 +2023,8 @@ class FillerVoiceEngine(context: Context) {
         private const val MAX_TTS_INIT_RETRIES = 3
         private const val TTS_RETRY_BACKOFF_MS = 700L
         private const val MAX_TTS_CHUNK_CHARS = 3400
+        private const val ELEVENLABS_CHUNK_MAX_CHARS = 1100
+        private const val ELEVENLABS_STRICT_TIMEOUT_GUARD_MS = 4050L
         private const val CHUNK_WATCHDOG_MAX_MS = 30000L
         private const val STREAM_TOTAL_FALLBACK_MAX_MS = 300000L
         private const val CODE_BLOCK_SPOKEN_NOTICE = " बाकी कोड चैट पेज पर लिखा है। "

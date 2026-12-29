@@ -21,6 +21,7 @@ import android.telecom.TelecomManager
 import android.telecom.VideoProfile
 import androidx.core.content.ContextCompat
 import com.daksh.assistant.automation.DakshAccessibilityService
+import com.daksh.assistant.automation.ScreenHelper
 import com.daksh.assistant.brain.DakshAction
 import com.daksh.assistant.brain.GeminiBrainClient
 import com.daksh.assistant.data.SecurePrefsManager
@@ -33,6 +34,7 @@ import com.daksh.assistant.vision.CameraVisionHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -58,7 +60,71 @@ object IntentActionRouter {
         val openedPlayStoreSearch: Boolean,
         val blockedSensitive: Boolean,
         val targetName: String,
+        val packageName: String = "",
     )
+
+    data class LaunchVerifyResult(
+        val verified: Boolean,
+        val foregroundPackage: String,
+        val messageHi: String,
+    )
+
+    suspend fun verifyAppLaunchInForeground(
+        context: Context,
+        expectedPackage: String,
+        targetLabel: String,
+        waitMs: Long = ScreenHelper.POST_ACTION_VERIFY_WAIT_MS,
+    ): LaunchVerifyResult {
+        val title = UserPrefs.getUserTitle(context)
+        val liveCheck = DakshAccessibilityService.instance
+        if (liveCheck == null) {
+            return LaunchVerifyResult(
+                verified = true,
+                foregroundPackage = "",
+                messageHi = "$targetLabel खोलने की रिक्वेस्ट भेज दी है $title।",
+            )
+        }
+        val cleanExpected = expectedPackage.trim().lowercase()
+        val pollStep = 200L
+        val totalWait = (waitMs + 450L).coerceAtLeast(500L)
+        var elapsed = 0L
+        var fg = ""
+        while (elapsed < totalWait) {
+            delay(pollStep)
+            elapsed += pollStep
+            val svc = DakshAccessibilityService.instance ?: break
+            fg = svc.getForegroundPackage().trim()
+            if (fg.isNotBlank() && !isSelfOrLauncherPackage(context, fg)) {
+                if (cleanExpected.isBlank() || fg.equals(cleanExpected, ignoreCase = true) ||
+                    fg.contains(cleanExpected.substringAfterLast('.'), ignoreCase = true)
+                ) {
+                    return LaunchVerifyResult(
+                        verified = true,
+                        foregroundPackage = fg,
+                        messageHi = "${targetLabel.ifBlank { ScreenHelper.friendlyScreenNameHi(fg) }} खुल गया $title!",
+                    )
+                }
+                // External app switched even if package differs slightly (e.g., Play Store / redirect)
+                return LaunchVerifyResult(
+                    verified = true,
+                    foregroundPackage = fg,
+                    messageHi = "${ScreenHelper.friendlyScreenNameHi(fg)} खुल गया $title!",
+                )
+            }
+        }
+        val finalFg = DakshAccessibilityService.instance?.getForegroundPackage().orEmpty().ifBlank { fg }
+        return LaunchVerifyResult(
+            verified = false,
+            foregroundPackage = finalFg,
+            messageHi = ScreenHelper.buildExactStopMessageHi(
+                userTitle = title,
+                currentPackage = finalFg,
+                expectedApp = targetLabel,
+                lastFailedAction = targetLabel,
+                lastErrorNote = if (cleanExpected.isNotBlank()) "Expected $cleanExpected not in foreground" else "",
+            ),
+        )
+    }
 
     fun resolveKnownWebsiteUrl(rawTarget: String): String? {
         val trimmed = rawTarget.trim()
@@ -525,7 +591,9 @@ object IntentActionRouter {
 
     fun executeOpenAppFromAi(context: Context, appName: String, dynamicSay: String): String {
         val base = handleDynamicAppLaunch(context, appName)
+        val claimsAlreadyOpened = dynamicSay.contains("खोल दिया") || dynamicSay.contains("खुल गया")
         return if (dynamicSay.isNotBlank() &&
+            !claimsAlreadyOpened &&
             !base.contains("इंस्टॉल नहीं") &&
             !base.contains("खुल नहीं सका") &&
             !base.contains("साफ़ नहीं मिला")
@@ -667,11 +735,12 @@ object IntentActionRouter {
         }
         return if (launchIntent != null && tryStartActivity(context, launchIntent)) {
             AppLaunchResult(
-                reply = "${workflow.appLabel} खोल दिया $title!",
+                reply = "${workflow.appLabel} खोल रहा हूँ $title...",
                 openedInstalledApp = true,
                 openedPlayStoreSearch = false,
                 blockedSensitive = false,
                 targetName = workflow.appLabel,
+                packageName = workflow.packageOrTarget,
             )
         } else {
             AppLaunchResult("", false, false, false, "")
@@ -739,11 +808,12 @@ object IntentActionRouter {
                     appLabel = resolved.label,
                 )
                 AppLaunchResult(
-                    reply = "${resolved.label} खोल दिया $title!",
+                    reply = "${resolved.label} खोल रहा हूँ $title...",
                     openedInstalledApp = true,
                     openedPlayStoreSearch = false,
                     blockedSensitive = false,
                     targetName = resolved.label,
+                    packageName = resolved.packageName,
                 )
             } else {
                 AppLaunchResult(
@@ -1357,7 +1427,7 @@ object IntentActionRouter {
         }
 
         if (DakshAccessibilityService.instance == null) {
-            return ExecutionResult("$title, व्हाट्सएप खोल दिया है। ऑटो-सेंड के लिए Settings में Accessibility Service चालू करें।")
+            return ExecutionResult("$title, व्हाट्सएप खोलने की रिक्वेस्ट भेजी है। ऑटो-सेंड के लिए Settings में Accessibility Service चालू करें।")
         }
 
         if (onAsyncReply != null) {
@@ -1465,7 +1535,7 @@ object IntentActionRouter {
             onAsyncReply = {},
             previousInputText = cleanedMessage,
         )
-        return ExecutionResult(dynamicSay.ifBlank { "भेज दिया $title।" })
+        return ExecutionResult(dynamicSay.ifBlank { "$title, व्हाट्सएप में मैसेज टाइप किया है और भेजने की कोशिश कर रहा हूँ।" })
     }
 
     private fun handleInAppScroll(direction: String): String {
@@ -1520,7 +1590,7 @@ object IntentActionRouter {
         }
         return when (clickRes) {
             DakshAccessibilityService.RESULT_CLICKED ->
-                ExecutionResult("$ordLabel आइटम खोल दिया $title।")
+                ExecutionResult("$ordLabel आइटम पर क्लिक किया है $title।")
             DakshAccessibilityService.RESULT_BLOCKED_SENSITIVE ->
                 ExecutionResult("$title, सुरक्षा के लिए यह काम (पैसा / पासवर्ड / डिलीट) आप खुद कन्फ़र्म कर दें।")
             else -> {
@@ -1566,7 +1636,8 @@ object IntentActionRouter {
             return ExecutionResult(handleChrome(context, cleanedQuery, defaultReply))
         }
 
-        service!!.searchInCurrentApp(cleanedQuery) { ok ->
+        val beforeSnapHash = ScreenHelper.extractScreenSnapshot(service!!.rootInActiveWindow).stateHash
+        service.searchInCurrentApp(cleanedQuery) { ok ->
             if (ok) {
                 if (isYouTubeFg && parsedYt != null && parsedYt.autoPlay && !parsedYt.askAfterSearch && onAsyncReply != null) {
                     scheduleYouTubeAutoPlay(
@@ -1579,9 +1650,36 @@ object IntentActionRouter {
                         onAsyncReply = onAsyncReply,
                     )
                 } else if (isYouTubeFg) {
-                    onAsyncReply?.invoke(QueryCleaner.SEARCH_FOLLOW_UP_HI)
+                    mainHandler.postDelayed(
+                        {
+                            val live = DakshAccessibilityService.instance
+                            val afterHash = live?.let { ScreenHelper.extractScreenSnapshot(it.rootInActiveWindow).stateHash }.orEmpty()
+                            val afterPkg = live?.getForegroundPackage().orEmpty()
+                            if (afterHash != beforeSnapHash || afterPkg != fgPkg) {
+                                onAsyncReply?.invoke(QueryCleaner.SEARCH_FOLLOW_UP_HI)
+                            } else {
+                                onAsyncReply?.invoke("$title, YouTube में '$cleanedQuery' टाइप किया है, कृपया स्क्रीन देख लीजिए।")
+                            }
+                        },
+                        ScreenHelper.POST_ACTION_VERIFY_WAIT_MS,
+                    )
                 } else {
-                    onAsyncReply?.invoke("$cleanedQuery सर्च कर दिया $title।")
+                    mainHandler.postDelayed(
+                        {
+                            val live = DakshAccessibilityService.instance
+                            val afterHash = live?.let { ScreenHelper.extractScreenSnapshot(it.rootInActiveWindow).stateHash }.orEmpty()
+                            val afterPkg = live?.getForegroundPackage().orEmpty()
+                            if (afterHash != beforeSnapHash || afterPkg != fgPkg) {
+                                onAsyncReply?.invoke("$cleanedQuery सर्च कर दिया $title।")
+                            } else if (onFallbackToTaskLoop != null) {
+                                onFallbackToTaskLoop(userPrompt.ifBlank { cleanedQuery })
+                            } else {
+                                val screenName = ScreenHelper.friendlyScreenNameHi(afterPkg.ifBlank { fgPkg })
+                                onAsyncReply?.invoke("$title, $screenName में '$cleanedQuery' टाइप किया है लेकिन स्क्रीन बदली नहीं।")
+                            }
+                        },
+                        ScreenHelper.POST_ACTION_VERIFY_WAIT_MS,
+                    )
                 }
             } else if (onFallbackToTaskLoop != null) {
                 onFallbackToTaskLoop(userPrompt.ifBlank { cleanedQuery })
@@ -1595,7 +1693,7 @@ object IntentActionRouter {
         )
     }
 
-    private fun isSelfOrLauncherPackage(context: Context, pkg: String): Boolean {
+    internal fun isSelfOrLauncherPackage(context: Context, pkg: String): Boolean {
         val lower = pkg.lowercase()
         return lower == context.packageName.lowercase() ||
             lower.contains("daksh") ||
@@ -1621,7 +1719,7 @@ object IntentActionRouter {
             {
                 val service = DakshAccessibilityService.instance
                 if (service == null) {
-                    onAsyncReply("${UserPrefs.getUserTitle()}, व्हाट्सएप खोल दिया है। ऑटो-सेंड के लिए Accessibility Service चालू करें।")
+                    onAsyncReply("${UserPrefs.getUserTitle()}, व्हाट्सएप खोलने की रिक्वेस्ट भेजी है। ऑटो-सेंड के लिए Settings में Accessibility Service चालू करें।")
                     return@postDelayed
                 }
 
@@ -1961,7 +2059,7 @@ object IntentActionRouter {
 
         if ((wantsAutoPlay || preferChannelLatest) && cleanQuery.isNotEmpty()) {
             if (DakshAccessibilityService.instance == null) {
-                val msg = "$title, YouTube सर्च खोल दिया है। वीडियो ऑटो-प्ले करने के लिए Settings में Accessibility Service चालू करें।"
+                val msg = "$title, YouTube पर \"$cleanQuery\" सर्च भेजा है। वीडियो ऑटो-प्ले करने के लिए Settings में Accessibility Service चालू करें।"
                 if (invokeAsyncCallback) onAsyncReply?.invoke(msg)
                 return ExecutionResult(msg)
             }
@@ -2060,7 +2158,7 @@ object IntentActionRouter {
                 val service = DakshAccessibilityService.instance
                 if (service == null) {
                     val title = UserPrefs.getUserTitle()
-                    onAsyncReply("$title, YouTube खोल दिया है। ऑटो-प्ले के लिए Accessibility Service चालू करें।")
+                    onAsyncReply("$title, YouTube पर ऑटो-प्ले के लिए Accessibility Service चालू करें।")
                     return@postDelayed
                 }
                 val title = UserPrefs.getUserTitle(service)

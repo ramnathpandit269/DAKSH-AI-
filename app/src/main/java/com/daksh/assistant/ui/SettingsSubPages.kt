@@ -98,6 +98,7 @@ import kotlinx.coroutines.withContext
 enum class SettingsSubPage {
     MENU,
     API_KEYS_MODEL,
+    VOICE_PROVIDER,
     BUBBLE_AVATAR,
     TOOLS_PLUGINS,
     PERMISSIONS_ACCESSIBILITY,
@@ -652,6 +653,7 @@ private fun AddGeminiKeyDialog(
 internal fun PermissionsLiveStatusCard(
     hasOverlayPermission: Boolean,
     isAccessibilityEnabled: Boolean,
+    isAccessibilityEnabledInSettings: Boolean = false,
     hasNotificationPermission: Boolean,
     hasPhoneContactsPermission: Boolean,
     hasCameraPermission: Boolean,
@@ -662,12 +664,16 @@ internal fun PermissionsLiveStatusCard(
             PackageManager.PERMISSION_GRANTED
     }
     val items = listOf(
-        "Overlay (फ़्लोटिंग बबल)" to hasOverlayPermission,
-        "Accessibility (स्क्रीन कंट्रोल)" to isAccessibilityEnabled,
-        "Notifications (सूचनाएं)" to hasNotificationPermission,
-        "Microphone (वॉइस)" to hasMicPermission,
-        "Contacts / Phone (कॉलिंग)" to hasPhoneContactsPermission,
-        "Camera (कैमरा विज़न)" to hasCameraPermission,
+        Triple("Overlay (फ़्लोटिंग बबल)", hasOverlayPermission, null),
+        Triple(
+            "Accessibility (स्क्रीन कंट्रोल)",
+            isAccessibilityEnabled,
+            if (!isAccessibilityEnabled && isAccessibilityEnabledInSettings) "री-कनेक्ट करें (OFF → ON)" else null,
+        ),
+        Triple("Notifications (सूचनाएं)", hasNotificationPermission, null),
+        Triple("Microphone (वॉइस)", hasMicPermission, null),
+        Triple("Contacts / Phone (कॉलिंग)", hasPhoneContactsPermission, null),
+        Triple("Camera (कैमरा विज़न)", hasCameraPermission, null),
     )
 
     HudPanel(modifier = Modifier.fillMaxWidth()) {
@@ -680,7 +686,7 @@ internal fun PermissionsLiveStatusCard(
             color = TextPrimary,
         )
         Spacer(modifier = Modifier.height(10.dp))
-        items.forEachIndexed { idx, (label, granted) ->
+        items.forEachIndexed { idx, (label, granted, customDeniedLabel) ->
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -720,7 +726,7 @@ internal fun PermissionsLiveStatusCard(
                         .padding(horizontal = 8.dp, vertical = 2.dp),
                 ) {
                     Text(
-                        text = if (granted) "ON" else "OFF",
+                        text = if (granted) "ON" else (customDeniedLabel ?: "OFF"),
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontFamily = JetBrainsMonoFontFamily,
                             fontWeight = FontWeight.Bold,

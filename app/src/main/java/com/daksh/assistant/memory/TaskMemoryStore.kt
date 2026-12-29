@@ -100,6 +100,7 @@ class TaskMemoryStore(context: Context) : SQLiteOpenHelper(
     }
 
     fun startTask(goal: String): Long {
+        clearStalePausedConfirmTasks()
         val now = System.currentTimeMillis()
         val values = ContentValues().apply {
             put(COL_GOAL, goal.trim())
@@ -136,18 +137,34 @@ class TaskMemoryStore(context: Context) : SQLiteOpenHelper(
         }
     }
 
+    fun clearStalePausedConfirmTasks() {
+        try {
+            val values = ContentValues().apply {
+                put(COL_STATUS, STATUS_STOPPED)
+                put(COL_UPDATED_AT, System.currentTimeMillis())
+            }
+            writableDatabase.update(
+                TABLE_TASK_LOGS,
+                values,
+                "$COL_STATUS = ?",
+                arrayOf(STATUS_PAUSED_CONFIRM),
+            )
+        } catch (_: Exception) {
+            // Avoid crashing if storage is unavailable.
+        }
+    }
+
     fun getLastActiveTask(): TaskLogEntry? {
         return try {
             readableDatabase.query(
                 TABLE_TASK_LOGS,
                 PROJECTION,
-                "$COL_STATUS IN (?, ?, ?, ?, ?)",
+                "$COL_STATUS IN (?, ?, ?, ?)",
                 arrayOf(
                     STATUS_RUNNING,
                     STATUS_THINKING,
                     STATUS_ACTING,
                     STATUS_NEED_USER_INPUT,
-                    STATUS_PAUSED_CONFIRM,
                 ),
                 null,
                 null,

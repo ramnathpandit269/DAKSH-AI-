@@ -23,12 +23,24 @@ import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 
+data class PersonalMessageRecord(
+    val logId: Long,
+    val notifKey: String,
+    val appLabel: String,
+    val packageName: String,
+    val senderName: String,
+    val messageText: String,
+    val timestamp: Long,
+    val hasDirectReply: Boolean,
+    val mediaKind: PersonalMediaKind = PersonalMediaKind.TEXT,
+)
+
 /**
  * Silent Background Notification Radar (0 API calls, 0 external uploads).
  * Strictly allowlists ONLY 1-to-1 personal incoming messages from WhatsApp
  * (`com.whatsapp` and `com.whatsapp.w4b`) in local SQLite, captures RemoteInput
  * reply actions in memory by sender key & notifKey, and drops ALL group
- * notifications (text, photos, videos, audio, documents, stickers) and summaries.
+ * notifications (text, photos, videos, audio, document, stickers) and summaries.
  */
 class NotificationRadarService : NotificationListenerService() {
 

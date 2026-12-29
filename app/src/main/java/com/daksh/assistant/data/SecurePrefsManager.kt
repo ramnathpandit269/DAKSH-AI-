@@ -72,6 +72,17 @@ class SecurePrefsManager(context: Context) {
         prefs.edit().remove(KEY_API_KEY).apply()
     }
 
+    fun getElevenLabsApiKey(): String = prefs.getString(KEY_ELEVENLABS_API_KEY, "") ?: ""
+
+    fun saveElevenLabsApiKey(apiKey: String) {
+        val cleaned = apiKey.trim()
+        if (cleaned.isEmpty()) {
+            prefs.edit().remove(KEY_ELEVENLABS_API_KEY).apply()
+        } else {
+            prefs.edit().putString(KEY_ELEVENLABS_API_KEY, cleaned).apply()
+        }
+    }
+
     @Suppress("DEPRECATION")
     private fun createEncryptedPrefsOrFallback(context: Context): Pair<SharedPreferences, Boolean> {
         return try {
@@ -98,5 +109,6 @@ class SecurePrefsManager(context: Context) {
         private const val FALLBACK_PREFS_NAME = "daksh_private_prefs_fallback"
         private const val KEY_API_KEY = "gemini_api_key"
         private const val KEY_SELECTED_MODEL = "gemini_selected_model"
+        private const val KEY_ELEVENLABS_API_KEY = "elevenlabs_api_key"
     }
 }

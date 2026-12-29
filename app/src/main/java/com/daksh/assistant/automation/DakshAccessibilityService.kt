@@ -20,6 +20,9 @@ import android.view.accessibility.AccessibilityNodeInfo
 import com.daksh.assistant.actions.QueryCleaner
 import com.daksh.assistant.data.UserPrefs
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.ByteArrayOutputStream
 import kotlin.coroutines.resume
@@ -37,20 +40,35 @@ class DakshAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         UserPrefs.init(this)
         instance = this
+        _isConnectedFlow.value = true
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Event-driven updates kept lightweight; screen dumps are executed on demand only.
+        // Safely re-assert live binding without heavy work.
+        if (instance == null) {
+            instance = this
+            _isConnectedFlow.value = true
+        }
     }
 
     override fun onInterrupt() {
         clearIndexedNodes()
     }
 
+    override fun onUnbind(intent: android.content.Intent?): Boolean {
+        clearIndexedNodes()
+        if (instance === this) {
+            instance = null
+            _isConnectedFlow.value = false
+        }
+        return super.onUnbind(intent)
+    }
+
     override fun onDestroy() {
         clearIndexedNodes()
         if (instance === this) {
             instance = null
+            _isConnectedFlow.value = false
         }
         super.onDestroy()
     }
@@ -2530,10 +2548,15 @@ class DakshAccessibilityService : AccessibilityService() {
         var instance: DakshAccessibilityService? = null
             private set
 
+        private val _isConnectedFlow = MutableStateFlow(false)
+        val isConnectedFlow: StateFlow<Boolean> = _isConnectedFlow.asStateFlow()
+
         fun isEnabled(): Boolean = instance != null
 
+        fun isAccessibilityReallyBound(): Boolean =
+            instance != null && instance?.rootInActiveWindow != null
+
         fun isEnabledInSettings(context: Context): Boolean {
-            if (instance != null) return true
             return try {
                 val expected = ComponentName(context, DakshAccessibilityService::class.java)
                 val enabled = Settings.Secure.getString(
