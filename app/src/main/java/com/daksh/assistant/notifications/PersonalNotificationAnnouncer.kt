@@ -73,6 +73,18 @@ class PersonalNotificationAnnouncer(
                         return@launch
                     }
 
+                    // Case 0: Explicit per-contact Auto-Chat Mode ON (strictly OFF by default)
+                    val isAutoChatContact = (
+                        record.packageName == NotificationRadarStore.PKG_WHATSAPP ||
+                            record.packageName == NotificationRadarStore.PKG_WHATSAPP_BUSINESS
+                        ) &&
+                        NotificationPrefs.isAutoChatEnabledForContact(appContext, record.senderName) &&
+                        !NotificationReplyHelper.isAutomatedOrBusinessPromo(record.senderName, record.messageText)
+                    if (isAutoChatContact) {
+                        handleAutoAiReply(record)
+                        return@launch
+                    }
+
                     // Case 1: Only Auto-Reply is ON (Read Aloud & Ask by Voice both OFF)
                     if (!policy.readAloud && !policy.askByVoice && policy.autoReply) {
                         scheduleNoMicAutoReplyFallback(record)

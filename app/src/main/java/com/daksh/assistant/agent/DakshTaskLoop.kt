@@ -3211,10 +3211,27 @@ class DakshTaskLoop(
             ScreenHelper.computeScreenHash(afterPkg, liveService.dumpScreenElements())
         }
         if (actionSucceeded && afterSig == beforeSig && afterPkg == beforePkg && maxWaitMs > ScreenHelper.POST_ACTION_VERIFY_WAIT_MS) {
-            val remaining = (maxWaitMs - (System.currentTimeMillis() - startMs)).coerceIn(0L, 450L)
+            val remaining = (maxWaitMs - (System.currentTimeMillis() - startMs)).coerceIn(0L, 250L)
             if (remaining >= SCREEN_POLL_INTERVAL_MS) {
                 afterSig = waitForScreenChange(liveService, beforeSig, remaining)
                 afterPkg = DakshAccessibilityService.instance?.getForegroundPackage().orEmpty().ifBlank { afterPkg }
+            }
+        }
+        // If ACTION_CLICK did not change the screen within ~700ms, fall back to a real touch gesture tap at center bounds
+        if (decision.action == ACTION_CLICK && actionSucceeded && afterSig == beforeSig && afterPkg == beforePkg) {
+            val gestureTapped = runCatching { liveService.tapLastClickedNodeBoundsCenter() }.getOrDefault(false)
+            if (gestureTapped) {
+                delay(550L)
+                val retrySvc = DakshAccessibilityService.instance
+                if (retrySvc != null) {
+                    afterPkg = retrySvc.getForegroundPackage()
+                    afterSnap = retrySvc.extractStructuredSnapshot()
+                    afterSig = if (afterSnap.hasMeaningfulText) {
+                        afterSnap.stateHash
+                    } else {
+                        ScreenHelper.computeScreenHash(afterPkg, retrySvc.dumpScreenElements())
+                    }
+                }
             }
         }
         ActiveSessionContext.recordActionAttempt(
@@ -3563,13 +3580,13 @@ class DakshTaskLoop(
         private const val MAX_SAME_ACTION_FAILURES = 2
         private const val MAX_CONSECUTIVE_NO_CHANGE = 3
         private const val SCREEN_POLL_INTERVAL_MS = ScreenHelper.SCREEN_CHANGE_POLL_MS
-        private const val ADAPTIVE_CLICK_MAX_WAIT_MS = ScreenHelper.SCREEN_CHANGE_MAX_WAIT_MS
-        private const val ADAPTIVE_LAUNCH_MAX_WAIT_MS = 4500L
-        private const val MIN_API_SPACING_MS = 200L
-        private const val RETRY_WAIT_MS = 900L
-        private const val INITIAL_APP_SETTLE_MS = 350L
-        private const val CHROME_PAGE_LOAD_SETTLE_MS = 1250L
-        private const val STEP_UI_SETTLE_MS = 120L
+        private const val ADAPTIVE_CLICK_MAX_WAIT_MS = 700L
+        private const val ADAPTIVE_LAUNCH_MAX_WAIT_MS = 4000L
+        private const val MIN_API_SPACING_MS = 180L
+        private const val RETRY_WAIT_MS = 550L
+        private const val INITIAL_APP_SETTLE_MS = 300L
+        private const val CHROME_PAGE_LOAD_SETTLE_MS = 1000L
+        private const val STEP_UI_SETTLE_MS = 100L
         private const val USER_INPUT_TIMEOUT_MS = 300_000L
 
         @Volatile

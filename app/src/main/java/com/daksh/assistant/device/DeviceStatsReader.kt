@@ -375,7 +375,8 @@ object DeviceStatsReader {
             if (storageTriple != null) {
                 val (totalStorage, _, freeStorage) = storageTriple
                 if (ramPair != null) append(" और ")
-                append("$totalStorage GB स्टोरेज ($freeStorage GB खाली)")
+                val marketedStorage = snapToMarketingStorageTier(totalStorage.toDoubleOrNull() ?: 0.0)
+                append("$marketedStorage GB स्टोरेज (लगभग $totalStorage GB यूज़ेबल, $freeStorage GB खाली)")
             }
             append(" है।")
         }
@@ -746,7 +747,18 @@ object DeviceStatsReader {
         val triple = readStorageGbTriple()
             ?: return "$title, स्टोरेज जानकारी उपलब्ध नहीं है।"
         val (totalGb, usedGb, freeGb) = triple
-        return "फ़ोन में $freeGb GB स्टोरेज खाली है ($usedGb GB उपयोग में, कुल $totalGb GB में से)।"
+        val marketedTier = snapToMarketingStorageTier(totalGb.toDoubleOrNull() ?: 0.0)
+        return "फ़ोन का स्टोरेज $marketedTier GB (लगभग $totalGb GB यूज़ेबल, $freeGb GB खाली, $usedGb GB उपयोग में) है।"
+    }
+
+    private fun snapToMarketingStorageTier(usableGiB: Double): String {
+        val tiers = listOf(16, 32, 64, 128, 256, 512, 1024)
+        for (tier in tiers) {
+            if (usableGiB in (tier * 0.68)..(tier * 1.05)) {
+                return tier.toString()
+            }
+        }
+        return formatGbClean(usableGiB)
     }
 
     private fun readRamHindi(context: Context, title: String): String {

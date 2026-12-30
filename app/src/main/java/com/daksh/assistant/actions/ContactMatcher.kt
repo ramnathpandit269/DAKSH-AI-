@@ -140,6 +140,50 @@ object ContactMatcher {
     }
 
     /**
+     * Returns ALL matching contacts (deduplicated by last 10 digits) sorted best-first,
+     * enabling disambiguation when a spoken name matches multiple saved contacts.
+     */
+    fun findAllMatches(
+        context: Context,
+        rawQuery: String,
+        maxResults: Int = 5,
+        forceRefreshIfMiss: Boolean = true,
+    ): List<ContactMatchResult> {
+        if (!hasReadContactsPermission(context)) return emptyList()
+        val cleanedQuery = stripFillerWords(rawQuery)
+        if (cleanedQuery.isBlank()) return emptyList()
+
+        refreshCache(context, force = false)
+        var matches = allMatchesAgainstList(cachedContacts, rawQuery.trim(), cleanedQuery, maxResults)
+        if (matches.isEmpty() && forceRefreshIfMiss) {
+            refreshCache(context, force = true)
+            matches = allMatchesAgainstList(cachedContacts, rawQuery.trim(), cleanedQuery, maxResults)
+        }
+        return matches
+    }
+
+    /**
+     * Extracts a spoken/typed raw phone number (Latin or Devanagari digits, optional +country code,
+     * spaces or hyphens ignored), returning null when no >=7-digit phone number is present.
+     */
+    fun extractRawPhoneNumber(rawInput: String): String? {
+        if (rawInput.isBlank()) return null
+        val mapped = buildString(rawInput.length) {
+            for (ch in rawInput) {
+                when (ch) {
+                    in '०'..'९' -> append(('0'.code + (ch - '०')).toChar())
+                    else -> append(ch)
+                }
+            }
+        }
+        val match = Regex("""(?<!\d)(\+?\d[\d\s\-()]{5,18}\d)(?!\d)""").find(mapped) ?: return null
+        val hasPlus = match.value.trimStart().startsWith('+')
+        val digits = match.value.filter { it.isDigit() }
+        if (digits.length < 7 || digits.length > 15) return null
+        return if (hasPlus) "+$digits" else digits
+    }
+
+    /**
      * Removes noisy Hindi/Hinglish search fillers ("नाम से", "व्यक्ति को", "खोजो", "जी", "को", "भाई")
      * while preserving real contact words (like "प्रिंस ब्रो", "अंकुश राज", "पापा", "भैया", "मम्मी").
      */
@@ -333,6 +377,52 @@ object ContactMatcher {
         return bestResult
     }
 
+    private fun allMatchesAgainstList(
+        entries: List<ContactEntry>,
+        rawQuery: String,
+        cleanedQuery: String,
+        maxResults: Int,
+    ): List<ContactMatchResult> {
+        if (entries.isEmpty()) return emptyList()
+
+        val rawLower = rawQuery.lowercase()
+        val cleanedLower = cleanedQuery.lowercase()
+        val queryTokens = tokenizeCleaned(cleanedQuery).ifEmpty { tokenizeCleaned(rawQuery) }
+        val queryPhoneticTokens = queryTokens.map { toPhoneticKey(it) }.filter { it.isNotEmpty() }
+        val querySkeletonTokens = queryPhoneticTokens.map { toConsonantSkeleton(it) }.filter { it.isNotEmpty() }
+        if (queryPhoneticTokens.isEmpty()) return emptyList()
+
+        val queryNormFull = queryTokens.joinToString("")
+        val queryPhoneticFull = queryPhoneticTokens.joinToString("")
+
+        val bestByDigits = LinkedHashMap<String, ContactMatchResult>()
+        for (entry in entries) {
+            val score = scoreEntry(
+                entry = entry,
+                rawLower = rawLower,
+                cleanedLower = cleanedLower,
+                queryNormFull = queryNormFull,
+                queryPhoneticFull = queryPhoneticFull,
+                queryPhoneticTokens = queryPhoneticTokens,
+                querySkeletonTokens = querySkeletonTokens,
+            )
+            if (score >= MIN_MATCH_SCORE) {
+                val digitsKey = entry.number.filter { it.isDigit() }.takeLast(10).ifBlank { entry.displayName.lowercase() }
+                val existing = bestByDigits[digitsKey]
+                if (existing == null || score > existing.score) {
+                    bestByDigits[digitsKey] = ContactMatchResult(
+                        displayName = entry.displayName,
+                        number = entry.number,
+                        score = score,
+                    )
+                }
+            }
+        }
+        return bestByDigits.values
+            .sortedByDescending { it.score }
+            .take(maxResults.coerceIn(1, 10))
+    }
+
     private fun scoreEntry(
         entry: ContactEntry,
         rawLower: String,
@@ -446,12 +536,17 @@ object ContactMatcher {
         "अंकुश" to "ankush",
         "ब्रो" to "bro",
         "ब्रदर" to "brother",
+        "पापाजी" to "papa ji",
+        "पापा जी" to "papa ji",
         "पापा" to "papa",
+        "मम्मीजी" to "mummy ji",
         "मम्मी" to "mummy",
         "ममी" to "mummy",
         "मम्मा" to "mumma",
+        "भैयाजी" to "bhaiya ji",
         "भैया" to "bhaiya",
         "भईया" to "bhaiya",
+        "दीदीजी" to "didi ji",
         "दीदी" to "didi",
         "चाचा" to "chacha",
         "चाची" to "chachi",

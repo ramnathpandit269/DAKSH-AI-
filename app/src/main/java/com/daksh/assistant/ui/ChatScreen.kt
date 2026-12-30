@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -39,6 +40,7 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.rounded.AddComment
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DataUsage
 import androidx.compose.material.icons.rounded.DeleteSweep
@@ -60,7 +62,9 @@ import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -90,7 +94,9 @@ import com.daksh.assistant.data.db.ChatSession
 import com.daksh.assistant.device.DeviceStatsReader
 import com.daksh.assistant.memory.ChatHistoryEntry
 import com.daksh.assistant.memory.TaskMemoryStore
+import com.daksh.assistant.notifications.ActiveWhatsAppChatState
 import com.daksh.assistant.notifications.NotificationRadarService
+import com.daksh.assistant.notifications.WhatsAppChatCoordinator
 import com.daksh.assistant.scheduler.ScheduledActionManager
 import com.daksh.assistant.ui.theme.AmberWash
 import com.daksh.assistant.ui.theme.EmeraldBorder
@@ -145,6 +151,8 @@ fun ChatScreen(
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val listState = rememberLazyListState()
     val thinkingState by ThinkingStatusStore.state.collectAsStateWithLifecycle()
+    val waChatState by WhatsAppChatCoordinator.activeChat.collectAsStateWithLifecycle()
+    val waScope = rememberCoroutineScope()
     val accentColor = remember(activePersona.secondaryColorHex) {
         Color(activePersona.secondaryColorHex)
     }
@@ -474,6 +482,37 @@ fun ChatScreen(
                     buttonLabel = "अनुमति दें",
                     testTag = "grant_exact_alarm_button",
                     onClick = { ScheduledActionManager.openExactAlarmSettings(context) },
+                )
+            }
+
+            if (waChatState != null) {
+                WhatsAppSmartChatCard(
+                    state = waChatState!!,
+                    accentColor = EmeraldPrimary,
+                    onAskReply = {
+                        if (chatInput.isNotBlank()) {
+                            val msg = WhatsAppChatCoordinator.sendReplyOrFallbackToWhatsApp(context, chatInput)
+                            onChatInputChanged("")
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        } else {
+                            onChatMicClicked()
+                        }
+                    },
+                    onAiDraftReply = {
+                        waScope.launch {
+                            WhatsAppChatCoordinator.draftSmartAiReply(context)
+                        }
+                    },
+                    onDraftChanged = { WhatsAppChatCoordinator.updateDraftText(it) },
+                    onSendDraft = { text ->
+                        val msg = WhatsAppChatCoordinator.sendReplyOrFallbackToWhatsApp(context, text)
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    },
+                    onCancelDraft = { WhatsAppChatCoordinator.clearDraft() },
+                    onToggleAutoChat = { enabled ->
+                        WhatsAppChatCoordinator.toggleAutoChatForActive(context, enabled)
+                    },
+                    onDismiss = { WhatsAppChatCoordinator.dismiss() },
                 )
             }
 
@@ -975,27 +1014,6 @@ private fun LiveChatBubbleCard(
                     ),
                     color = accentColor,
                 )
-                if (modelBadgeLabel.isNotBlank()) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(accentColor.copy(alpha = 0.12f))
-                            .border(1.dp, accentColor.copy(alpha = 0.35f), RoundedCornerShape(6.dp))
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                            .testTag("chat_model_badge_${entry.id}"),
-                    ) {
-                        Text(
-                            text = modelBadgeLabel,
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontFamily = JetBrainsMonoFontFamily,
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            ),
-                            color = NeonMint,
-                            maxLines = 1,
-                        )
-                    }
-                }
                 if (timeLabel.isNotBlank()) {
                     Text(
                         text = timeLabel,
@@ -1022,35 +1040,63 @@ private fun LiveChatBubbleCard(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.End,
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                IconButton(
-                    onClick = onReplay,
-                    enabled = !isLive && entry.text.isNotBlank(),
-                    modifier = Modifier.testTag(if (isLive) "chat_speak_streaming" else "chat_speak_${entry.id}"),
-                ) {
-                    Icon(
-                        imageVector = if (isReplaying) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.VolumeUp,
-                        contentDescription = if (isReplaying) "Stop speaking" else "Speak message aloud",
-                        tint = when {
-                            isLive -> TextMuted.copy(alpha = 0.35f)
-                            isReplaying -> SignalDanger
-                            else -> accentColor.copy(alpha = 0.9f)
-                        },
-                        modifier = Modifier.size(19.dp),
-                    )
+                if (modelBadgeLabel.isNotBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(accentColor.copy(alpha = 0.12f))
+                            .border(1.dp, accentColor.copy(alpha = 0.35f), RoundedCornerShape(6.dp))
+                            .padding(horizontal = 7.dp, vertical = 2.dp)
+                            .testTag("chat_model_badge_${entry.id}"),
+                    ) {
+                        Text(
+                            text = modelBadgeLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            color = NeonMint,
+                            maxLines = 1,
+                        )
+                    }
+                } else {
+                    Spacer(modifier = Modifier.width(1.dp))
                 }
 
-                IconButton(
-                    onClick = onCopy,
-                    modifier = Modifier.testTag(if (isLive) "chat_copy_streaming" else "chat_copy_${entry.id}"),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.ContentCopy,
-                        contentDescription = stringResource(R.string.chat_copy_button),
-                        tint = accentColor.copy(alpha = 0.85f),
-                        modifier = Modifier.size(18.dp),
-                    )
+                    IconButton(
+                        onClick = onReplay,
+                        enabled = !isLive && entry.text.isNotBlank(),
+                        modifier = Modifier.testTag(if (isLive) "chat_speak_streaming" else "chat_speak_${entry.id}"),
+                    ) {
+                        Icon(
+                            imageVector = if (isReplaying) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.VolumeUp,
+                            contentDescription = if (isReplaying) "Stop speaking" else "Speak message aloud",
+                            tint = when {
+                                isLive -> TextMuted.copy(alpha = 0.35f)
+                                isReplaying -> SignalDanger
+                                else -> accentColor.copy(alpha = 0.9f)
+                            },
+                            modifier = Modifier.size(19.dp),
+                        )
+                    }
+
+                    IconButton(
+                        onClick = onCopy,
+                        modifier = Modifier.testTag(if (isLive) "chat_copy_streaming" else "chat_copy_${entry.id}"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = stringResource(R.string.chat_copy_button),
+                            tint = accentColor.copy(alpha = 0.85f),
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 }
             }
         }
@@ -1065,4 +1111,182 @@ private fun copyTextToClipboard(context: Context, text: String) {
         context.getString(R.string.chat_copied_toast),
         Toast.LENGTH_SHORT,
     ).show()
+}
+
+@Composable
+private fun WhatsAppSmartChatCard(
+    state: ActiveWhatsAppChatState,
+    accentColor: Color,
+    onAskReply: () -> Unit,
+    onAiDraftReply: () -> Unit,
+    onDraftChanged: (String) -> Unit,
+    onSendDraft: (String) -> Unit,
+    onCancelDraft: () -> Unit,
+    onToggleAutoChat: (Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(PanelSolid.copy(alpha = 0.94f))
+            .border(1.dp, accentColor.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+            .padding(12.dp)
+            .testTag("whatsapp_smart_chat_card"),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "WhatsApp • ${state.senderName}",
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontFamily = NotoSansDevanagariFontFamily,
+                    fontWeight = FontWeight.Bold,
+                ),
+                color = accentColor,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("whatsapp_smart_chat_dismiss"),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Dismiss WhatsApp quick reply",
+                    tint = TextMuted,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+
+        if (state.lastIncomingText.isNotBlank()) {
+            Text(
+                text = state.lastIncomingText,
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontFamily = NotoSansDevanagariFontFamily,
+                ),
+                color = TextPrimary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Button(
+                onClick = onAskReply,
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("whatsapp_ask_reply_btn"),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = PanelElevated,
+                    contentColor = TextPrimary,
+                ),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                Text(
+                    text = "पूछकर रिप्लाई करो",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = NotoSansDevanagariFontFamily,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Button(
+                onClick = onAiDraftReply,
+                enabled = !state.isDrafting,
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("whatsapp_ai_reply_btn"),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = accentColor.copy(alpha = 0.22f),
+                    contentColor = accentColor,
+                ),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                Text(
+                    text = if (state.isDrafting) "बना रहा हूँ..." else "समझकर रिप्लाई (AI)",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = NotoSansDevanagariFontFamily,
+                        fontWeight = FontWeight.Bold,
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        if (state.draftReplyText.isNotBlank()) {
+            OutlinedTextField(
+                value = state.draftReplyText,
+                onValueChange = onDraftChanged,
+                singleLine = false,
+                maxLines = 3,
+                textStyle = MaterialTheme.typography.bodySmall.copy(
+                    fontFamily = NotoSansDevanagariFontFamily,
+                    color = TextPrimary,
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("whatsapp_draft_input"),
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            ) {
+                TextButton(
+                    onClick = onCancelDraft,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Cancel", color = TextMuted)
+                }
+                Button(
+                    onClick = { onSendDraft(state.draftReplyText) },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("whatsapp_send_draft_btn"),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = accentColor,
+                        contentColor = VoidBlack,
+                    ),
+                ) {
+                    Text("Send", fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = if (state.statusNote.isNotBlank()) state.statusNote else "Auto-Chat Mode (${state.senderName})",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = NotoSansDevanagariFontFamily,
+                ),
+                color = TextSecondary,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Switch(
+                checked = state.autoChatEnabled,
+                onCheckedChange = onToggleAutoChat,
+                modifier = Modifier.testTag("whatsapp_auto_chat_switch"),
+            )
+        }
+    }
 }

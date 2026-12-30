@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -99,6 +100,7 @@ import com.daksh.assistant.ui.theme.TextSecondary
 import com.daksh.assistant.ui.theme.VoidBlack
 import com.daksh.assistant.voice.ElevenLabsSynthesisResult
 import com.daksh.assistant.voice.ElevenLabsVoiceClient
+import com.daksh.assistant.voice.ElevenLabsVoiceFetchResult
 import com.daksh.assistant.voice.GeminiSynthesisResult
 import com.daksh.assistant.voice.GeminiTtsClient
 import com.daksh.assistant.voice.GeminiVoicePreviewPlayer
@@ -136,6 +138,8 @@ internal fun VoiceProviderSettingsPanel(
     val elevenEnabled by ElevenLabsVoiceClient.enabledFlow.collectAsStateWithLifecycle()
     val elevenMaleVoiceId by ElevenLabsVoiceClient.maleVoiceIdFlow.collectAsStateWithLifecycle()
     val elevenFemaleVoiceId by ElevenLabsVoiceClient.femaleVoiceIdFlow.collectAsStateWithLifecycle()
+    val elevenLiveVoices by ElevenLabsVoiceClient.voicesFlow.collectAsStateWithLifecycle()
+    val hasFetchedLiveElevenVoices by ElevenLabsVoiceClient.hasFetchedLiveVoicesFlow.collectAsStateWithLifecycle()
 
     val geminiEnabled by GeminiTtsClient.nativeVoiceEnabledFlow.collectAsStateWithLifecycle()
     val expressiveModeEnabled by GeminiTtsClient.expressiveModeEnabledFlow.collectAsStateWithLifecycle()
@@ -179,9 +183,13 @@ internal fun VoiceProviderSettingsPanel(
     var playingPreviewKey by remember { mutableStateOf<String?>(null) }
     val previewPlayer = remember(context) { GeminiVoicePreviewPlayer(context) }
 
-    val catalogItems = remember(catalogProvider, genderFilter) {
+    var isFetchingElevenVoices by remember { mutableStateOf(false) }
+    var elevenFetchStatus by remember { mutableStateOf<String?>(null) }
+    var elevenFetchOk by remember { mutableStateOf<Boolean?>(null) }
+
+    val catalogItems = remember(catalogProvider, genderFilter, elevenLiveVoices) {
         val source = when (catalogProvider) {
-            VoiceCatalogProvider.ELEVENLABS -> ElevenLabsVoiceClient.AVAILABLE_VOICES.map {
+            VoiceCatalogProvider.ELEVENLABS -> elevenLiveVoices.map {
                 DisplayVoiceItem(it.voiceId, it.displayName, it.gender, it.styleNote, VoiceCatalogProvider.ELEVENLABS)
             }
             VoiceCatalogProvider.GEMINI -> GeminiTtsClient.AVAILABLE_VOICES.map {
@@ -203,6 +211,24 @@ internal fun VoiceProviderSettingsPanel(
             runCatching { ApiKeyManager.init(context.applicationContext) }
             runCatching { ElevenLabsVoiceClient.warmUpIo(context) }
             runCatching { GeminiTtsClient.warmUpIo(context) }
+        }
+    }
+
+    // Auto-fetch ALL account voices once when an active ElevenLabs key is enabled
+    LaunchedEffect(hasElevenReady, hasFetchedLiveElevenVoices) {
+        if (hasElevenReady && !hasFetchedLiveElevenVoices && !isFetchingElevenVoices) {
+            isFetchingElevenVoices = true
+            when (val res = ElevenLabsVoiceClient.fetchAccountVoices(context)) {
+                is ElevenLabsVoiceFetchResult.Success -> {
+                    elevenFetchOk = true
+                    elevenFetchStatus = "Loaded ${res.voices.size} voices from your ElevenLabs account."
+                }
+                is ElevenLabsVoiceFetchResult.Failure -> {
+                    elevenFetchOk = false
+                    elevenFetchStatus = res.detail
+                }
+            }
+            isFetchingElevenVoices = false
         }
     }
 
@@ -618,6 +644,82 @@ internal fun VoiceProviderSettingsPanel(
                     testTag = "voice_filter_all",
                     onClick = { genderFilter = VoiceGenderFilter.ALL },
                 )
+            }
+
+            if (catalogProvider == VoiceCatalogProvider.ELEVENLABS) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = if (hasFetchedLiveElevenVoices) {
+                            "${elevenLiveVoices.size} account voices loaded"
+                        } else {
+                            "${elevenLiveVoices.size} preset voices (tap Fetch for all)"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSecondary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = {
+                            if (isFetchingElevenVoices) return@OutlinedButton
+                            isFetchingElevenVoices = true
+                            elevenFetchStatus = null
+                            elevenFetchOk = null
+                            scope.launch {
+                                when (val res = ElevenLabsVoiceClient.fetchAccountVoices(context)) {
+                                    is ElevenLabsVoiceFetchResult.Success -> {
+                                        elevenFetchOk = true
+                                        elevenFetchStatus = "Loaded ${res.voices.size} voices from ElevenLabs."
+                                        Toast.makeText(context, "Loaded ${res.voices.size} voices!", Toast.LENGTH_SHORT).show()
+                                    }
+                                    is ElevenLabsVoiceFetchResult.Failure -> {
+                                        elevenFetchOk = false
+                                        elevenFetchStatus = res.detail
+                                        Toast.makeText(context, res.detail, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                                isFetchingElevenVoices = false
+                            }
+                        },
+                        enabled = !isFetchingElevenVoices,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("elevenlabs_fetch_voices_button"),
+                    ) {
+                        if (isFetchingElevenVoices) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = SignalEmerald,
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Fetching...", style = MaterialTheme.typography.labelSmall, color = SignalEmerald)
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Sync,
+                                contentDescription = "Fetch all ElevenLabs voices",
+                                tint = SignalEmerald,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Fetch All Voices", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold), color = SignalEmerald)
+                        }
+                    }
+                }
+                if (!elevenFetchStatus.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = elevenFetchStatus.orEmpty(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (elevenFetchOk == true) SignalEmerald else SignalDanger,
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.height(10.dp))

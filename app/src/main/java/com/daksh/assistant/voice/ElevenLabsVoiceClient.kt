@@ -17,6 +17,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -36,6 +37,11 @@ sealed interface ElevenLabsSynthesisResult {
     data class Failure(val httpCode: Int?, val detail: String) : ElevenLabsSynthesisResult
 }
 
+sealed interface ElevenLabsVoiceFetchResult {
+    data class Success(val voices: List<ElevenLabsVoiceOption>) : ElevenLabsVoiceFetchResult
+    data class Failure(val detail: String) : ElevenLabsVoiceFetchResult
+}
+
 /**
  * ElevenLabs TTS client with:
  * - Separate ON/OFF toggle (default OFF until user enables or adds keys)
@@ -52,6 +58,8 @@ object ElevenLabsVoiceClient {
     private const val KEY_MALE_VOICE_ID = "el_male_voice_id"
     private const val KEY_FEMALE_VOICE_ID = "el_female_voice_id"
     private const val KEY_MIGRATED_SINGLE_KEY = "el_migrated_single_key"
+    private const val KEY_CACHED_VOICES_JSON = "el_cached_voices_json"
+    private const val VOICES_ENDPOINT = "https://api.elevenlabs.io/v1/voices"
 
     private const val DEFAULT_MALE_VOICE_ID = "pNInz6obpgDQGcFmaJgB" // Adam
     private const val DEFAULT_FEMALE_VOICE_ID = "21m00Tcm4TlvDq8ikWAM" // Rachel
@@ -126,6 +134,12 @@ object ElevenLabsVoiceClient {
     private val _femaleVoiceIdFlow = MutableStateFlow(DEFAULT_FEMALE_VOICE_ID)
     val femaleVoiceIdFlow: StateFlow<String> = _femaleVoiceIdFlow.asStateFlow()
 
+    private val _voicesFlow = MutableStateFlow<List<ElevenLabsVoiceOption>>(AVAILABLE_VOICES)
+    val voicesFlow: StateFlow<List<ElevenLabsVoiceOption>> = _voicesFlow.asStateFlow()
+
+    private val _hasFetchedLiveVoicesFlow = MutableStateFlow(false)
+    val hasFetchedLiveVoicesFlow: StateFlow<Boolean> = _hasFetchedLiveVoicesFlow.asStateFlow()
+
     private val httpClient: OkHttpClient by lazy {
         SharedHttpClient.apiClient.newBuilder()
             .connectTimeout(CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
@@ -148,6 +162,14 @@ object ElevenLabsVoiceClient {
                 ?.trim().orEmpty().ifBlank { DEFAULT_MALE_VOICE_ID }
             cachedFemaleVoiceId = prefs.getString(KEY_FEMALE_VOICE_ID, DEFAULT_FEMALE_VOICE_ID)
                 ?.trim().orEmpty().ifBlank { DEFAULT_FEMALE_VOICE_ID }
+            val cachedJson = prefs.getString(KEY_CACHED_VOICES_JSON, null).orEmpty()
+            if (cachedJson.isNotBlank()) {
+                val restored = parseVoicesJsonArray(cachedJson)
+                if (restored.isNotEmpty()) {
+                    _voicesFlow.value = restored
+                    _hasFetchedLiveVoicesFlow.value = true
+                }
+            }
             _enabledFlow.value = cachedEnabled
             _maleVoiceIdFlow.value = cachedMaleVoiceId
             _femaleVoiceIdFlow.value = cachedFemaleVoiceId
@@ -226,7 +248,9 @@ object ElevenLabsVoiceClient {
     }
 
     fun getVoiceDisplayName(voiceId: String): String =
-        AVAILABLE_VOICES.firstOrNull { it.voiceId == voiceId }?.displayName ?: voiceId.take(10)
+        _voicesFlow.value.firstOrNull { it.voiceId == voiceId }?.displayName
+            ?: AVAILABLE_VOICES.firstOrNull { it.voiceId == voiceId }?.displayName
+            ?: voiceId.take(10)
 
     fun hasAnyEnabledKey(context: Context): Boolean {
         initPrefs(context.applicationContext)
@@ -237,6 +261,126 @@ object ElevenLabsVoiceClient {
         val appCtx = context.applicationContext
         initPrefs(appCtx)
         return cachedEnabled && ApiKeyManager.hasAnyEnabledKey(ApiProvider.ELEVENLABS)
+    }
+
+    /**
+     * Dynamically fetches ALL available voices from the user's ElevenLabs account
+     * via GET https://api.elevenlabs.io/v1/voices using enabled keys in round-robin order.
+     * Caches results locally and preserves Male/Female bookmarks untouched.
+     */
+    suspend fun fetchAccountVoices(context: Context): ElevenLabsVoiceFetchResult = withContext(Dispatchers.IO) {
+        val appCtx = context.applicationContext
+        initPrefs(appCtx)
+        if (!keyMigrated) {
+            warmUpIo(appCtx)
+        }
+        val keys: List<ApiKeyEntry> = ApiKeyManager.getRoundRobinWorkingKeys(ApiProvider.ELEVENLABS)
+        if (keys.isEmpty()) {
+            return@withContext ElevenLabsVoiceFetchResult.Failure("Add & enable an ElevenLabs API key first.")
+        }
+        var lastError = "Unable to fetch voices."
+        for (keyEntry in keys) {
+            try {
+                val request = Request.Builder()
+                    .url(VOICES_ENDPOINT)
+                    .get()
+                    .header("xi-api-key", keyEntry.keyValue.trim())
+                    .header("Accept", "application/json")
+                    .build()
+                httpClient.newCall(request).execute().use { resp ->
+                    val bodyStr = resp.body?.string().orEmpty()
+                    if (resp.isSuccessful && bodyStr.isNotBlank()) {
+                        val parsed = parseVoicesResponseObject(bodyStr)
+                        if (parsed.isNotEmpty()) {
+                            _voicesFlow.value = parsed
+                            _hasFetchedLiveVoicesFlow.value = true
+                            saveVoicesCache(appCtx, parsed)
+                            return@withContext ElevenLabsVoiceFetchResult.Success(parsed)
+                        }
+                        lastError = "No voices returned by ElevenLabs account."
+                    } else {
+                        lastError = "HTTP ${resp.code}: ${bodyStr.take(90).ifBlank { "Request failed" }}"
+                    }
+                }
+            } catch (e: IOException) {
+                lastError = e.message?.take(90) ?: "Network error while fetching voices"
+            } catch (e: Exception) {
+                lastError = e.message?.take(90) ?: "Voice list parsing failed"
+            }
+        }
+        ElevenLabsVoiceFetchResult.Failure(lastError)
+    }
+
+    private fun parseVoicesResponseObject(bodyStr: String): List<ElevenLabsVoiceOption> {
+        val root = runCatching { JSONObject(bodyStr) }.getOrNull() ?: return emptyList()
+        val arr = root.optJSONArray("voices") ?: return emptyList()
+        val out = ArrayList<ElevenLabsVoiceOption>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val voiceId = obj.optString("voice_id", "").trim()
+            val name = obj.optString("name", "").trim()
+            if (voiceId.isEmpty() || name.isEmpty()) continue
+            val labels = obj.optJSONObject("labels")
+            val rawGender = labels?.optString("gender", "").orEmpty().trim().lowercase()
+            val gender = when {
+                rawGender.contains("female") || rawGender == "f" || rawGender.contains("woman") -> PersonaVoiceGender.FEMALE
+                rawGender.contains("male") || rawGender == "m" || rawGender.contains("man") -> PersonaVoiceGender.MALE
+                else -> {
+                    val descLower = (obj.optString("description", "") + " " + name).lowercase()
+                    if (descLower.contains("female") || descLower.contains("woman") || descLower.contains("girl")) {
+                        PersonaVoiceGender.FEMALE
+                    } else {
+                        PersonaVoiceGender.MALE
+                    }
+                }
+            }
+            val descParts = listOfNotNull(
+                labels?.optString("accent", "")?.trim()?.takeIf { it.isNotEmpty() },
+                labels?.optString("description", "")?.trim()?.takeIf { it.isNotEmpty() },
+                labels?.optString("use_case", "")?.trim()?.takeIf { it.isNotEmpty() },
+                obj.optString("category", "").trim().takeIf { it.isNotEmpty() },
+            )
+            val styleNote = descParts.joinToString(" • ").take(72)
+                .ifBlank { if (gender == PersonaVoiceGender.FEMALE) "ElevenLabs Female voice" else "ElevenLabs Male voice" }
+            out.add(ElevenLabsVoiceOption(voiceId = voiceId, displayName = name, gender = gender, styleNote = styleNote))
+        }
+        return out.sortedWith(compareBy({ it.gender.name }, { it.displayName.lowercase() }))
+    }
+
+    private fun saveVoicesCache(context: Context, voices: List<ElevenLabsVoiceOption>) {
+        val arr = JSONArray()
+        voices.forEach { v ->
+            arr.put(
+                JSONObject()
+                    .put("voice_id", v.voiceId)
+                    .put("name", v.displayName)
+                    .put("gender", v.gender.name)
+                    .put("style_note", v.styleNote),
+            )
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_CACHED_VOICES_JSON, arr.toString())
+            .apply()
+    }
+
+    private fun parseVoicesJsonArray(jsonStr: String): List<ElevenLabsVoiceOption> {
+        val arr = runCatching { JSONArray(jsonStr) }.getOrNull() ?: return emptyList()
+        val out = ArrayList<ElevenLabsVoiceOption>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val id = obj.optString("voice_id", "").trim()
+            val name = obj.optString("name", "").trim()
+            if (id.isEmpty() || name.isEmpty()) continue
+            val gender = if (obj.optString("gender", "") == PersonaVoiceGender.FEMALE.name) {
+                PersonaVoiceGender.FEMALE
+            } else {
+                PersonaVoiceGender.MALE
+            }
+            val note = obj.optString("style_note", "").trim()
+            out.add(ElevenLabsVoiceOption(voiceId = id, displayName = name, gender = gender, styleNote = note))
+        }
+        return out
     }
 
     /**

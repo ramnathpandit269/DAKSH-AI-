@@ -146,6 +146,8 @@ class NotificationRadarService : NotificationListenerService() {
             mediaKind = parsed.mediaKind,
         )
 
+        WhatsAppChatCoordinator.onIncomingWhatsAppMessage(appCtx, record)
+
         ioScope.launch {
             NotificationRadarStore.upsertUnread(
                 context = appCtx,
@@ -417,6 +419,15 @@ class NotificationRadarService : NotificationListenerService() {
 
         fun removeListener(listener: PersonalMessageListener) {
             listeners.remove(listener)
+        }
+
+        fun hasActiveReplyForSender(
+            packageName: String,
+            senderName: String,
+        ): Boolean {
+            val senderKey = NotificationPrefs.normalizedSenderKey(packageName, senderName)
+            val target = activeRepliesBySender[senderKey] ?: return false
+            return !target.isExpired
         }
 
         /**

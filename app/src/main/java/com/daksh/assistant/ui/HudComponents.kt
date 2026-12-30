@@ -800,8 +800,45 @@ private fun parseTextAndTableSegments(rawText: String): List<ResponseSegment> {
     return segments
 }
 
+private fun cleanLatexToUnicode(input: String): String {
+    if (!input.contains('$') && !input.contains('\\') && !input.contains('^')) return input
+    var s = input
+        .replace("$$", "")
+        .replace("$", "")
+        .replace("\\theta", "θ")
+        .replace("\\alpha", "α")
+        .replace("\\beta", "β")
+        .replace("\\gamma", "γ")
+        .replace("\\pi", "π")
+        .replace("\\circ", "°")
+        .replace("^°", "°")
+        .replace("\\times", "×")
+        .replace("\\div", "÷")
+        .replace("\\pm", "±")
+        .replace("\\neq", "≠")
+        .replace("\\leq", "≤")
+        .replace("\\geq", "≥")
+        .replace("\\approx", "≈")
+        .replace("\\infty", "∞")
+        .replace("\\sqrt", "√")
+        .replace("\\sin", "sin")
+        .replace("\\cos", "cos")
+        .replace("\\tan", "tan")
+        .replace("\\cot", "cot")
+        .replace("\\sec", "sec")
+        .replace("\\csc", "csc")
+        .replace("^2", "²")
+        .replace("^3", "³")
+        .replace("^{2}", "²")
+        .replace("^{3}", "³")
+    s = Regex("""\\frac\{([^}]+)\}\{([^}]+)\}""").replace(s) { "${it.groupValues[1]}/${it.groupValues[2]}" }
+    s = Regex("""\\text\{([^}]+)\}""").replace(s) { it.groupValues[1] }
+    s = s.replace("\\left", "").replace("\\right", "").replace("\\,", " ")
+    return s
+}
+
 private fun parseInlineBold(text: String): AnnotatedString {
-    val strippedCode = text.replace("`", "")
+    val strippedCode = cleanLatexToUnicode(text.replace("`", ""))
     if (!strippedCode.contains("**")) {
         return AnnotatedString(strippedCode.replace("*", ""))
     }

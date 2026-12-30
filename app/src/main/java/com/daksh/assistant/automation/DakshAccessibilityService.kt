@@ -507,6 +507,20 @@ class DakshAccessibilityService : AccessibilityService() {
         return result == RESULT_CLICKED
     }
 
+    @Volatile
+    private var lastClickedNodeBounds: Rect? = null
+
+    fun tapLastClickedNodeBoundsCenter(): Boolean {
+        val rect = lastClickedNodeBounds ?: return false
+        if (rect.isEmpty || rect.width() < 8 || rect.height() < 8) return false
+        return try {
+            if (isCurrentScreenSensitive()) return false
+            dispatchTapGesture(rect.exactCenterX(), rect.exactCenterY(), durationMs = 60L)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     fun clickNodeSafe(index: Int): String {
         val node = indexedNodes[index] ?: return RESULT_NOT_FOUND
         return try {
@@ -522,21 +536,36 @@ class DakshAccessibilityService : AccessibilityService() {
                 return RESULT_BLOCKED_SENSITIVE
             }
 
-            // Try clicking the node directly, or walk up briefly to a clickable ancestor
+            // Record bounds center for post-action 700ms dispatchGesture fallback
+            val nodeRect = Rect()
+            node.getBoundsInScreen(nodeRect)
+            if (!nodeRect.isEmpty && nodeRect.width() >= 8 && nodeRect.height() >= 8) {
+                lastClickedNodeBounds = Rect(nodeRect)
+            }
+
+            // Walk up parent hierarchy to find the nearest isClickable == true container
             var candidate: AccessibilityNodeInfo? = node
+            var nearestClickable: AccessibilityNodeInfo? = null
             var depth = 0
-            while (candidate != null && depth <= 3) {
+            while (candidate != null && depth <= 6) {
                 if (isSensitiveNode(candidate)) {
                     lastClickStatus = RESULT_BLOCKED_SENSITIVE
                     return RESULT_BLOCKED_SENSITIVE
                 }
                 if (candidate.isClickable) {
+                    if (nearestClickable == null) {
+                        nearestClickable = candidate
+                        val cRect = Rect()
+                        candidate.getBoundsInScreen(cRect)
+                        if (!cRect.isEmpty && cRect.width() >= 8 && cRect.height() >= 8) {
+                            lastClickedNodeBounds = Rect(cRect)
+                        }
+                    }
                     val ok = candidate.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                     if (ok) {
                         lastClickStatus = RESULT_CLICKED
                         return RESULT_CLICKED
                     }
-                    break
                 }
                 candidate = candidate.parent
                 depth += 1
@@ -547,8 +576,8 @@ class DakshAccessibilityService : AccessibilityService() {
                 lastClickStatus = RESULT_CLICKED
                 return RESULT_CLICKED
             }
-            // Gesture tap fallback for custom/WebView buttons that ignore ACTION_CLICK
-            val gestureOk = tapNodeBoundsCenter(node)
+            // Real touch gesture tap fallback at center (x, y) bounds for custom/WebView/Meesho/WhatsApp cards
+            val gestureOk = tapNodeBoundsCenter(nearestClickable ?: node)
             val status = if (gestureOk) RESULT_CLICKED else RESULT_FAILED
             lastClickStatus = status
             status
@@ -1364,21 +1393,36 @@ class DakshAccessibilityService : AccessibilityService() {
             if (isCurrentScreenSensitive()) return RESULT_BLOCKED_SENSITIVE
             if (!node.refresh()) return RESULT_NOT_FOUND
             if (isSensitiveNode(node)) return RESULT_BLOCKED_SENSITIVE
+
+            val nodeRect = Rect()
+            node.getBoundsInScreen(nodeRect)
+            if (!nodeRect.isEmpty && nodeRect.width() >= 8 && nodeRect.height() >= 8) {
+                lastClickedNodeBounds = Rect(nodeRect)
+            }
+
             var candidate: AccessibilityNodeInfo? = node
+            var nearestClickable: AccessibilityNodeInfo? = null
             var depth = 0
-            while (candidate != null && depth <= 3) {
+            while (candidate != null && depth <= 6) {
                 if (isSensitiveNode(candidate)) return RESULT_BLOCKED_SENSITIVE
                 if (candidate.isClickable) {
+                    if (nearestClickable == null) {
+                        nearestClickable = candidate
+                        val cRect = Rect()
+                        candidate.getBoundsInScreen(cRect)
+                        if (!cRect.isEmpty && cRect.width() >= 8 && cRect.height() >= 8) {
+                            lastClickedNodeBounds = Rect(cRect)
+                        }
+                    }
                     val ok = candidate.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                     if (ok) return RESULT_CLICKED
-                    break
                 }
                 candidate = candidate.parent
                 depth += 1
             }
             val fallback = node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             if (fallback) return RESULT_CLICKED
-            if (tapNodeBoundsCenter(node)) RESULT_CLICKED else RESULT_FAILED
+            if (tapNodeBoundsCenter(nearestClickable ?: node)) RESULT_CLICKED else RESULT_FAILED
         } catch (_: Exception) {
             RESULT_FAILED
         }

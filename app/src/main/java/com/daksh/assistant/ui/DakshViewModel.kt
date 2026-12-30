@@ -51,6 +51,7 @@ import com.daksh.assistant.memory.WorkflowMemoryStore
 import com.daksh.assistant.notifications.NotificationRadarService
 import com.daksh.assistant.notifications.NotificationRadarStore
 import com.daksh.assistant.notifications.PersonalNotificationAnnouncer
+import com.daksh.assistant.notifications.WhatsAppChatCoordinator
 import com.daksh.assistant.scheduler.ScheduledAction
 import com.daksh.assistant.scheduler.ScheduledActionManager
 import com.daksh.assistant.scheduler.ScheduledActionStore
@@ -2687,6 +2688,22 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             awaitingPhotoPromptSinceMs = System.currentTimeMillis()
             finishSimpleViewModelReply(
                 action = DakshAction(PhotoPromptFlow.QUESTIONS_HI, "photo_prompt_questions", "", false),
+                speakResponses = speakResponses,
+                fromLiveLoop = fromLiveLoop,
+                handOffToFloatingBubble = false,
+            )
+            return
+        }
+        val waChatContact = if (!awaitingFresh && prompt.isNotEmpty()) {
+            WhatsAppChatCoordinator.parseWhatsAppChatModeContact(prompt)
+        } else {
+            null
+        }
+        if (waChatContact != null) {
+            if (taskLoop.isRunning()) taskLoop.stopTask()
+            val statusMsg = WhatsAppChatCoordinator.startChatModeWithContact(getApplication<Application>(), waChatContact)
+            finishSimpleViewModelReply(
+                action = DakshAction(statusMsg, "whatsapp_chat_mode", waChatContact, false),
                 speakResponses = speakResponses,
                 fromLiveLoop = fromLiveLoop,
                 handOffToFloatingBubble = false,

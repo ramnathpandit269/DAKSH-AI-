@@ -163,15 +163,19 @@ object NotificationReplyHelper {
             PersonalMediaKind.GIF -> "GIF भेजा है"
             PersonalMediaKind.TEXT -> null
         }
-        val suffix = if (askForReply) " क्या जवाब दूँ?" else ""
+        val suffix = if (askForReply) {
+            " क्या मैं आपसे पूछकर रिप्लाई करूँ, या खुद समझकर ड्राफ्ट बनाऊँ?"
+        } else {
+            ""
+        }
 
         if (mediaPhrase != null) {
             val caption = extractCaptionIfAny(normalizedBody)
             return if (caption.isNullOrBlank()) {
-                "$userTitle, $sender ने ${record.appLabel} पर $mediaPhrase।$suffix"
+                "$sender ने ${record.appLabel} पर $mediaPhrase।$suffix"
             } else {
                 val shortCap = if (caption.length > 120) caption.take(120).trimEnd() + "…" else caption
-                "$userTitle, $sender ने ${record.appLabel} पर $mediaPhrase — $shortCap।$suffix"
+                "$sender ने ${record.appLabel} पर $mediaPhrase: '$shortCap'।$suffix"
             }
         }
 
@@ -180,7 +184,7 @@ object NotificationReplyHelper {
         } else {
             normalizedBody
         }
-        return "$userTitle, $sender का ${record.appLabel} मैसेज आया है — $shortText।$suffix"
+        return "$sender का ${record.appLabel} मैसेज आया है: '$shortText'।$suffix"
     }
 
     private fun extractCaptionIfAny(body: String): String? {

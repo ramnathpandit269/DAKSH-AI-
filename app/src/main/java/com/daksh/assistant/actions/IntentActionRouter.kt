@@ -721,10 +721,12 @@ object IntentActionRouter {
                 "$title, कॉल करने के लिए नंबर या नाम नहीं मिला।"
             }
         }
-        val normalizedDigits = target.replace(Regex("[\\s\\-()]"), "")
-        val isPhoneNumber = normalizedDigits.matches(Regex("^\\+?\\d{3,}$"))
-        val phoneNumber = if (isPhoneNumber) {
-            normalizedDigits
+        val rawExtractedNumber = ContactMatcher.extractRawPhoneNumber(target)
+        val displayLabel: String
+        val phoneNumber: String
+        if (rawExtractedNumber != null) {
+            phoneNumber = rawExtractedNumber
+            displayLabel = rawExtractedNumber
         } else {
             val hasContactsPerm = ContextCompat.checkSelfPermission(
                 context,
@@ -733,8 +735,18 @@ object IntentActionRouter {
             if (!hasContactsPerm) {
                 return "$title, कॉन्टैक्ट खोजने के लिए READ_CONTACTS अनुमति चालू करें।"
             }
-            lookupContactPhoneNumber(context, target)
-                ?: return "$title, \"$target\" नाम का कोई नंबर कॉन्टैक्ट्स में नहीं मिला।"
+            val matches = ContactMatcher.findAllMatches(context, target, maxResults = 4)
+            if (matches.isEmpty()) {
+                return "$title, \"$target\" नाम का कोई नंबर कॉन्टैक्ट्स में नहीं मिला।"
+            }
+            val top = matches.first()
+            val closeAlternatives = matches.filter { it.score >= top.score - 0.08f && it.score >= 0.78f }
+            if (closeAlternatives.size > 1 && top.score < 0.99f) {
+                val options = closeAlternatives.take(3).joinToString(", ") { it.displayName }
+                return "$title, कई मिलते-जुलते कॉन्टैक्ट मिले हैं: $options — कृपया बताएं किस पर कॉल लगाऊँ?"
+            }
+            phoneNumber = top.number
+            displayLabel = top.displayName
         }
 
         val telUri = Uri.parse("tel:${Uri.encode(phoneNumber)}")
@@ -752,17 +764,20 @@ object IntentActionRouter {
             if (tryStartActivity(context, callIntent)) {
                 return dynamicSay.ifBlank {
                     if (preferVideo) {
-                        "जी $title, डायरेक्ट डायलर से $target को वीडियो कॉल लगा रहा हूँ।"
+                        "$displayLabel को वीडियो कॉल लगा रहा हूँ।"
                     } else {
-                        "जी $title, डायरेक्ट डायलर से $target को कॉल लगा रहा हूँ।"
+                        "$displayLabel को कॉल लगा रहा हूँ।"
                     }
                 }
             }
         }
-        return if (!hasCallPerm) {
-            "$title, सीधे कॉल करने के लिए Settings से Phone Call (CALL_PHONE) अनुमति चालू करें।"
+        val dialIntent = Intent(Intent.ACTION_DIAL, telUri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return if (tryStartActivity(context, dialIntent)) {
+            "$displayLabel का नंबर डायलर में खोल दिया है।"
         } else {
-            "$title, $target को सीधे कॉल शुरू नहीं हो सकी। कृपया SIM या कॉल अनुमति जांचें।"
+            "$title, $displayLabel को कॉल शुरू नहीं हो सकी। कृपया SIM या CALL_PHONE अनुमति जांचें।"
         }
     }
 
@@ -871,6 +886,54 @@ object IntentActionRouter {
                 openedPlayStoreSearch = false,
                 blockedSensitive = true,
                 targetName = cleaned,
+            )
+        }
+
+        val normCleaned = LocalCommandParser.normalizeName(LocalCommandParser.normalizeHindiSttTypos(cleaned))
+        val isAiStudioRequest = normCleaned == "aistudio" ||
+            normCleaned == "googleaistudio" ||
+            (cleaned.contains("ai studio", ignoreCase = true)) ||
+            (cleaned.contains("एआई स्टूडियो"))
+        if (isAiStudioRequest) {
+            val aiStudioApp = findInstalledApp(context.packageManager, cleaned)
+                ?.takeUnless {
+                    it.packageName.equals("com.google.android.apps.youtube.creator", ignoreCase = true) ||
+                        it.label.contains("yt studio", ignoreCase = true) ||
+                        it.label.contains("youtube studio", ignoreCase = true)
+                }
+            if (aiStudioApp != null) {
+                val launch = context.packageManager.getLaunchIntentForPackage(aiStudioApp.packageName)?.apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                if (launch != null && tryStartActivity(context, launch)) {
+                    return AppLaunchResult(
+                        reply = "${aiStudioApp.label} खोल रहा हूँ $title...",
+                        openedInstalledApp = true,
+                        openedPlayStoreSearch = false,
+                        blockedSensitive = false,
+                        targetName = aiStudioApp.label,
+                        packageName = aiStudioApp.packageName,
+                    )
+                }
+            }
+            val urlIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com")).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                setPackage("com.android.chrome")
+            }
+            val openedChrome = tryStartActivity(context, urlIntent)
+            if (!openedChrome) {
+                val genericIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com")).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                tryStartActivity(context, genericIntent)
+            }
+            return AppLaunchResult(
+                reply = "Google AI Studio (aistudio.google.com) Chrome में खोल रहा हूँ।",
+                openedInstalledApp = false,
+                openedPlayStoreSearch = false,
+                blockedSensitive = false,
+                targetName = "Google AI Studio",
+                packageName = if (openedChrome) "com.android.chrome" else "",
             )
         }
 
@@ -1064,13 +1127,24 @@ object IntentActionRouter {
             )
         }
 
+        val isAiStudioQuery = targetNorm == "aistudio" || targetNorm == "googleaistudio" || targetNorm.contains("aistudio")
+        val candidateApps = if (isAiStudioQuery) {
+            installedApps.filterNot {
+                it.packageName.equals("com.google.android.apps.youtube.creator", ignoreCase = true) ||
+                    it.labelNorm.contains("ytstudio") ||
+                    it.labelNorm.contains("youtubestudio")
+            }
+        } else {
+            installedApps
+        }
+
         // 1. Exact match on normalized app label or package tail
-        installedApps.firstOrNull {
+        candidateApps.firstOrNull {
             it.labelNorm == targetNorm || it.pkgTailNorm == targetNorm
         }?.let { return it }
 
         // 2. Contains match
-        installedApps.firstOrNull {
+        candidateApps.firstOrNull {
             (it.labelNorm.isNotEmpty() && (it.labelNorm.contains(targetNorm) || targetNorm.contains(it.labelNorm))) ||
                 (it.pkgTailNorm.length >= 3 && it.pkgTailNorm.contains(targetNorm))
         }?.let { return it }
@@ -1078,7 +1152,7 @@ object IntentActionRouter {
         // 3. Fuzzy prefix match (min 3 characters)
         if (targetNorm.length >= 3) {
             val prefix3 = targetNorm.take(3)
-            installedApps.firstOrNull {
+            candidateApps.firstOrNull {
                 it.labelNorm.startsWith(prefix3) || it.pkgTailNorm.startsWith(prefix3)
             }?.let { return it }
         }
@@ -1086,7 +1160,7 @@ object IntentActionRouter {
         // 4. Offline edit-distance fuzzy match for slight STT typos
         if (targetNorm.length >= 4) {
             val maxDist = if (targetNorm.length >= 7) 2 else 1
-            installedApps
+            candidateApps
                 .mapNotNull { app ->
                     val labelDist = if (app.labelNorm.length >= 3) {
                         LocalCommandParser.levenshteinDistance(targetNorm, app.labelNorm)
@@ -2472,11 +2546,12 @@ object IntentActionRouter {
             return "$title, कॉल करने के लिए नंबर या नाम नहीं मिला।"
         }
 
-        val normalizedDigits = rawTarget.replace(Regex("[\\s\\-()]"), "")
-        val isPhoneNumber = normalizedDigits.matches(Regex("^\\+?\\d{3,}$"))
-
-        val phoneNumber = if (isPhoneNumber) {
-            normalizedDigits
+        val rawExtractedNumber = ContactMatcher.extractRawPhoneNumber(rawTarget)
+        val displayLabel: String
+        val phoneNumber: String
+        if (rawExtractedNumber != null) {
+            phoneNumber = rawExtractedNumber
+            displayLabel = rawExtractedNumber
         } else {
             val hasContactsPerm = ContextCompat.checkSelfPermission(
                 context,
@@ -2485,8 +2560,18 @@ object IntentActionRouter {
             if (!hasContactsPerm) {
                 return "$title, कॉन्टैक्ट खोजने के लिए READ_CONTACTS अनुमति चालू करें।"
             }
-            lookupContactPhoneNumber(context, rawTarget)
-                ?: return "$title, \"$rawTarget\" नाम का कोई नंबर कॉन्टैक्ट्स में नहीं मिला।"
+            val matches = ContactMatcher.findAllMatches(context, rawTarget, maxResults = 4)
+            if (matches.isEmpty()) {
+                return "$title, \"$rawTarget\" नाम का कोई नंबर कॉन्टैक्ट्स में नहीं मिला।"
+            }
+            val top = matches.first()
+            val closeAlternatives = matches.filter { it.score >= top.score - 0.08f && it.score >= 0.78f }
+            if (closeAlternatives.size > 1 && top.score < 0.99f) {
+                val options = closeAlternatives.take(3).joinToString(", ") { it.displayName }
+                return "$title, कई मिलते-जुलते कॉन्टैक्ट मिले हैं: $options — कृपया बताएं किस पर कॉल करूँ?"
+            }
+            phoneNumber = top.number
+            displayLabel = top.displayName
         }
 
         val telUri = Uri.parse("tel:${Uri.encode(phoneNumber)}")
@@ -2500,13 +2585,16 @@ object IntentActionRouter {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             if (tryStartActivity(context, callIntent)) {
-                return defaultReply.ifBlank { "जी $title, $rawTarget को कॉल लगा रहा हूँ।" }
+                return defaultReply.ifBlank { "$displayLabel को कॉल लगा रहा हूँ।" }
             }
         }
-        return if (!hasCallPerm) {
-            "$title, सीधे कॉल करने के लिए Settings से Phone Call (CALL_PHONE) अनुमति चालू करें।"
+        val dialIntent = Intent(Intent.ACTION_DIAL, telUri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return if (tryStartActivity(context, dialIntent)) {
+            "$displayLabel का नंबर डायलर में खोल दिया है।"
         } else {
-            "$title, $rawTarget को सीधे कॉल शुरू नहीं हो सकी। कृपया SIM या कॉल अनुमति जांचें।"
+            "$title, $displayLabel को कॉल शुरू नहीं हो सकी। कृपया SIM या CALL_PHONE अनुमति जांचें।"
         }
     }
 

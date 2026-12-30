@@ -374,4 +374,42 @@ object NotificationPrefs {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit().putString(KEY_AUTO_REPLY_COOLDOWNS_JSON, obj.toString()).apply()
     }
+
+    private const val KEY_AUTO_CHAT_CONTACTS_SET = "whatsappAutoChatContactsSet"
+    private val _autoChatContactsFlow = MutableStateFlow<Set<String>>(emptySet())
+    val autoChatContactsFlow: StateFlow<Set<String>> = _autoChatContactsFlow.asStateFlow()
+    @Volatile
+    private var autoChatLoaded = false
+
+    private fun ensureAutoChatLoaded(context: Context) {
+        if (autoChatLoaded) return
+        synchronized(this) {
+            if (autoChatLoaded) return
+            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val saved = prefs.getStringSet(KEY_AUTO_CHAT_CONTACTS_SET, emptySet()).orEmpty().toSet()
+            _autoChatContactsFlow.value = saved
+            autoChatLoaded = true
+        }
+    }
+
+    fun isAutoChatEnabledForContact(context: Context, senderName: String): Boolean {
+        val norm = senderName.trim().lowercase()
+        if (norm.isEmpty()) return false
+        ensureAutoChatLoaded(context)
+        return _autoChatContactsFlow.value.contains(norm)
+    }
+
+    fun setAutoChatForContact(context: Context, senderName: String, enabled: Boolean) {
+        val norm = senderName.trim().lowercase()
+        if (norm.isEmpty()) return
+        ensureAutoChatLoaded(context)
+        val updated = _autoChatContactsFlow.value.toMutableSet().apply {
+            if (enabled) add(norm) else remove(norm)
+        }.toSet()
+        _autoChatContactsFlow.value = updated
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putStringSet(KEY_AUTO_CHAT_CONTACTS_SET, updated)
+            .apply()
+    }
 }

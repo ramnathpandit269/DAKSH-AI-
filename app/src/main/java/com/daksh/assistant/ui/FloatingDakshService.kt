@@ -66,9 +66,11 @@ import com.daksh.assistant.media.ReferencePhotoManager
 import com.daksh.assistant.memory.AutoMemoryManager
 import com.daksh.assistant.memory.TaskMemoryStore
 import com.daksh.assistant.memory.WorkflowMemoryStore
+import com.daksh.assistant.notifications.ActiveWhatsAppChatState
 import com.daksh.assistant.notifications.NotificationRadarService
 import com.daksh.assistant.notifications.NotificationRadarStore
 import com.daksh.assistant.notifications.PersonalNotificationAnnouncer
+import com.daksh.assistant.notifications.WhatsAppChatCoordinator
 import com.daksh.assistant.scheduler.ScheduledActionManager
 import com.daksh.assistant.skills.SkillRegistry
 import com.daksh.assistant.system.KeepAwakeController
@@ -122,6 +124,8 @@ class FloatingDakshService : Service() {
     private var statusPillLabelView: TextView? = null
     private var statusPillParams: WindowManager.LayoutParams? = null
     private var isStatusPillAttached = false
+    private var waOverlayCardView: LinearLayout? = null
+    private var isWaOverlayAttached = false
     private var lastPillBubbleX = Int.MIN_VALUE
     private var lastPillBubbleY = Int.MIN_VALUE
     @Volatile
@@ -272,6 +276,7 @@ class FloatingDakshService : Service() {
         observeVisionResults()
         observeEdgeGlowSignals()
         observeStatusPillSignals()
+        observeWhatsAppChatOverlay()
         observePersonaChanges()
         _isRunning.value = true
     }
@@ -588,6 +593,238 @@ class FloatingDakshService : Service() {
                     syncStatusPillWithBubble()
                 }
             }
+        }
+    }
+
+    private fun observeWhatsAppChatOverlay() {
+        serviceScope.launch {
+            WhatsAppChatCoordinator.activeChat.collect { state ->
+                mainHandler.post {
+                    syncWhatsAppOverlayCard(state)
+                }
+            }
+        }
+    }
+
+    private fun syncWhatsAppOverlayCard(state: ActiveWhatsAppChatState?) {
+        if (state == null || isHiddenForSettings || isTemporarilyHidden || !canDrawOverlay(this)) {
+            detachWhatsAppOverlayOnMain()
+            return
+        }
+        detachWhatsAppOverlayOnMain()
+        val card = buildWhatsAppOverlayCard(state)
+        val params = WindowManager.LayoutParams(
+            (getScreenWidthPx() * 0.92f).toInt().coerceAtMost(dp(360)),
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = dp(48)
+        }
+        try {
+            windowManager.addView(card, params)
+            waOverlayCardView = card
+            isWaOverlayAttached = true
+        } catch (_: Exception) {
+            waOverlayCardView = null
+            isWaOverlayAttached = false
+        }
+    }
+
+    private fun detachWhatsAppOverlayOnMain() {
+        if (!isWaOverlayAttached && waOverlayCardView?.parent == null) {
+            waOverlayCardView = null
+            isWaOverlayAttached = false
+            return
+        }
+        try {
+            waOverlayCardView?.let { if (it.parent != null) windowManager.removeView(it) }
+        } catch (_: Exception) {
+            // Ignore detach error.
+        } finally {
+            waOverlayCardView = null
+            isWaOverlayAttached = false
+        }
+    }
+
+    private fun buildWhatsAppOverlayCard(state: ActiveWhatsAppChatState): LinearLayout {
+        val accent = COLOR_EMERALD
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            elevation = dp(10).toFloat()
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(14).toFloat()
+                setColor(Color.parseColor("#F2071422"))
+                setStroke(dp(1), accent and 0x00FFFFFF or 0xAA000000.toInt())
+            }
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val title = TextView(this).apply {
+            text = "WhatsApp • ${state.senderName}"
+            setTextColor(accent)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val closeBtn = TextView(this).apply {
+            text = "✕"
+            setTextColor(Color.parseColor("#9EB5C8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            gravity = Gravity.CENTER
+            minWidth = dp(48)
+            minHeight = dp(40)
+            setOnClickListener { WhatsAppChatCoordinator.dismiss() }
+        }
+        header.addView(title)
+        header.addView(closeBtn)
+        root.addView(header)
+
+        if (state.lastIncomingText.isNotBlank()) {
+            root.addView(
+                TextView(this).apply {
+                    text = state.lastIncomingText
+                    setTextColor(Color.parseColor("#ECFAFF"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, dp(2), 0, dp(6))
+                },
+            )
+        }
+
+        if (state.draftReplyText.isNotBlank()) {
+            root.addView(
+                TextView(this).apply {
+                    text = "AI ड्राफ्ट: ${state.draftReplyText}"
+                    setTextColor(Color.parseColor("#C7FFEA"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    maxLines = 3
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, dp(2), 0, dp(6))
+                },
+            )
+            val draftRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            draftRow.addView(
+                makeOverlayActionPill("Cancel", Color.parseColor("#1B2838"), Color.parseColor("#D5E3EE")) {
+                    WhatsAppChatCoordinator.clearDraft()
+                },
+                LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(6) },
+            )
+            draftRow.addView(
+                makeOverlayActionPill("Send", accent, Color.parseColor("#04110D")) {
+                    val result = WhatsAppChatCoordinator.sendReplyOrFallbackToWhatsApp(
+                        this@FloatingDakshService,
+                        state.draftReplyText,
+                    )
+                    logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, result)
+                    voiceEngine.speakFinal(result) {
+                        WhatsAppChatCoordinator.dismiss()
+                    }
+                },
+                LinearLayout.LayoutParams(0, dp(42), 1f),
+            )
+            root.addView(draftRow)
+        } else {
+            val btnRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            btnRow.addView(
+                makeOverlayActionPill("पूछकर रिप्लाई करो", Color.parseColor("#13283A"), Color.parseColor("#ECFAFF")) {
+                    listenForWhatsAppQuickReply(state.senderName)
+                },
+                LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(6) },
+            )
+            btnRow.addView(
+                makeOverlayActionPill(
+                    if (state.isDrafting) "बना रहा हूँ..." else "समझकर रिप्लाई (AI)",
+                    Color.parseColor("#103B2E"),
+                    Color.parseColor("#8CF7CC"),
+                ) {
+                    if (!state.isDrafting) {
+                        serviceScope.launch {
+                            val drafted = WhatsAppChatCoordinator.draftSmartAiReply(this@FloatingDakshService)
+                            if (drafted != null && state.autoChatEnabled) {
+                                val msg = WhatsAppChatCoordinator.sendReplyOrFallbackToWhatsApp(
+                                    this@FloatingDakshService,
+                                    drafted,
+                                )
+                                logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, msg)
+                            }
+                        }
+                    }
+                },
+                LinearLayout.LayoutParams(0, dp(42), 1f),
+            )
+            root.addView(btnRow)
+        }
+        return root
+    }
+
+    private fun makeOverlayActionPill(
+        label: String,
+        bgColor: Int,
+        fgColor: Int,
+        onClick: () -> Unit,
+    ): TextView = TextView(this).apply {
+        text = label
+        setTextColor(fgColor)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+        gravity = Gravity.CENTER
+        setSingleLine(true)
+        ellipsize = TextUtils.TruncateAt.END
+        setPadding(dp(8), dp(6), dp(8), dp(6))
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(10).toFloat()
+            setColor(bgColor)
+            setStroke(dp(1), fgColor and 0x00FFFFFF or 0x55000000.toInt())
+        }
+        setOnClickListener { onClick() }
+    }
+
+    private fun listenForWhatsAppQuickReply(senderName: String) {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            voiceEngine.speakFinal("माइक की अनुमति दें ताकि मैं $senderName को रिप्लाई सुन सकूँ।") {}
+            return
+        }
+        voiceEngine.stopAll()
+        showEdgeGlow()
+        voiceEngine.speakFinal("$senderName को क्या भेजना है? बोलिए।") {
+            voiceEngine.startListening(
+                onTranscript = { reply ->
+                    voiceEngine.stopListening()
+                    val cleaned = reply.trim()
+                    if (cleaned.isNotEmpty()) {
+                        val msg = WhatsAppChatCoordinator.sendReplyOrFallbackToWhatsApp(
+                            this@FloatingDakshService,
+                            cleaned,
+                        )
+                        logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, msg)
+                        voiceEngine.speakFinal(msg) {
+                            hideEdgeGlow()
+                        }
+                    } else {
+                        hideEdgeGlow()
+                    }
+                },
+                onError = {
+                    voiceEngine.stopListening()
+                    hideEdgeGlow()
+                },
+                onAmplitude = { amp ->
+                    if (isEdgeGlowAttached) edgeGlowView?.setAmplitude(amp)
+                },
+            )
         }
     }
 
@@ -1345,6 +1582,24 @@ class FloatingDakshService : Service() {
 
                 if (transcript.isNotBlank() && GeminiBrainClient.isReferencePhotoPrompt(transcript)) {
                     handleOverlayReferencePhotoPrompt(transcript)
+                    return@startListening
+                }
+
+                val waChatContact = if (transcript.isNotBlank()) {
+                    WhatsAppChatCoordinator.parseWhatsAppChatModeContact(transcript)
+                } else {
+                    null
+                }
+                if (waChatContact != null) {
+                    val statusMsg = WhatsAppChatCoordinator.startChatModeWithContact(
+                        this@FloatingDakshService,
+                        waChatContact,
+                    )
+                    logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, statusMsg)
+                    mainHandler.post { if (isOrbExpanded) orbView?.setMode(OrbMode.SPEAKING) }
+                    voiceEngine.speakFinal(statusMsg) {
+                        collapseToBubble(keepGlow = false)
+                    }
                     return@startListening
                 }
 
@@ -3282,6 +3537,7 @@ class FloatingDakshService : Service() {
             // Ignore cleanup failure.
         }
         detachStatusPillOnMain()
+        detachWhatsAppOverlayOnMain()
         try {
             bubbleView?.let { if (it.parent != null) windowManager.removeView(it) }
         } catch (_: Exception) {
