@@ -4,6 +4,9 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -47,6 +50,7 @@ import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -60,8 +64,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -75,6 +81,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.daksh.assistant.agent.ThinkingStatusState
+import com.daksh.assistant.agent.ThinkingStatusStore
 import com.daksh.assistant.data.PersonaConfig
 import com.daksh.assistant.data.PersonaRegistry
 import com.daksh.assistant.data.db.ChatMessage
@@ -136,6 +144,7 @@ fun ChatScreen(
     val scope = rememberCoroutineScope()
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val listState = rememberLazyListState()
+    val thinkingState by ThinkingStatusStore.state.collectAsStateWithLifecycle()
     val accentColor = remember(activePersona.secondaryColorHex) {
         Color(activePersona.secondaryColorHex)
     }
@@ -358,9 +367,17 @@ fun ChatScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     items(items = chronological, key = { it.id }) { entry ->
+                        val msgModelLabel = if (entry.role == TaskMemoryStore.ROLE_ASSISTANT) {
+                            remember(entry.id, entry.text, thinkingState.lastResponseModelLabel) {
+                                ThinkingStatusStore.getModelLabelForReply(entry.text)
+                            }
+                        } else {
+                            ""
+                        }
                         LiveChatBubbleCard(
                             entry = entry,
                             personaName = activePersona.codeName,
+                            modelBadgeLabel = msgModelLabel,
                             accentColor = accentColor,
                             isReplaying = replayingMessageId == entry.id,
                             onReplay = { onReplayMessage(entry.id, entry.text) },
@@ -378,6 +395,7 @@ fun ChatScreen(
                                     timestamp = System.currentTimeMillis(),
                                 ),
                                 personaName = activePersona.codeName,
+                                modelBadgeLabel = thinkingState.activeModelLabel,
                                 accentColor = accentColor,
                                 isLive = true,
                                 isReplaying = false,
@@ -458,6 +476,12 @@ fun ChatScreen(
                     onClick = { ScheduledActionManager.openExactAlarmSettings(context) },
                 )
             }
+
+            LiveThinkingProgressPill(
+                thinkingState = thinkingState,
+                isStreaming = isStreaming,
+                accentColor = accentColor,
+            )
 
             ChatBottomInputBar(
                 input = chatInput,
@@ -782,9 +806,78 @@ private fun ChatBottomInputBar(
 }
 
 @Composable
+internal fun LiveThinkingProgressPill(
+    thinkingState: ThinkingStatusState,
+    isStreaming: Boolean = false,
+    accentColor: Color = NeonMint,
+) {
+    val visible = thinkingState.isActive || isStreaming
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(),
+        exit = fadeOut(),
+    ) {
+        val text = when {
+            thinkingState.isActive && thinkingState.compactTrailText.isNotBlank() ->
+                thinkingState.compactTrailText
+            else -> "समझ रहा हूँ..."
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 6.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(PanelElevated.copy(alpha = 0.94f))
+                .border(1.dp, accentColor.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                .padding(horizontal = 12.dp, vertical = 7.dp)
+                .testTag("live_thinking_progress_pill"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(14.dp),
+                strokeWidth = 2.dp,
+                color = accentColor,
+            )
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = NotoSansDevanagariFontFamily,
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 11.5.sp,
+                ),
+                color = TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(accentColor.copy(alpha = 0.14f))
+                    .border(1.dp, accentColor.copy(alpha = 0.40f), RoundedCornerShape(6.dp))
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            ) {
+                Text(
+                    text = thinkingState.activeModelLabel,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                    ),
+                    color = accentColor,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun LiveChatBubbleCard(
     entry: ChatHistoryEntry,
     personaName: String,
+    modelBadgeLabel: String = "",
     accentColor: Color,
     isLive: Boolean = false,
     isReplaying: Boolean = false,
@@ -882,6 +975,27 @@ private fun LiveChatBubbleCard(
                     ),
                     color = accentColor,
                 )
+                if (modelBadgeLabel.isNotBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(accentColor.copy(alpha = 0.12f))
+                            .border(1.dp, accentColor.copy(alpha = 0.35f), RoundedCornerShape(6.dp))
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                            .testTag("chat_model_badge_${entry.id}"),
+                    ) {
+                        Text(
+                            text = modelBadgeLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            color = NeonMint,
+                            maxLines = 1,
+                        )
+                    }
+                }
                 if (timeLabel.isNotBlank()) {
                     Text(
                         text = timeLabel,

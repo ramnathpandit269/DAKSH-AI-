@@ -208,6 +208,19 @@ object SmartModelRouter {
         else -> model.trim().take(12).ifBlank { "AI" }
     }
 
+    fun displayModelName(model: String): String = when (model.trim()) {
+        GeminiModels.FLASH_LITE -> "Gemini 3.5 Flash-Lite"
+        GeminiModels.FLASH_31 -> "Gemini 3.1 Flash-Lite"
+        GeminiModels.FLASH_38 -> "Gemini 3.8 Flash"
+        GeminiModels.HELIUM -> "Gemini Helium"
+        GeminiModels.GEMMA_26B -> "Gemma 4 26B"
+        GeminiModels.GEMMA_31B -> "Gemma 4 31B"
+        GeminiModels.AUTO -> "Auto (Gemini Chain)"
+        "gemini-4-hydrogen" -> "Gemini 4 Hydrogen"
+        "gemma-4" -> "Gemma 4"
+        else -> model.trim().ifBlank { "Gemini 3.5 Flash-Lite" }
+    }
+
     val AUTO_PRIORITY_CHAIN: List<String> = listOf(
         GeminiModels.FLASH_LITE,
         GeminiModels.FLASH_31,

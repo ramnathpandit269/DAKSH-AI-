@@ -4,6 +4,7 @@ import android.util.Base64
 import com.daksh.assistant.actions.LocalCommandParser
 import com.daksh.assistant.actions.PendingTaskState
 import com.daksh.assistant.agent.ActiveSessionContext
+import com.daksh.assistant.agent.ThinkingStatusStore
 import com.daksh.assistant.data.ApiKeyEntry
 import com.daksh.assistant.data.ApiKeyManager
 import com.daksh.assistant.data.ApiProvider
@@ -783,6 +784,7 @@ class GeminiBrainClient(
                     }
                     rawOutput = attempt.text
                     usedModel = model
+                    ThinkingStatusStore.recordModelUsed(model)
                     clearLastError()
                     ConnectionLogStore.append("TASK OK $model (${attempt.latencyMs}ms)")
                     break
@@ -877,6 +879,7 @@ class GeminiBrainClient(
             val hasNext = index < models.lastIndex
             when (val attempt = executeModelRequestWithThinkingFallback(apiKey, model, payloadJson)) {
                 is AttemptResult.Success -> {
+                    ThinkingStatusStore.bindModelToReplyText(attempt.action.replyHi, model)
                     clearLastError()
                     ConnectionLogStore.append("VISION OK $model (${attempt.latencyMs}ms)")
                     finalAction = attempt.action
@@ -1136,6 +1139,7 @@ class GeminiBrainClient(
         screenContextHint: String = "",
         strictHighQuota: Boolean = false,
         conversationHistory: List<Pair<String, String>> = emptyList(),
+        capabilityInventoryJson: String = "",
         onModelUsed: ((String) -> Unit)? = null,
     ): OnlineCommandDecision? = withContext(Dispatchers.IO) {
         val cleanedInput = userText.trim()
@@ -1149,6 +1153,10 @@ class GeminiBrainClient(
         val userPrompt = buildString {
             if (sessionCtx.isNotBlank()) {
                 appendLine(sessionCtx)
+            }
+            if (capabilityInventoryJson.isNotBlank()) {
+                appendLine("LIVE DEVICE & CAPABILITY INVENTORY (JSON):")
+                appendLine(capabilityInventoryJson.take(2600))
             }
             if (pendingContext != null) {
                 appendLine(
@@ -1259,6 +1267,7 @@ class GeminiBrainClient(
                             ApiKeyManager.markKeySuccess(keyEntry.id, attempt.latencyMs)
                         }
                         clearLastError()
+                        ThinkingStatusStore.recordModelUsed(model)
                         ConnectionLogStore.append("ROUTER OK $model HTTP ${attempt.code} (${attempt.latencyMs}ms) -> ${parsed.intent}")
                         withContext(Dispatchers.Main) {
                             onModelUsed?.invoke(SmartModelRouter.shortModelTag(model))
@@ -1402,7 +1411,7 @@ class GeminiBrainClient(
             "- read_message: Read latest messages/chats aloud ('मैसेज पढ़ो', 'क्या मैसेज आया है', 'read messages'). Set action_type=\"READ_MESSAGE\", leave \"message\" empty.\n" +
             "- take_selfie / take_photo: Selfie / front camera photo OR rear camera photo.\n" +
             "- whatsapp_send: ONLY when user explicitly asks to send/write a message ('पापा जी को बोलो खाना खा लीजिए', 'msg karo'). Set action_type=\"SEND_MESSAGE\", compose polite message in \"message\".\n" +
-            "- goal_tool / task: Multi-step UI automation, app/game Play Store download ('car racing game डाउनलोड करो' -> app=\"playstore_search:car racing game\", query=\"car racing game\"), scrolling/clicking on screen, or hardware toggles.\n" +
+            "- goal_tool / task: Multi-step UI automation, dynamic app fallback when native API (Imagen/Veo/etc.) is OFF or cooling in LIVE DEVICE & CAPABILITY INVENTORY (pick the best real app present in installed_apps, e.g. Gemini/ChatGPT/Google AI Studio/Chrome), app/game Play Store download ('car racing game डाउनलोड करो' -> app=\"playstore_search:car racing game\", query=\"car racing game\"), scrolling/clicking on screen, or hardware toggles.\n" +
             "- chrome_search / open_app / provide_number: Opening websites in Chrome, opening an installed app, or answering ACTIVE PENDING CONTEXT.\n" +
             "- chat: Greetings, personal chat, identity questions, or study/coding/project requests with COMPLETE structured output in \"full_reply\"."
     }
@@ -1694,6 +1703,7 @@ class GeminiBrainClient(
                 if (keyEntry.id != "legacy_single_key") {
                     ApiKeyManager.markKeySuccess(keyEntry.id, streamAttempt.latencyMs)
                 }
+                ThinkingStatusStore.bindModelToReplyText(streamAttempt.action.replyHi, model)
                 clearLastError()
                 ConnectionLogStore.append(
                     if (hasGoogleSearchTool) "SSE+SEARCH OK $model (${streamAttempt.latencyMs}ms)"
@@ -1776,6 +1786,7 @@ class GeminiBrainClient(
                     if (keyEntry.id != "legacy_single_key") {
                         ApiKeyManager.markKeySuccess(keyEntry.id, syncAttempt.latencyMs)
                     }
+                    ThinkingStatusStore.bindModelToReplyText(syncAttempt.action.replyHi, model)
                     clearLastError()
                     ConnectionLogStore.append("REST OK $model (${syncAttempt.latencyMs}ms) [stream fallback]")
                     finalAction = syncAttempt.action

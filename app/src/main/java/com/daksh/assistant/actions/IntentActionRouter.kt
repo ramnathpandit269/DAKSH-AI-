@@ -1718,9 +1718,9 @@ object IntentActionRouter {
                     {
                         val live = DakshAccessibilityService.instance
                         if (live != null && live.isYouTubePlayerOpen()) {
-                            onAsyncReply("$title, $ordLabel वीडियो/गाना चला दिया है।")
+                            onAsyncReply("$title, YouTube प्लेयर खुल गया है और $ordLabel वीडियो स्क्रीन पर चालू है।")
                         } else {
-                            onAsyncReply("$title, YouTube पर सर्च रिजल्ट खुले हैं, लेकिन वीडियो प्लेयर अपने आप नहीं खुला — ${QueryCleaner.SEARCH_FOLLOW_UP_HI}")
+                            onAsyncReply("$title, YouTube पर सर्च रिजल्ट खुले हैं, पर प्लेयर अभी अपने आप नहीं खुला — आप वीडियो पर टैप कर सकते हैं।")
                         }
                     },
                     650L,
@@ -2263,9 +2263,9 @@ object IntentActionRouter {
                 val title = if (service != null) UserPrefs.getUserTitle(service) else UserPrefs.getUserTitle()
                 if (service != null && service.isYouTubePlayerOpen()) {
                     val msg = if (preferChannelLatest) {
-                        "$title, लेटेस्ट वीडियो/गाना चला दिया है।"
+                        "$title, YouTube प्लेयर खुल गया है और लेटेस्ट वीडियो स्क्रीन पर चालू है।"
                     } else {
-                        "$title, ${ordinalHindiLabel(resultOrdinal)} वीडियो/गाना चला दिया है।"
+                        "$title, YouTube प्लेयर खुल गया है और ${ordinalHindiLabel(resultOrdinal)} वीडियो स्क्रीन पर चालू है।"
                     }
                     onAsyncReply(msg)
                 } else if (service != null && attempt < maxAttempts) {

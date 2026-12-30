@@ -43,7 +43,9 @@ import com.daksh.assistant.actions.IntentActionRouter
 import com.daksh.assistant.actions.LocalCommandParser
 import com.daksh.assistant.actions.PendingTaskManager
 import com.daksh.assistant.agent.ActiveSessionContext
+import com.daksh.assistant.agent.CapabilityInventory
 import com.daksh.assistant.agent.DakshTaskLoop
+import com.daksh.assistant.agent.ThinkingStatusStore
 import com.daksh.assistant.automation.DakshAccessibilityService
 import com.daksh.assistant.brain.DakshAction
 import com.daksh.assistant.brain.GeminiBrainClient
@@ -1654,11 +1656,7 @@ class FloatingDakshService : Service() {
                                     expectedPackage = launch.packageName,
                                     targetLabel = launch.targetName,
                                 )
-                                val finalMsg = if (verified.verified && !isDeviceMediaPlaying()) {
-                                    "${verified.messageHi.ifBlank { launch.reply }} आगे क्या करना है?"
-                                } else {
-                                    verified.messageHi.ifBlank { launch.reply }
-                                }
+                                val finalMsg = verified.messageHi.ifBlank { launch.reply }
                                 logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, finalMsg)
                                 finishOverlayActionSpeech(finalMsg, keepFollowUp = verified.verified)
                             }
@@ -1694,11 +1692,7 @@ class FloatingDakshService : Service() {
                                 if (verified.verified) {
                                     IntentActionRouter.recordWorkflowAlias(this@FloatingDakshService, transcript, cmd.action.target)
                                 }
-                                val finalMsg = if (verified.verified && !isDeviceMediaPlaying()) {
-                                    "${verified.messageHi.ifBlank { launch.reply }} आगे क्या करना है?"
-                                } else {
-                                    verified.messageHi.ifBlank { launch.reply }
-                                }
+                                val finalMsg = verified.messageHi.ifBlank { launch.reply }
                                 logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, finalMsg)
                                 finishOverlayActionSpeech(finalMsg, keepFollowUp = verified.verified)
                             }
@@ -1813,12 +1807,19 @@ class FloatingDakshService : Service() {
                             return@launch
                         }
                         val pendingHint = PendingTaskManager.getActive()
+                        ThinkingStatusStore.begin("समझ रहा हूँ...")
+                        showStatusPill(ThinkingStatusStore.state.value.compactTrailText)
+                        val liveInventoryJson = CapabilityInventory.collect(this@FloatingDakshService).compactSummaryForPrompt()
+                        ThinkingStatusStore.pushStep("उपलब्ध टूल देख रहा हूँ...")
+                        showStatusPill(ThinkingStatusStore.state.value.compactTrailText)
                         val decision = brainClient.classifyOnlineCommand(
                             userText = transcript,
                             pendingContext = pendingHint,
                             screenContextHint = screenHint,
                             conversationHistory = recentHistory,
+                            capabilityInventoryJson = liveInventoryJson,
                         )
+                        ThinkingStatusStore.finish()
                         if (decision == null) {
                             val localParsed = if (pendingHint == null) {
                                 LocalCommandParser.parse(transcript)
@@ -2014,11 +2015,7 @@ class FloatingDakshService : Service() {
                                             expectedPackage = "",
                                             targetLabel = targetApp,
                                         )
-                                        finalOpenReply = if (verified.verified && !isDeviceMediaPlaying()) {
-                                            "${verified.messageHi.ifBlank { reply }} आगे क्या करना है?"
-                                        } else {
-                                            verified.messageHi.ifBlank { reply }
-                                        }
+                                        finalOpenReply = verified.messageHi.ifBlank { reply }
                                     }
                                     collapseToBubble(keepGlow = true)
                                     logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, finalOpenReply)

@@ -75,6 +75,7 @@ import com.daksh.assistant.agent.AgentRunStatus
 import com.daksh.assistant.agent.AgentStepStatus
 import com.daksh.assistant.agent.AgentTimelineStep
 import com.daksh.assistant.agent.AgentTimelineUiState
+import com.daksh.assistant.agent.ThinkingStatusStore
 import com.daksh.assistant.data.PersonaConfig
 import com.daksh.assistant.data.PersonaRegistry
 import com.daksh.assistant.data.UserPrefs
@@ -121,6 +122,7 @@ fun AgentScreen(
     val personaSecondary = Color(activePersona.secondaryColorHex)
     val isActiveRun = timelineState.runStatus == AgentRunStatus.RUNNING ||
         timelineState.runStatus == AgentRunStatus.WAITING_FOR_YOU
+    val thinkingState by ThinkingStatusStore.state.collectAsStateWithLifecycle()
 
     val listState = rememberLazyListState()
     LaunchedEffect(timelineState.steps.size) {
@@ -298,6 +300,13 @@ fun AgentScreen(
                     }
                 }
             }
+
+            // Live autonomous thinking / progress trail pill
+            LiveThinkingProgressPill(
+                thinkingState = thinkingState,
+                isStreaming = isActiveRun && !thinkingState.isActive,
+                accentColor = personaPrimary,
+            )
 
             // Inline Human-In-The-Loop Reply Box when paused for user decision or safety confirmation
             AnimatedVisibility(

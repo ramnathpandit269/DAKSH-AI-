@@ -87,6 +87,8 @@ class DakshTaskLoop(
     private var lastCuedStageKey: String = ""
     @Volatile
     private var completedCleanlyThisRun: Boolean = false
+    @Volatile
+    private var currentAutonomousPlan: AutonomousPlan? = null
     private val antiLoopGuard = ScreenHelper.AntiLoopGuard(
         maxRepeats = ScreenHelper.DEFAULT_MAX_REPEATS,
         maxSteps = MAX_STEPS,
@@ -226,6 +228,10 @@ class DakshTaskLoop(
                 }
                 KeepAwakeController.setActive(appContext, KeepAwakeController.TOKEN_TASK, false)
                 FloatingDakshService.setKeepScreenOn(false)
+                ThinkingStatusStore.finish(
+                    if (completedCleanlyThisRun) "पूरा हुआ" else "रोक दिया गया",
+                )
+                currentAutonomousPlan = null
                 cleanupAfterLoop(taskId)
             }
         }
@@ -303,6 +309,7 @@ class DakshTaskLoop(
         val loopStartMs: Long = System.currentTimeMillis()
         var totalRetryCount: Int = 0
         var verifiedProgressCount: Int = 0
+        var autonomousPlan: AutonomousPlan? = null
     }
 
     private sealed class BrainStepResult {
@@ -378,18 +385,66 @@ class DakshTaskLoop(
                 else -> null
             }
 
+            // Observe -> Inventory -> Plan (LLM chooses ONLY from real APIs with quota & installed apps)
+            ThinkingStatusStore.begin(initialStepHi = "समझ रहा हूँ...", maxSteps = MAX_STEPS)
+            FloatingDakshService.showStatusPill("समझ रहा हूँ...")
+            val liveInventory = CapabilityInventory.collect(appContext)
+            val preScreen = runCatching { DakshAccessibilityService.instance?.extractStructuredSnapshot() }.getOrNull()
+            ThinkingStatusStore.pushStep("उपलब्ध टूल देख रहा हूँ...")
+            val planned = if (brain.hasApiKey()) {
+                AutonomousReasoningEngine.planGoal(
+                    context = appContext,
+                    brain = brain,
+                    goal = goal,
+                    inventory = liveInventory,
+                    screenSnapshot = preScreen,
+                    strictHighQuota = strictHighQuota,
+                    onModelUsed = { modelId ->
+                        state.lastModelTag = com.daksh.assistant.brain.SmartModelRouter.displayModelName(modelId)
+                        ThinkingStatusStore.recordModelUsed(modelId)
+                    },
+                )
+            } else {
+                null
+            }
+            if (planned != null) {
+                state.autonomousPlan = planned
+                currentAutonomousPlan = planned
+                ThinkingStatusStore.pushStep(planned.statusPillHi, toolOrApp = planned.chosenToolOrApp)
+                FloatingDakshService.showStatusPill(ThinkingStatusStore.state.value.compactTrailText)
+                if (reportToAgentTimeline) {
+                    val planStep = state.nextTimelineStep++
+                    AgentTimelineStore.upsertStep(
+                        stepNumber = planStep,
+                        status = AgentStepStatus.RUNNING,
+                        modelBadge = planned.modelUsed,
+                        narration = "${planned.statusPillHi} (${planned.chosenToolOrApp})",
+                    )
+                }
+            }
+
+            val resolvedInitialApp = initialTargetApp.ifBlank {
+                if (planned?.chosenType == "installed_app") {
+                    planned.targetPackage.ifBlank { planned.chosenToolOrApp }
+                } else {
+                    ""
+                }
+            }
+
             val initialPersona = PersonaRegistry.getActivePersona(appContext)
-            if (initialTargetApp.isNotEmpty()) {
+            if (resolvedInitialApp.isNotEmpty()) {
+                ThinkingStatusStore.pushStep("खुल रहा है...", toolOrApp = resolvedInitialApp)
+                FloatingDakshService.showStatusPill(ThinkingStatusStore.state.value.compactTrailText)
                 val launchOut = launchInitialTargetIfNeeded(
                     taskId = taskId,
                     goal = goal,
-                    initialTargetApp = initialTargetApp,
+                    initialTargetApp = resolvedInitialApp,
                     initialDynamicSay = initialDynamicSay,
-                    inlineQuery = inlineQuery,
+                    inlineQuery = inlineQuery ?: planned?.craftedPromptOrQuery?.takeIf { it.isNotBlank() },
                     isChromeLaunch = isChromeLaunch,
                     knownSiteUrl = knownSiteUrl,
                     chromeLaunchTarget = chromeLaunchTarget,
-                    displayApp = displayApp,
+                    displayApp = if (initialTargetApp.isNotEmpty()) displayApp else planned?.chosenToolOrApp.orEmpty().ifBlank { resolvedInitialApp },
                     title = title,
                     initialPersona = initialPersona,
                     lockedActionType = state.lockedActionType,
@@ -747,7 +802,31 @@ class DakshTaskLoop(
                     )
                 }
 
-                if (verifyExec.actionVerifyMode && (!verifyExec.actionSucceeded || !verifyOutcome.verifiedChanged)) {
+                val afterSnapForCheck = if (verifyExec.actionVerifyMode) {
+                    runCatching { DakshAccessibilityService.instance?.extractStructuredSnapshot() }.getOrNull()
+                } else {
+                    null
+                }
+                val plannedPkgLower = currentAutonomousPlan?.targetPackage?.trim()?.lowercase().orEmpty()
+                val afterPkgLower = afterSnapForCheck?.packageName?.lowercase().orEmpty()
+                val driftedFromPlan = plannedPkgLower.isNotBlank() &&
+                    afterPkgLower.isNotBlank() &&
+                    afterPkgLower != plannedPkgLower &&
+                    !afterPkgLower.contains("daksh") &&
+                    !afterPkgLower.contains("packageinstaller") &&
+                    !afterPkgLower.contains("permissioncontroller")
+                val afterTextLower = afterSnapForCheck?.structuredText?.lowercase().orEmpty()
+                val sawBlockingUiHint = afterTextLower.contains("try again") ||
+                    afterTextLower.contains("something went wrong") ||
+                    afterTextLower.contains("no internet") ||
+                    afterTextLower.contains("network error") ||
+                    afterTextLower.contains("not now") ||
+                    afterTextLower.contains("sign in") ||
+                    afterTextLower.contains("loading")
+                val needsVerifyFailure = verifyExec.actionVerifyMode &&
+                    (!verifyExec.actionSucceeded || !verifyOutcome.verifiedChanged)
+
+                if (needsVerifyFailure) {
                     state.lastClickOrTypeFailed = true
                     state.sameScreenFailCount += 1
                     state.totalRetryCount += 1
@@ -755,13 +834,77 @@ class DakshTaskLoop(
                     if (state.lastFailedTargetLabel.isBlank()) {
                         state.lastFailedTargetLabel = decision.target.ifBlank { decision.text }.ifBlank { decision.action }
                     }
-                    if (state.lastErrorNote.isBlank()) {
+                }
+
+                if (verifyExec.actionVerifyMode &&
+                    (needsVerifyFailure || driftedFromPlan || sawBlockingUiHint)
+                ) {
+                    // Live Screen Self-Correction: capture real node tree & ask LLM to adapt
+                    val afterSnap = afterSnapForCheck
+                    val diagnosis = if (brain.hasApiKey() && afterSnap != null) {
+                        ThinkingStatusStore.pushStep("स्क्रीन जांच कर रहा हूँ...", stepIndex = step)
+                        FloatingDakshService.showStatusPill(ThinkingStatusStore.state.value.compactTrailText)
+                        AutonomousReasoningEngine.verifyAndRecoverStep(
+                            brain = brain,
+                            goal = state.activeGoal,
+                            lastActionDescription = "${decision.action} '${decision.target.ifBlank { decision.text }}'",
+                            screenChanged = verifyOutcome.verifiedChanged,
+                            beforeSnapshot = screenSnapshot,
+                            afterSnapshot = afterSnap,
+                            fallbackHint = currentAutonomousPlan?.fallbackIfBlocked.orEmpty(),
+                            strictHighQuota = strictHighQuota,
+                            onModelUsed = { modelId ->
+                                state.lastModelTag = com.daksh.assistant.brain.SmartModelRouter.displayModelName(modelId)
+                                ThinkingStatusStore.recordModelUsed(modelId)
+                            },
+                        )
+                    } else {
+                        null
+                    }
+                    if (diagnosis != null) {
+                        if (diagnosis.honestStatusHi.isNotBlank()) {
+                            ThinkingStatusStore.pushStep(diagnosis.honestStatusHi, stepIndex = step)
+                            FloatingDakshService.showStatusPill(ThinkingStatusStore.state.value.compactTrailText)
+                        }
+                        if (diagnosis.verdict == "DONE" && diagnosis.didLastActionWork) {
+                            completedCleanlyThisRun = true
+                            val doneMsg = diagnosis.honestStatusHi.ifBlank { "$title, यह काम पूरा हो गया है।" }
+                            stopLoopWithCleanSpeech(
+                                taskId = taskId,
+                                step = step,
+                                reason = "Verified DONE by screen check",
+                                spokenMsg = doneMsg,
+                                reportToAgentTimeline = reportToAgentTimeline,
+                                timelineStepNo = timelineStepNo,
+                                stepBadge = diagnosis.modelUsed,
+                                timelineFinalMsg = doneMsg,
+                                onHudUpdate = onHudUpdate,
+                                onTaskFinished = onTaskFinished,
+                            )
+                            return
+                        }
+                        state.lastErrorNote = buildString {
+                            append("VERIFY: ${diagnosis.diagnosis.ifBlank { "no screen change" }}")
+                            if (diagnosis.nextHint.isNotBlank()) {
+                                append(" | NEXT: ${diagnosis.nextHint}")
+                            }
+                            if (diagnosis.verdict == "FALLBACK_SWITCH" && !currentAutonomousPlan?.fallbackIfBlocked.isNullOrBlank()) {
+                                append(" | SWITCH_TO_FALLBACK: ${currentAutonomousPlan?.fallbackIfBlocked}")
+                            }
+                        }
+                    } else if (needsVerifyFailure && state.lastErrorNote.isBlank()) {
                         state.lastErrorNote = "FAILED: ${decision.action.uppercase()} '${decision.target}' did NOT change the screen (${ScreenHelper.friendlyScreenNameHi(verifyOutcome.afterPkg)}). DO NOT REPEAT it."
                     }
-                } else if (verifyExec.actionSucceeded) {
+                }
+                if (!needsVerifyFailure && verifyExec.actionSucceeded) {
                     if (verifyOutcome.verifiedChanged) {
                         state.verifiedProgressCount += 1
                     }
+                    ThinkingStatusStore.pushStep(
+                        hudSay.ifBlank { "कदम $step पूरा हुआ" }.take(38),
+                        stepIndex = step,
+                    )
+                    FloatingDakshService.showStatusPill(ThinkingStatusStore.state.value.compactTrailText)
                     if (reportToAgentTimeline) {
                         AgentTimelineStore.upsertStep(timelineStepNo, AgentStepStatus.COMPLETED, stepBadge, hudSay)
                     }
@@ -2451,7 +2594,7 @@ class DakshTaskLoop(
         onNeedUserInput: ((question: String) -> Unit)?,
         onTaskFinished: ((completedCleanly: Boolean) -> Unit)?,
     ): String? {
-        val askMsg = "यह खुल गया है, $title। अब आगे क्या करना है?"
+        val askMsg = "$title, यह स्क्रीन खुल गई है।"
         setStatus(TaskStatus.NEED_USER_INPUT)
         updateMemory(taskId, 0, "ASK_USER: screen ready", TaskMemoryStore.STATUS_NEED_USER_INPUT)
         memoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, askMsg)
@@ -3128,6 +3271,9 @@ class DakshTaskLoop(
                 appendLine("LOCK: $lockedActionType")
             }
             appendLine("Step: $step/$MAX_STEPS")
+            currentAutonomousPlan?.let { plan ->
+                appendLine(plan.formatForStepPrompt())
+            }
             if (hasVisionScreenshot) {
                 appendLine("VISION FALLBACK ATTACHED: Accessibility missed or got stuck on this screen. Inspect the attached screenshot to locate the exact target button/field.")
             }
@@ -3411,11 +3557,11 @@ class DakshTaskLoop(
 
     companion object {
         private const val PLAY_STORE_PACKAGE = "com.android.vending"
-        private const val MAX_STEPS = ScreenHelper.DEFAULT_MAX_STEPS
-        private const val MAX_LOOP_DURATION_MS = 15_000L
-        private const val MAX_RETRY_ATTEMPTS = 3
+        private const val MAX_STEPS = AutonomousReasoningEngine.MAX_REASONING_STEPS
+        private const val MAX_LOOP_DURATION_MS = 60_000L
+        private const val MAX_RETRY_ATTEMPTS = 5
         private const val MAX_SAME_ACTION_FAILURES = 2
-        private const val MAX_CONSECUTIVE_NO_CHANGE = 2
+        private const val MAX_CONSECUTIVE_NO_CHANGE = 3
         private const val SCREEN_POLL_INTERVAL_MS = ScreenHelper.SCREEN_CHANGE_POLL_MS
         private const val ADAPTIVE_CLICK_MAX_WAIT_MS = ScreenHelper.SCREEN_CHANGE_MAX_WAIT_MS
         private const val ADAPTIVE_LAUNCH_MAX_WAIT_MS = 4500L

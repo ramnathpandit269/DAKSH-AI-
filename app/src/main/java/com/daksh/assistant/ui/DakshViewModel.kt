@@ -16,7 +16,9 @@ import com.daksh.assistant.agent.AgentRunStatus
 import com.daksh.assistant.agent.AgentStepStatus
 import com.daksh.assistant.agent.AgentTimelineStore
 import com.daksh.assistant.agent.AgentTimelineUiState
+import com.daksh.assistant.agent.CapabilityInventory
 import com.daksh.assistant.agent.DakshTaskLoop
+import com.daksh.assistant.agent.ThinkingStatusStore
 import com.daksh.assistant.automation.DakshAccessibilityService
 import com.daksh.assistant.brain.DakshAction
 import com.daksh.assistant.brain.GeminiBrainClient
@@ -1478,14 +1480,19 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                     narration = "टास्क समझकर प्लान तैयार कर रहा हूँ...",
                 )
                 var routerBadge = "Flash-3.5"
+                ThinkingStatusStore.begin("समझ रहा हूँ...")
+                val liveInventoryJson = CapabilityInventory.collect(getApplication()).compactSummaryForPrompt()
+                ThinkingStatusStore.pushStep("उपलब्ध टूल देख रहा हूँ...")
                 val decision = brainClient.classifyOnlineCommand(
                     userText = prompt,
                     pendingContext = null,
                     screenContextHint = screenHint,
                     conversationHistory = recentHistory,
+                    capabilityInventoryJson = liveInventoryJson,
                     strictHighQuota = false,
                     onModelUsed = { tag -> routerBadge = tag },
                 )
+                ThinkingStatusStore.finish()
                 if (decision == null) {
                     val routerErr = brainClient.lastErrorSummary
                     if (!routerErr.isNullOrBlank()) {
@@ -3160,12 +3167,17 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             val pendingHint = PendingTaskManager.getActive()
+            ThinkingStatusStore.begin("समझ रहा हूँ...")
+            val liveInventoryJson = CapabilityInventory.collect(getApplication()).compactSummaryForPrompt()
+            ThinkingStatusStore.pushStep("उपलब्ध टूल देख रहा हूँ...")
             val decision = brainClient.classifyOnlineCommand(
                 userText = prompt,
                 pendingContext = pendingHint,
                 screenContextHint = screenHint,
                 conversationHistory = recentHistory,
+                capabilityInventoryJson = liveInventoryJson,
             )
+            ThinkingStatusStore.finish()
             if (decision == null) {
                 val localParsed = if (pendingHint == null) {
                     LocalCommandParser.parse(prompt)
