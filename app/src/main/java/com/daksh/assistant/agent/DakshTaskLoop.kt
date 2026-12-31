@@ -1886,7 +1886,28 @@ class DakshTaskLoop(
                 normalizedInitApp.equals("google play", ignoreCase = true) ||
                 normalizedInitApp.equals("google play store", ignoreCase = true) ||
                 normalizedInitApp.equals(PLAY_STORE_PACKAGE, ignoreCase = true)
-            val launchResult = if (isExplicitPlayStoreTarget && goal.isNotBlank()) {
+            val isAiStudioTarget = normalizedInitApp.contains("ai studio", ignoreCase = true) ||
+                normalizedInitApp.contains("aistudio", ignoreCase = true)
+            val launchResult = if (isAiStudioTarget) {
+                val openedUrl = IntentActionRouter.executeWithCallback(
+                    context = appContext,
+                    action = com.daksh.assistant.brain.DakshAction(
+                        replyHi = "Google AI Studio खोल रहा हूँ।",
+                        action = GeminiBrainClient.ACTION_CHROME,
+                        target = "https://aistudio.google.com",
+                        needsConfirm = false,
+                    ),
+                    userPrompt = goal,
+                ).reply
+                IntentActionRouter.AppLaunchResult(
+                    reply = openedUrl,
+                    openedInstalledApp = true,
+                    openedPlayStoreSearch = false,
+                    blockedSensitive = false,
+                    targetName = "Google AI Studio",
+                    packageName = "com.android.chrome",
+                )
+            } else if (isExplicitPlayStoreTarget && goal.isNotBlank()) {
                 val cleanPlayQuery = LocalCommandParser.stripPlayStoreNoiseWords(goal).ifBlank { normalizedInitApp }
                 IntentActionRouter.openPlayStoreSearch(appContext, cleanPlayQuery)
             } else if (
@@ -3210,8 +3231,9 @@ class DakshTaskLoop(
         } else {
             ScreenHelper.computeScreenHash(afterPkg, liveService.dumpScreenElements())
         }
-        if (actionSucceeded && afterSig == beforeSig && afterPkg == beforePkg && maxWaitMs > ScreenHelper.POST_ACTION_VERIFY_WAIT_MS) {
-            val remaining = (maxWaitMs - (System.currentTimeMillis() - startMs)).coerceIn(0L, 250L)
+        if (actionSucceeded && afterSig == beforeSig && afterPkg == beforePkg) {
+            val targetWaitMs = maxOf(maxWaitMs, 700L)
+            val remaining = (targetWaitMs - (System.currentTimeMillis() - startMs)).coerceIn(0L, 450L)
             if (remaining >= SCREEN_POLL_INTERVAL_MS) {
                 afterSig = waitForScreenChange(liveService, beforeSig, remaining)
                 afterPkg = DakshAccessibilityService.instance?.getForegroundPackage().orEmpty().ifBlank { afterPkg }
@@ -3362,6 +3384,7 @@ class DakshTaskLoop(
             "ANTI-LOOP RULE: Check 'last5' in SESSION. Any entry marked FAILED(no change-DO NOT REPEAT) MUST NEVER be repeated on the same screen — pick a different action (scroll, Search icon, PRESS_BACK, or ASK_USER honestly). " +
             "ACT FIRST, DON'T ASK UNNECESSARILY: For clear goals (search/select a product, open a tool, start a project, play a video, set an alarm), execute multi-step UI navigation automatically WITHOUT asking confirmation at every step. Pause/stop and hand control back to the user ONLY at the final Payment / Place Order / Pay Now / UPI PIN / OTP screen. " +
             "HONEST DONE: Return DONE ONLY when the exact goal actually completed on screen (for YouTube play, click the matching video first). If Play Store search opened for a missing app, click Install for the matching free app (pause if login/payment appears). " +
+            "MULTI-STEP SOCIAL FLOWS: (a) Instagram DM: Open Instagram -> Search <name> -> open matching profile/DM thread -> tap 'Message' -> TYPE_TEXT plain natural text (NO JSON) -> tap 'Send'. (b) YouTube Comment: Open YouTube -> search & open matching video -> tap 'Comments' icon -> wait 700ms -> tap 'Add a comment...' -> TYPE_TEXT plain natural text (NO JSON) -> tap the icon-only 'Send' button immediately to the right of EditText. " +
             "NODE FLAGS: en=1 means enabled, clk=1 means clickable; prefer en=1 Send/Submit/Run buttons after typing. Cross-app actions copy_text, paste_clipboard, switch_app are supported. " +
             "STRICT SAFETY BLOCKLIST: NEVER automate UPI/banking/payment apps, Pay Now/Place Order buttons, PIN/OTP/CVV/Password screens, or permanent Delete/Reset/Uninstall; immediately return action=\"blocked\" with say=\"${sensitiveStopMessage(appContext)}\". " +
             "SPEED & OUTPUT: Reply with ONE single-action raw JSON object only (no markdown fences), plus a brief 1-line Hindi \"say\" update: " +
@@ -3557,16 +3580,14 @@ class DakshTaskLoop(
                 combined.contains("sign in to continue") ||
                 combined.contains("लॉगिन करें") ->
                 "यहाँ लॉगिन या पासवर्ड डालना ज़रूरी है — आप खुद साइन-इन कर दें।"
-            combined.contains(".gov.in") ||
-                combined.contains("digilocker") ||
-                combined.contains("parivahan") ||
-                combined.contains("uidai") ||
-                combined.contains("aadhaar") ||
-                combined.contains("incometax") ||
-                combined.contains("irctc") ||
-                goalLower.contains("aadhaar") ||
-                goalLower.contains("digilocker") ||
-                goalLower.contains("parivahan") ->
+            !IntentActionRouter.isOpenSiteOnlyIntent(goal) &&
+                (combined.contains(".gov.in") ||
+                    combined.contains("digilocker") ||
+                    combined.contains("parivahan") ||
+                    combined.contains("uidai") ||
+                    combined.contains("aadhaar") ||
+                    combined.contains("incometax")) &&
+                (goalLower.contains("download") || goalLower.contains("otp") || goalLower.contains("login")) ->
                 "यह सरकारी या वेरिफिकेशन पोर्टल है जिसमें मैन्युअल एंट्री लगती है — कृपया ज़रूरी जानकारी खुद भरें।"
             else -> null
         }

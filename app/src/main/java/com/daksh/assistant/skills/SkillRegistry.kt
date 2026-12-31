@@ -183,13 +183,22 @@ object SkillRegistry {
                 PendingTaskManager.clear()
                 return@RegisteredSkill null
             }
-            if (PendingTaskManager.getActive() != null &&
-                (PendingTaskManager.looksLikeCancel(ctx.prompt) || PendingTaskManager.extractPhoneDigits(ctx.prompt) != null)
-            ) {
-                if (!ToolPreferences.isEnabled(DakshTool.WHATSAPP_TOOLS, ctx.appCtx)) {
+            val pending = PendingTaskManager.getActive()
+            val isPendingMatch = pending != null && (
+                PendingTaskManager.looksLikeCancel(ctx.prompt) ||
+                    PendingTaskManager.extractPhoneDigits(ctx.prompt) != null ||
+                    PendingTaskManager.looksLikeDisambiguationReply(ctx.prompt, pending)
+                )
+            if (isPendingMatch && pending != null) {
+                val requiredTool = if (pending.actionKind == PendingTaskManager.ACTION_KIND_CALL) {
+                    DakshTool.PHONE_CONTACTS_CALLING
+                } else {
+                    DakshTool.WHATSAPP_TOOLS
+                }
+                if (!ToolPreferences.isEnabled(requiredTool, ctx.appCtx)) {
                     SkillDecision.ToolDisabled(
-                        DakshTool.WHATSAPP_TOOLS,
-                        ToolPreferences.disabledMessageHi(DakshTool.WHATSAPP_TOOLS, ctx.userTitle),
+                        requiredTool,
+                        ToolPreferences.disabledMessageHi(requiredTool, ctx.userTitle),
                     )
                 } else {
                     SkillDecision.PendingFollowUp(ctx.prompt)
@@ -445,12 +454,14 @@ object SkillRegistry {
         -> DakshTool.WHATSAPP_TOOLS
 
         LocalCommandParser.ACTION_YOUTUBE_SEARCH,
+        LocalCommandParser.ACTION_YOUTUBE_COMMENT,
         -> DakshTool.YOUTUBE_CONTROL
 
         GeminiBrainClient.ACTION_CALL,
         -> DakshTool.PHONE_CONTACTS_CALLING
 
         LocalCommandParser.ACTION_OPEN_APP,
+        LocalCommandParser.ACTION_GMAIL,
         GeminiBrainClient.ACTION_CHROME,
         GeminiBrainClient.ACTION_APP_TASK,
         -> DakshTool.UNIVERSAL_APPS_PLAY_STORE
@@ -469,11 +480,14 @@ object SkillRegistry {
         LocalCommandParser.ACTION_WHATSAPP_MESSAGE,
         LocalCommandParser.ACTION_WHATSAPP_TYPE_SEND,
         LocalCommandParser.ACTION_WHATSAPP_SHARE_DOWNLOAD,
+        LocalCommandParser.ACTION_GMAIL,
         GeminiBrainClient.ACTION_CALL,
         -> SkillCategory.COMMUNICATION
 
         LocalCommandParser.ACTION_OPEN_APP,
         LocalCommandParser.ACTION_YOUTUBE_SEARCH,
+        LocalCommandParser.ACTION_YOUTUBE_COMMENT,
+        LocalCommandParser.ACTION_IN_APP_CLICK_TARGET,
         GeminiBrainClient.ACTION_CHROME,
         GeminiBrainClient.ACTION_APP_TASK,
         -> SkillCategory.UNIVERSAL_APP_HANDS

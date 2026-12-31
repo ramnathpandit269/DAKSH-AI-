@@ -801,40 +801,17 @@ private fun parseTextAndTableSegments(rawText: String): List<ResponseSegment> {
 }
 
 private fun cleanLatexToUnicode(input: String): String {
-    if (!input.contains('$') && !input.contains('\\') && !input.contains('^')) return input
-    var s = input
-        .replace("$$", "")
-        .replace("$", "")
-        .replace("\\theta", "θ")
-        .replace("\\alpha", "α")
-        .replace("\\beta", "β")
-        .replace("\\gamma", "γ")
-        .replace("\\pi", "π")
-        .replace("\\circ", "°")
-        .replace("^°", "°")
-        .replace("\\times", "×")
-        .replace("\\div", "÷")
-        .replace("\\pm", "±")
-        .replace("\\neq", "≠")
-        .replace("\\leq", "≤")
-        .replace("\\geq", "≥")
-        .replace("\\approx", "≈")
-        .replace("\\infty", "∞")
-        .replace("\\sqrt", "√")
-        .replace("\\sin", "sin")
-        .replace("\\cos", "cos")
-        .replace("\\tan", "tan")
-        .replace("\\cot", "cot")
-        .replace("\\sec", "sec")
-        .replace("\\csc", "csc")
-        .replace("^2", "²")
-        .replace("^3", "³")
-        .replace("^{2}", "²")
-        .replace("^{3}", "³")
-    s = Regex("""\\frac\{([^}]+)\}\{([^}]+)\}""").replace(s) { "${it.groupValues[1]}/${it.groupValues[2]}" }
-    s = Regex("""\\text\{([^}]+)\}""").replace(s) { it.groupValues[1] }
-    s = s.replace("\\left", "").replace("\\right", "").replace("\\,", " ")
-    return s
+    val trimmed = input.trim()
+    val unwrapped = if (trimmed.startsWith("{") && trimmed.endsWith("}") &&
+        (trimmed.contains("\"reply\"") || trimmed.contains("\"message\"") || trimmed.contains("\"text\""))
+    ) {
+        com.daksh.assistant.notifications.NotificationReplyHelper.cleanOutgoingReply(trimmed)
+            .ifBlank { input }
+    } else {
+        input
+    }
+    if (!unwrapped.contains('$') && !unwrapped.contains('\\') && !unwrapped.contains('^')) return unwrapped
+    return com.daksh.assistant.brain.GeminiBrainClient.cleanLatexToUnicode(unwrapped)
 }
 
 private fun parseInlineBold(text: String): AnnotatedString {

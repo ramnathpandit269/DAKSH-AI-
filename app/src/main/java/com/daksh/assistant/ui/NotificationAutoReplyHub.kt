@@ -62,6 +62,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.daksh.assistant.notifications.AppNotificationPolicy
 import com.daksh.assistant.notifications.MessagingApp
 import com.daksh.assistant.notifications.NotificationPrefs
+import com.daksh.assistant.notifications.NotificationReplyMode
 import com.daksh.assistant.ui.theme.AmberWash
 import com.daksh.assistant.ui.theme.EmeraldBorder
 import com.daksh.assistant.ui.theme.EmeraldGlowWash
@@ -88,10 +89,14 @@ internal fun NotificationAutoReplyHubPanel(
     val context = LocalContext.current
     val policies by NotificationPrefs.appPoliciesFlow.collectAsStateWithLifecycle()
     val savedReplyText by NotificationPrefs.autoReplyTextFlow.collectAsStateWithLifecycle()
+    val confirmAfterAutoReply by NotificationPrefs.confirmAfterAutoReplyFlow.collectAsStateWithLifecycle()
+    val silentAutoReplyMode by NotificationPrefs.autoReplySilentModeFlow.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) {
         NotificationPrefs.refreshAllAppPolicies(context)
         NotificationPrefs.getWhatsAppAutoReplyText(context)
+        NotificationPrefs.isConfirmAfterAutoReplyEnabled(context)
+        NotificationPrefs.isAutoReplySilentModeEnabled(context)
     }
 
     var draftReplyText by remember(savedReplyText) { mutableStateOf(savedReplyText) }
@@ -235,14 +240,11 @@ internal fun NotificationAutoReplyHubPanel(
             packageHint = packageHint,
             policy = policy,
             accentColor = accentColor,
-            onToggleReadAloud = { enabled ->
+            onToggleEnabled = { enabled ->
                 NotificationPrefs.setAppReadAloudEnabled(context, app, enabled)
             },
-            onToggleAskByVoice = { enabled ->
-                NotificationPrefs.setAppAskByVoiceEnabled(context, app, enabled)
-            },
-            onToggleAutoReply = { enabled ->
-                NotificationPrefs.setAppAutoReplyEnabled(context, app, enabled)
+            onSelectMode = { mode ->
+                NotificationPrefs.setAppReplyMode(context, app, mode, enableAppIfOff = true)
             },
         )
     }
@@ -279,8 +281,9 @@ internal fun NotificationAutoReplyHubPanel(
         Spacer(modifier = Modifier.height(6.dp))
 
         Text(
-            text = "• WhatsApp व Telegram के ग्रुप/चैनल और OTP/प्रमोशनल अलर्ट सख्ती से ब्लॉक रहते हैं।\n" +
-                "• ऑटो-रिप्लाई ऑन होने पर 4 सेकंड चुप्पी के बाद ही जवाब जाएगा (प्रति कॉन्टैक्ट 20 मिनट कूलडाउन)।",
+            text = "• WhatsApp, Instagram, Telegram, Messenger, Facebook और SMS के DM व ग्रुप मैसेज लाइव पढ़े जाते हैं।\n" +
+                "• Instagram लाइक/फॉलो/अपलोड, OTP और डुप्लीकेट मैसेज (10 सेकंड) अपने-आप इग्नोर होते हैं।\n" +
+                "• स्मार्ट ऑटो मोड में बिना स्क्रीन खोले Gemini से इंसानों जैसा छोटा रिप्लाई तुरंत भेजा जाता है।",
             style = MaterialTheme.typography.labelSmall.copy(
                 fontFamily = NotoSansDevanagariFontFamily,
                 fontSize = 11.sp,
@@ -289,7 +292,39 @@ internal fun NotificationAutoReplyHubPanel(
             color = TextMuted,
         )
 
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(8.dp))
+        HorizontalDivider(color = EmeraldSubtleBorder)
+        Spacer(modifier = Modifier.height(4.dp))
+
+        AppPolicySwitchRow(
+            icon = Icons.Rounded.AutoAwesome,
+            title = "मौन ऑटो-रिप्लाई (Silent Mode)",
+            subtitle = if (silentAutoReplyMode) {
+                "ON — बोलकर न सुनाए; चैट संदर्भ समझकर चुपचाप बैकग्राउंड में रिप्लाई भेजे"
+            } else {
+                "OFF (Speak Mode) — पहले मैसेज बोलकर सुनाए, फिर स्मार्ट ऑटो-रिप्लाई भेजे"
+            },
+            checked = silentAutoReplyMode,
+            accentColor = SignalAmber,
+            testTag = "switch_auto_reply_silent_mode",
+            onCheckedChange = { enabled ->
+                NotificationPrefs.setAutoReplySilentModeEnabled(context, enabled)
+            },
+        )
+
+        AppPolicySwitchRow(
+            icon = Icons.Rounded.VolumeUp,
+            title = "ऑटो-रिप्लाई कन्फर्मेशन आवाज़",
+            subtitle = "रिप्लाई भेजने के बाद छोटा कन्फर्मेशन बोलकर बताए",
+            checked = confirmAfterAutoReply,
+            accentColor = SignalEmerald,
+            testTag = "switch_confirm_after_auto_reply",
+            onCheckedChange = { enabled ->
+                NotificationPrefs.setConfirmAfterAutoReplyEnabled(context, enabled)
+            },
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
 
         OutlinedTextField(
             value = draftReplyText,
@@ -396,22 +431,21 @@ private fun AppPolicyCard(
     packageHint: String,
     policy: AppNotificationPolicy,
     accentColor: Color,
-    onToggleReadAloud: (Boolean) -> Unit,
-    onToggleAskByVoice: (Boolean) -> Unit,
-    onToggleAutoReply: (Boolean) -> Unit,
+    onToggleEnabled: (Boolean) -> Unit,
+    onSelectMode: (NotificationReplyMode) -> Unit,
 ) {
     val icon: ImageVector = when (app) {
         MessagingApp.SMS_DEFAULT -> Icons.Rounded.Sms
         else -> Icons.Rounded.Chat
     }
-    val cardBorder = if (policy.anyEnabled) accentColor.copy(alpha = 0.42f) else EmeraldSubtleBorder
+    val cardBorder = if (policy.readAloud) accentColor.copy(alpha = 0.42f) else EmeraldSubtleBorder
 
     HudPanel(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("app_policy_card_${app.id}"),
         borderColor = cardBorder,
-        accentColor = if (policy.anyEnabled) accentColor else TextMuted,
+        accentColor = if (policy.readAloud) accentColor else TextMuted,
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -423,11 +457,11 @@ private fun AppPolicyCard(
                     .size(38.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .background(
-                        if (policy.anyEnabled) accentColor.copy(alpha = 0.16f) else PanelElevated,
+                        if (policy.readAloud) accentColor.copy(alpha = 0.16f) else PanelElevated,
                     )
                     .border(
                         1.dp,
-                        if (policy.anyEnabled) accentColor.copy(alpha = 0.45f) else EmeraldSubtleBorder,
+                        if (policy.readAloud) accentColor.copy(alpha = 0.45f) else EmeraldSubtleBorder,
                         RoundedCornerShape(10.dp),
                     ),
                 contentAlignment = Alignment.Center,
@@ -435,7 +469,7 @@ private fun AppPolicyCard(
                 Icon(
                     imageVector = icon,
                     contentDescription = app.displayName,
-                    tint = if (policy.anyEnabled) accentColor else TextSecondary,
+                    tint = if (policy.readAloud) accentColor else TextSecondary,
                     modifier = Modifier.size(20.dp),
                 )
             }
@@ -465,59 +499,100 @@ private fun AppPolicyCard(
                 )
             }
 
-            val activeBadgeText = if (policy.anyEnabled) "ACTIVE" else "OFF"
-            val activeBadgeColor = if (policy.anyEnabled) SignalEmerald else TextMuted
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(activeBadgeColor.copy(alpha = 0.14f))
-                    .border(1.dp, activeBadgeColor.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-            ) {
-                Text(
-                    text = activeBadgeText,
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontFamily = JetBrainsMonoFontFamily,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 10.sp,
-                    ),
-                    color = activeBadgeColor,
-                )
-            }
+            Switch(
+                checked = policy.readAloud,
+                onCheckedChange = onToggleEnabled,
+                modifier = Modifier.testTag("switch_${app.id}_enabled"),
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = VoidBlack,
+                    checkedTrackColor = SignalEmerald,
+                    uncheckedThumbColor = TextSecondary,
+                    uncheckedTrackColor = PanelElevated,
+                    uncheckedBorderColor = EmeraldSubtleBorder,
+                ),
+            )
         }
 
         Spacer(modifier = Modifier.height(10.dp))
         HorizontalDivider(color = EmeraldSubtleBorder)
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(10.dp))
 
-        AppPolicySwitchRow(
-            icon = Icons.Rounded.VolumeUp,
-            title = "पढ़कर सुनाओ",
-            subtitle = "मैसेज आने पर सेंडर का नाम और संदेश बोलकर सुनाए",
-            checked = policy.readAloud,
-            accentColor = SignalEmerald,
-            testTag = "switch_${app.id}_read_aloud",
-            onCheckedChange = onToggleReadAloud,
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            NotificationReplyMode.entries.forEach { mode ->
+                val isSelected = policy.readAloud && policy.replyMode == mode
+                val modeColor = when (mode) {
+                    NotificationReplyMode.READ_ALOUD_ONLY -> SignalEmerald
+                    NotificationReplyMode.ASK_BEFORE_REPLY -> accentColor
+                    NotificationReplyMode.SMART_AUTO_REPLY -> SignalAmber
+                }
+                val modeIcon = when (mode) {
+                    NotificationReplyMode.READ_ALOUD_ONLY -> Icons.Rounded.VolumeUp
+                    NotificationReplyMode.ASK_BEFORE_REPLY -> Icons.Rounded.Reply
+                    NotificationReplyMode.SMART_AUTO_REPLY -> Icons.Rounded.AutoAwesome
+                }
 
-        AppPolicySwitchRow(
-            icon = Icons.Rounded.Reply,
-            title = "पूछकर रिप्लाई",
-            subtitle = "\"क्या जवाब दूँ?\" पूछे और आपकी आवाज़ सीधे रिप्लाई करे",
-            checked = policy.askByVoice,
-            accentColor = accentColor,
-            testTag = "switch_${app.id}_ask_voice",
-            onCheckedChange = onToggleAskByVoice,
-        )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(
+                            if (isSelected) modeColor.copy(alpha = 0.2f) else PanelElevated,
+                        )
+                        .border(
+                            width = if (isSelected) 1.5.dp else 1.dp,
+                            color = if (isSelected) modeColor else EmeraldSubtleBorder,
+                            shape = RoundedCornerShape(10.dp),
+                        )
+                        .clickable { onSelectMode(mode) }
+                        .padding(horizontal = 4.dp, vertical = 6.dp)
+                        .testTag("mode_${app.id}_${mode.id}"),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Icon(
+                            imageVector = modeIcon,
+                            contentDescription = null,
+                            tint = if (isSelected) modeColor else TextMuted,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = mode.shortLabelHi,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = NotoSansDevanagariFontFamily,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                fontSize = 10.sp,
+                                lineHeight = 13.sp,
+                            ),
+                            color = if (isSelected) TextPrimary else TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
 
-        AppPolicySwitchRow(
-            icon = Icons.Rounded.AutoAwesome,
-            title = "ऑटो-रिप्लाई",
-            subtitle = "4 सेकंड चुप्पी पर अपने-आप छोटा संदेश भेजे (20 मिनट कूलडाउन)",
-            checked = policy.autoReply,
-            accentColor = SignalAmber,
-            testTag = "switch_${app.id}_auto_reply",
-            onCheckedChange = onToggleAutoReply,
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Text(
+            text = if (policy.readAloud) {
+                policy.replyMode.descriptionHi
+            } else {
+                "यह ऐप अभी बंद है — नोटिफिकेशन नहीं पढ़े जाएंगे।"
+            },
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = NotoSansDevanagariFontFamily,
+                fontSize = 10.5.sp,
+                lineHeight = 15.sp,
+            ),
+            color = if (policy.readAloud) TextSecondary else TextMuted,
         )
     }
 }

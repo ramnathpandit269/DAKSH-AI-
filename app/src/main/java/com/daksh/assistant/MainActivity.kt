@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -13,6 +14,7 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.DisposableEffect
@@ -118,6 +120,69 @@ class MainActivity : ComponentActivity() {
                 var startAgentReplyMicAfterGrant by remember { mutableStateOf(false) }
                 var startChatMicAfterGrant by remember { mutableStateOf(false) }
                 var launchVisionAfterCameraGrant by remember { mutableStateOf(false) }
+
+                val handleAttachmentUri: (Uri) -> Unit = { uri ->
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        val maxBytes = 4 * 1024 * 1024
+                        val attachment = runCatching {
+                            val mime = contentResolver.getType(uri)?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+                            var displayName = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { "attachment" } ?: "attachment"
+                            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                                if (c.moveToFirst()) {
+                                    val col = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                                    if (col >= 0) {
+                                        val queried = c.getString(col)
+                                        if (!queried.isNullOrBlank()) displayName = queried
+                                    }
+                                }
+                            }
+                            val bytes = contentResolver.openInputStream(uri)?.use { stream ->
+                                val out = java.io.ByteArrayOutputStream()
+                                val buf = ByteArray(8192)
+                                var total = 0
+                                while (true) {
+                                    val n = stream.read(buf)
+                                    if (n <= 0) break
+                                    total += n
+                                    if (total > maxBytes) {
+                                        throw IllegalStateException("FILE_TOO_LARGE")
+                                    }
+                                    out.write(buf, 0, n)
+                                }
+                                out.toByteArray()
+                            } ?: throw IllegalStateException("UNREADABLE")
+                            com.daksh.assistant.ui.ChatAttachment(
+                                displayName = displayName,
+                                mimeType = mime,
+                                bytes = bytes,
+                                isImage = mime.startsWith("image/", ignoreCase = true),
+                            )
+                        }
+                        withContext(Dispatchers.Main) {
+                            attachment.onSuccess { viewModel.onChatAttachmentSelected(it) }
+                            attachment.onFailure { err ->
+                                val msg = if (err.message == "FILE_TOO_LARGE") {
+                                    "फ़ाइल 4 MB से बड़ी है — कृपया छोटी फ़ाइल चुनें।"
+                                } else {
+                                    "फ़ाइल पढ़ी नहीं जा सकी।"
+                                }
+                                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                }
+
+                val chatImagePicker = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.PickVisualMedia(),
+                ) { uri ->
+                    if (uri != null) handleAttachmentUri(uri)
+                }
+
+                val chatDocumentPicker = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocument(),
+                ) { uri ->
+                    if (uri != null) handleAttachmentUri(uri)
+                }
 
                 LaunchedEffect(Unit) {
                     viewModel.externalAppLaunchEvents.collect {
@@ -436,6 +501,9 @@ class MainActivity : ComponentActivity() {
                     onToggleWhatsAppConfirmBeforeSend = viewModel::onToggleWhatsAppConfirmBeforeSend,
                     onToggleVoiceBoost = viewModel::onToggleVoiceBoost,
                     onToggleHighAccuracyAudio = viewModel::onToggleHighAccuracyAudio,
+                    onToggleLivePersonaUiMode = viewModel::onToggleLivePersonaUiMode,
+                    onToggleLiveSessionLogging = viewModel::onToggleLiveSessionLogging,
+                    onToggleGeminiLiveAudio = viewModel::onToggleGeminiLiveAudio,
                     agentTimelineState = agentTimelineState,
                     agentInlineReplyInput = agentInlineReplyInput,
                     isAgentPromptListening = isAgentPromptListening,
@@ -471,6 +539,15 @@ class MainActivity : ComponentActivity() {
                     onAgentInlineReplySubmitted = viewModel::onAgentInlineReplySubmitted,
                     onAgentQuickConfirmBlocked = viewModel::onAgentQuickConfirmBlocked,
                     onChatInputChanged = viewModel::onChatInputChanged,
+                    onPickChatImageClicked = {
+                        chatImagePicker.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                        )
+                    },
+                    onPickChatDocumentClicked = {
+                        chatDocumentPicker.launch(arrayOf("image/*", "application/pdf", "text/*"))
+                    },
+                    onClearChatAttachmentClicked = viewModel::onClearChatAttachment,
                     onChatMicClicked = {
                         if (hasMicPermission() || uiState.isChatListening) {
                             viewModel.onChatMicClicked()

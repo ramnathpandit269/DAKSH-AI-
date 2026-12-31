@@ -68,7 +68,7 @@ object PersonaRegistry {
             primaryColorHex = Color.parseColor("#00E5FF"),
             secondaryColorHex = Color.parseColor("#2979FF"),
             accentColorHex = Color.parseColor("#00B0FF"),
-            defaultVoice = PersonaVoiceGender.MALE,
+            defaultVoice = PersonaVoiceGender.FEMALE,
             pulseStyle = PersonaPulseStyle.TECH_RADAR,
             taskPollDelayMs = 250L,
             appLaunchSettleMs = 450L,
@@ -134,7 +134,108 @@ object PersonaRegistry {
             appLaunchSettleMs = 450L,
             replyPaceHint = "Fast, crisp, energetic replies.",
         ),
+        PersonaConfig(
+            id = "friday",
+            codeName = "FRIDAY",
+            hindiName = "फ्राइडे",
+            styleBadge = "Cyber",
+            styleSubtitle = "Tactical",
+            primaryColorHex = Color.parseColor("#00E5FF"),
+            secondaryColorHex = Color.parseColor("#0091EA"),
+            accentColorHex = Color.parseColor("#80D8FF"),
+            defaultVoice = PersonaVoiceGender.FEMALE,
+            pulseStyle = PersonaPulseStyle.TECH_RADAR,
+            taskPollDelayMs = 220L,
+            appLaunchSettleMs = 450L,
+            replyPaceHint = "Crisp, witty, hyper-efficient tactical replies.",
+        ),
+        PersonaConfig(
+            id = "venom",
+            codeName = "VENOM",
+            hindiName = "वेनम",
+            styleBadge = "Symbiote",
+            styleSubtitle = "Intense",
+            primaryColorHex = Color.parseColor("#00FF66"),
+            secondaryColorHex = Color.parseColor("#0B5D2A"),
+            accentColorHex = Color.parseColor("#69F0AE"),
+            defaultVoice = PersonaVoiceGender.MALE,
+            pulseStyle = PersonaPulseStyle.FLUID_WAVE,
+            taskPollDelayMs = 230L,
+            appLaunchSettleMs = 450L,
+            replyPaceHint = "Deep, bold, sharp, concise replies.",
+        ),
     )
+
+    /**
+     * Strict name-based gender slot mapping requested for voice sync:
+     * - Female Voice Slot: Jarvis, Maya, Nabo/Nova, Friday
+     * - Male Voice Slot: Ultron, Rudra, Venom
+     */
+    fun strictVoiceGenderFor(personaId: String?): PersonaVoiceGender? =
+        when (personaId?.trim()?.lowercase()) {
+            "jarvis", "maya", "nabo", "nova", "friday" -> PersonaVoiceGender.FEMALE
+            "ultron", "rudra", "venom" -> PersonaVoiceGender.MALE
+            else -> null
+        }
+
+    val livePersonaOrder: List<String> = listOf("daksh", "maya", "friday", "ultron", "rudra", "venom")
+
+    val livePersonaPresets: List<PersonaConfig>
+        get() = livePersonaOrder.mapNotNull { id -> presets.firstOrNull { it.id == id } }
+
+    fun liveGreetingFor(persona: PersonaConfig, userTitle: String): String =
+        when (persona.id.lowercase()) {
+            "maya" -> "जी $userTitle, माया आ गई हूँ। बताइए क्या करना है?"
+            "friday" -> "फ्राइडे ऑनलाइन है, $userTitle। सभी सिस्टम तैयार हैं।"
+            "ultron" -> "अल्ट्रॉन एक्टिव है, $userTitle। आदेश दीजिए।"
+            "rudra" -> "रुद्र तैयार है, $userTitle। बोलिए क्या काम पूरा करना है?"
+            "venom" -> "वेनम मोड चालू है, $userTitle। बताओ, अभी क्या करें?"
+            "jarvis" -> "जार्विस ऑनलाइन है, $userTitle। मैं सुन रहा हूँ।"
+            else -> "दक्ष तैयार है, $userTitle। बोलिए क्या मदद करूँ?"
+        }
+
+    fun matchVoicePersonaSwitch(rawInput: String): PersonaConfig? {
+        val cleaned = rawInput.trim()
+            .lowercase()
+            .replace(Regex("""[।,.!?]+$"""), "")
+            .trim()
+        if (cleaned.length < 3 || cleaned.length > 64) return null
+
+        val hasActionCue = Regex(
+            """(?:को\s*बुलाओ|को\s*भेजो|को\s*लाओ|एक्टिवेट|एक्टिव|चालू|मोड|बदलो|स्विच|ko\s*bulao|ko\s*bhejo|ko\s*lao|activate|switch|change|mode|call|summon|bring|on\s*karo|chalu\s*karo|active\s*karo)""",
+            RegexOption.IGNORE_CASE,
+        ).containsMatchIn(cleaned)
+
+        val exactOnly = setOf(
+            "daksh", "दक्ष", "jarvis", "जार्विस",
+            "maya", "माया",
+            "nabo", "नबो", "नाबो", "nova", "नोवा",
+            "friday", "फ्राइडे", "फ्रायडे",
+            "ultron", "अल्ट्रॉन", "अल्ट्रोन",
+            "rudra", "रुद्र", "रुद्रा",
+            "venom", "वेनम", "वीनम",
+        )
+        if (!hasActionCue && cleaned !in exactOnly) return null
+
+        // Avoid hijacking normal questions like "माया का मतलब क्या है" or "वेनम मूवी चलाओ"
+        if (Regex("""(?:मतलब|मूवी|movie|song|गाना|वीडियो|video|कौन\s*है|क्या\s*है|कैसे|history|story|कहानी)""", RegexOption.IGNORE_CASE).containsMatchIn(cleaned)) {
+            return null
+        }
+
+        val targetId = when {
+            Regex("""(?:माया|\bmaya\b)""").containsMatchIn(cleaned) -> "maya"
+            Regex("""(?:नबो|नाबो|नोवा|\bnabo\b|\bnova\b)""").containsMatchIn(cleaned) -> "nova"
+            Regex("""(?:फ्राइडे|फ्रायडे|\bfriday\b)""").containsMatchIn(cleaned) -> "friday"
+            Regex("""(?:अल्ट्रॉन|अल्ट्रोन|\bultron\b)""").containsMatchIn(cleaned) -> "ultron"
+            Regex("""(?:रुद्र|रुद्रा|\brudra\b)""").containsMatchIn(cleaned) -> "rudra"
+            Regex("""(?:वेनम|वीनम|\bvenom\b)""").containsMatchIn(cleaned) -> "venom"
+            Regex("""(?:जार्विस|\bjarvis\b)""").containsMatchIn(cleaned) -> "jarvis"
+            Regex("""(?:दक्ष|\bdaksh\b)""").containsMatchIn(cleaned) -> "daksh"
+            else -> null
+        } ?: return null
+
+        return findById(targetId)
+    }
 
     @Volatile
     private var initialized = false
@@ -164,8 +265,13 @@ object PersonaRegistry {
             _activePersonaFlow.value = resolved
 
             val voices = presets.associate { preset ->
-                val raw = prefs.getString("$KEY_VOICE_PREFIX${preset.id}", preset.defaultVoice.name)
-                val parsed = parseGender(raw, preset.defaultVoice)
+                val strict = strictVoiceGenderFor(preset.id)
+                val parsed = if (strict != null) {
+                    strict
+                } else {
+                    val raw = prefs.getString("$KEY_VOICE_PREFIX${preset.id}", preset.defaultVoice.name)
+                    parseGender(raw, preset.defaultVoice)
+                }
                 preset.id to parsed
             }
             _voiceMapFlow.value = voices
@@ -174,8 +280,11 @@ object PersonaRegistry {
         }
     }
 
-    fun findById(id: String?): PersonaConfig =
-        presets.firstOrNull { it.id.equals(id?.trim(), ignoreCase = true) } ?: presets.first()
+    fun findById(id: String?): PersonaConfig {
+        val normalized = id?.trim()?.lowercase()
+        val resolvedId = if (normalized == "nabo") "nova" else normalized
+        return presets.firstOrNull { it.id.equals(resolvedId, ignoreCase = true) } ?: presets.first()
+    }
 
     fun getActivePersona(context: Context? = null): PersonaConfig {
         if (context != null) {
@@ -187,13 +296,29 @@ object PersonaRegistry {
     fun setActivePersona(context: Context, personaId: String) {
         init(context)
         val resolved = findById(personaId)
+        val strictGender = strictVoiceGenderFor(resolved.id)
+        if (strictGender != null) {
+            val updated = _voiceMapFlow.value.toMutableMap().apply {
+                put(resolved.id, strictGender)
+            }
+            _voiceMapFlow.value = updated
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_ACTIVE_PERSONA_ID, resolved.id)
+                .putString("$KEY_VOICE_PREFIX${resolved.id}", strictGender.name)
+                .apply()
+        } else {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_ACTIVE_PERSONA_ID, resolved.id)
+                .apply()
+        }
         cachedActivePersona = resolved
         _activePersonaFlow.value = resolved
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_ACTIVE_PERSONA_ID, resolved.id)
-            .apply()
+        val effectiveGender = strictGender ?: (_voiceMapFlow.value[resolved.id] ?: resolved.defaultVoice)
+        com.daksh.assistant.voice.GeminiTtsClient.onAvatarGenderChanged(context.applicationContext, effectiveGender)
     }
 
     fun getVoiceForPersona(context: Context? = null, personaId: String): PersonaVoiceGender {
@@ -201,25 +326,26 @@ object PersonaRegistry {
             init(context)
         }
         val preset = findById(personaId)
-        return _voiceMapFlow.value[preset.id] ?: preset.defaultVoice
+        return strictVoiceGenderFor(preset.id) ?: (_voiceMapFlow.value[preset.id] ?: preset.defaultVoice)
     }
 
     fun getActiveVoiceGender(context: Context? = null): PersonaVoiceGender {
         val active = getActivePersona(context)
-        return getVoiceForPersona(context, active.id)
+        return strictVoiceGenderFor(active.id) ?: getVoiceForPersona(context, active.id)
     }
 
     fun setVoiceForPersona(context: Context, personaId: String, gender: PersonaVoiceGender) {
         init(context)
         val preset = findById(personaId)
+        val enforced = strictVoiceGenderFor(preset.id) ?: gender
         val updated = _voiceMapFlow.value.toMutableMap().apply {
-            put(preset.id, gender)
+            put(preset.id, enforced)
         }
         _voiceMapFlow.value = updated
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putString("$KEY_VOICE_PREFIX${preset.id}", gender.name)
+            .putString("$KEY_VOICE_PREFIX${preset.id}", enforced.name)
             .apply()
     }
 

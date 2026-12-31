@@ -211,6 +211,11 @@ fun SettingsTabScreen(
     onToggleWhatsAppConfirmBeforeSend: (Boolean) -> Unit = {},
     onToggleVoiceBoost: (Boolean) -> Unit = {},
     onToggleHighAccuracyAudio: (Boolean) -> Unit = {},
+    onToggleLivePersonaUiMode: (Boolean) -> Unit = {},
+    onToggleLiveSessionLogging: (Boolean) -> Unit = {},
+    onToggleGeminiLiveAudio: (Boolean) -> Unit = {},
+    onOpenChatHistoryShortcut: () -> Unit = {},
+    onOpenTaskLogsShortcut: () -> Unit = {},
     onToggleTool: (DakshTool, Boolean) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
 ) {
@@ -289,6 +294,19 @@ fun SettingsTabScreen(
                         SettingsHeaderRow(
                             reactorState = uiState.reactorState,
                             selectedModel = uiState.selectedModel,
+                        )
+
+                        LivePersonaModeSettingsCard(
+                            liveUiEnabled = uiState.livePersonaUiModeEnabled,
+                            sessionLoggingEnabled = uiState.liveSessionLoggingEnabled,
+                            useGeminiLiveAudio = uiState.useGeminiLiveAudio,
+                            hasGeminiKey = geminiKeyCount > 0 || uiState.hasSavedKey,
+                            activePersona = activePersona,
+                            onToggleLiveUiMode = onToggleLivePersonaUiMode,
+                            onToggleSessionLogging = onToggleLiveSessionLogging,
+                            onToggleGeminiLiveAudio = onToggleGeminiLiveAudio,
+                            onOpenChatHistory = onOpenChatHistoryShortcut,
+                            onOpenTaskLogs = onOpenTaskLogsShortcut,
                         )
 
                         SettingsMenuCard(
@@ -2390,6 +2408,231 @@ private fun PersonaGalleryLauncherButton(
                 color = personaAccent,
                 maxLines = 1,
             )
+        }
+    }
+}
+
+@Composable
+private fun LivePersonaModeSettingsCard(
+    liveUiEnabled: Boolean,
+    sessionLoggingEnabled: Boolean,
+    useGeminiLiveAudio: Boolean,
+    hasGeminiKey: Boolean,
+    activePersona: PersonaConfig,
+    onToggleLiveUiMode: (Boolean) -> Unit,
+    onToggleSessionLogging: (Boolean) -> Unit,
+    onToggleGeminiLiveAudio: (Boolean) -> Unit,
+    onOpenChatHistory: () -> Unit,
+    onOpenTaskLogs: () -> Unit,
+) {
+    val accent = Color(activePersona.primaryColorHex)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(InputSurface.copy(alpha = 0.86f))
+            .border(
+                width = 1.dp,
+                color = if (liveUiEnabled) accent.copy(alpha = 0.55f) else EmeraldSubtleBorder,
+                shape = RoundedCornerShape(16.dp),
+            )
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+            .testTag("live_persona_mode_settings_card"),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 10.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(accent.copy(alpha = 0.16f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Mic,
+                        contentDescription = null,
+                        tint = accent,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "Live Persona UI Mode (Jarvis 2.0)",
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontWeight = FontWeight.Bold,
+                        ),
+                        color = if (liveUiEnabled) TextPrimary else TextSecondary,
+                    )
+                    Text(
+                        text = "60fps full-screen voice mode · Daksh, Maya, Friday, Ultron, Rudra, Venom",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextMuted,
+                        maxLines = 2,
+                    )
+                }
+            }
+            Switch(
+                checked = liveUiEnabled,
+                onCheckedChange = onToggleLiveUiMode,
+                modifier = Modifier
+                    .semantics { contentDescription = "Toggle Live Persona UI Mode Jarvis 2.0" }
+                    .testTag("live_persona_ui_mode_switch"),
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = VoidBlack,
+                    checkedTrackColor = accent,
+                    uncheckedThumbColor = TextSecondary,
+                    uncheckedTrackColor = PanelElevated,
+                    uncheckedBorderColor = EmeraldSubtleBorder,
+                ),
+            )
+        }
+
+        HorizontalDivider(thickness = 1.dp, color = EmeraldSubtleBorder.copy(alpha = 0.65f))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(1.dp),
+            ) {
+                Text(
+                    text = "Live Session Logging",
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    color = TextSecondary,
+                )
+                Text(
+                    text = "केवल संक्षिप्त सारांश सेव करें ताकि स्पीड तेज़ रहे (बंद = जीरो लॉग)",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = NotoSansDevanagariFontFamily,
+                        fontSize = 10.5.sp,
+                    ),
+                    color = TextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Switch(
+                checked = sessionLoggingEnabled,
+                onCheckedChange = onToggleSessionLogging,
+                modifier = Modifier
+                    .semantics { contentDescription = "Toggle Live Session Logging" }
+                    .testTag("live_session_logging_switch"),
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = VoidBlack,
+                    checkedTrackColor = EmeraldPrimary,
+                    uncheckedThumbColor = TextSecondary,
+                    uncheckedTrackColor = PanelElevated,
+                    uncheckedBorderColor = EmeraldSubtleBorder,
+                ),
+            )
+        }
+
+        HorizontalDivider(thickness = 1.dp, color = EmeraldSubtleBorder.copy(alpha = 0.65f))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(1.dp),
+            ) {
+                Text(
+                    text = "Use Gemini Live Real-Time Audio",
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    color = if (useGeminiLiveAudio && hasGeminiKey) TextPrimary else TextSecondary,
+                )
+                Text(
+                    text = if (hasGeminiKey) {
+                        "Bidirectional WebSocket voice + barge-in (auto-fallback if unavailable)"
+                    } else {
+                        "Add a Gemini API key to enable (uses REST + TTS fallback)"
+                    },
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 10.5.sp,
+                    ),
+                    color = TextMuted,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Switch(
+                checked = useGeminiLiveAudio,
+                onCheckedChange = onToggleGeminiLiveAudio,
+                modifier = Modifier
+                    .semantics { contentDescription = "Toggle Use Gemini Live Real-Time Audio" }
+                    .testTag("use_gemini_live_audio_switch"),
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = VoidBlack,
+                    checkedTrackColor = accent,
+                    uncheckedThumbColor = TextSecondary,
+                    uncheckedTrackColor = PanelElevated,
+                    uncheckedBorderColor = EmeraldSubtleBorder,
+                ),
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedButton(
+                onClick = onOpenChatHistory,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, EmeraldSubtleBorder),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("settings_shortcut_chat_history"),
+            ) {
+                Text(
+                    text = "Chat History",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TextPrimary,
+                    maxLines = 1,
+                )
+            }
+            OutlinedButton(
+                onClick = onOpenTaskLogs,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, EmeraldSubtleBorder),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("settings_shortcut_task_logs"),
+            ) {
+                Text(
+                    text = "Task Logs",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TextPrimary,
+                    maxLines = 1,
+                )
+            }
         }
     }
 }

@@ -19,6 +19,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.daksh.assistant.actions.QueryCleaner
 import com.daksh.assistant.data.UserPrefs
+import com.daksh.assistant.notifications.NotificationReplyHelper
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -224,7 +225,9 @@ class DakshAccessibilityService : AccessibilityService() {
 
     fun tryClickEnabledSendButton(): Boolean {
         val root = rootInActiveWindow ?: return false
-        val sendNode = findEnabledSubmitOrSendNode(root) ?: return false
+        val sendNode = findEnabledSubmitOrSendNode(root)
+            ?: findEditableInputNode(root)?.let { findIconOnlySendButtonRightOf(it) }
+            ?: return false
         return clickNodeHierarchy(sendNode) == RESULT_CLICKED
     }
 
@@ -606,6 +609,7 @@ class DakshAccessibilityService : AccessibilityService() {
         if (isCurrentScreenSensitive()) return false
         val node = indexedNodes[index] ?: return false
         if (isSensitiveNode(node)) return false
+        val sanitizedText = sanitizeOutgoingTextForCurrentApp(text)
         val typed = try {
             if (!node.refresh()) return false
             if (node.isPassword || isSensitiveNode(node)) return false
@@ -615,16 +619,16 @@ class DakshAccessibilityService : AccessibilityService() {
             node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
 
             val initialArgs = Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, sanitizedText)
             }
             val firstOk = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, initialArgs)
             if (!firstOk) {
-                copyToClipboard(text, "DAKSH_INPUT")
+                copyToClipboard(sanitizedText, "DAKSH_INPUT")
                 node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
             } else {
                 delay(WEB_INPUT_SETTLE_MS)
                 if (node.refresh() && !isCurrentScreenSensitive()) {
-                    val withSpace = if (text.endsWith(" ")) text else "$text "
+                    val withSpace = if (sanitizedText.endsWith(" ")) sanitizedText else "$sanitizedText "
                     val spaceArgs = Bundle().apply {
                         putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, withSpace)
                     }
@@ -663,10 +667,11 @@ class DakshAccessibilityService : AccessibilityService() {
             if (node.isPassword || isSensitiveNode(node)) return false
             if (!node.isEditable && !isEditTextClass(node)) return false
 
+            val sanitizedText = sanitizeOutgoingTextForCurrentApp(text)
             node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             val args = Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, sanitizedText)
             }
             val typed = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
             if (typed) {
@@ -674,7 +679,7 @@ class DakshAccessibilityService : AccessibilityService() {
                     {
                         try {
                             if (node.refresh() && !isCurrentScreenSensitive()) {
-                                val withSpace = if (text.endsWith(" ")) text else "$text "
+                                val withSpace = if (sanitizedText.endsWith(" ")) sanitizedText else "$sanitizedText "
                                 val spaceArgs = Bundle().apply {
                                     putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, withSpace)
                                 }
@@ -1347,35 +1352,33 @@ class DakshAccessibilityService : AccessibilityService() {
         if (visible) {
             val id = extractShortId(node).lowercase()
             val label = extractLabel(node).lowercase()
-            val matchesPlayerMarker = id.contains("watch_player") ||
-                id.contains("player_view") ||
-                id.contains("player_fragment") ||
-                id.contains("player_control") ||
-                id.contains("player_overlays") ||
-                id.contains("time_bar") ||
-                label.contains("pause video") ||
+            val rect = Rect()
+            val hasBounds = try {
+                node.getBoundsInScreen(rect)
+                !rect.isEmpty
+            } catch (_: Exception) {
+                false
+            }
+            val isUpperWatchSlot = hasBounds &&
+                rect.top < (displayHeight * 0.28f).toInt() &&
+                rect.height() >= (displayHeight * 0.16f).toInt()
+            val isExplicitWatchPlayer = (id.contains("watch_player") || id.contains("player_fragment")) && isUpperWatchSlot
+            val isPlayerControl = label.contains("pause video") ||
                 label.contains("play video") ||
-                label.contains("seek bar") ||
-                label.contains("वीडियो रोकें") ||
-                label.contains("वीडियो चलाएं") ||
                 label.contains("enter fullscreen") ||
                 label.contains("exit fullscreen") ||
-                label.contains("फ़ुलस्क्रीन")
-            if (matchesPlayerMarker) {
-                val rect = Rect()
-                val hasBounds = try {
-                    node.getBoundsInScreen(rect)
-                    !rect.isEmpty
-                } catch (_: Exception) {
-                    false
-                }
-                // Reject tiny collapsed bottom mini-player bars (height < 14% near bottom of screen)
-                val isCollapsedMiniPlayer = hasBounds &&
-                    rect.top > (displayHeight * 0.72f).toInt() &&
-                    rect.height() < (displayHeight * 0.14f).toInt()
-                if (!isCollapsedMiniPlayer) {
-                    return true
-                }
+                label.contains("वीडियो रोकें") ||
+                label.contains("वीडियो चलाएं") ||
+                label.contains("फ़ुलस्क्रीन") ||
+                id.contains("time_bar")
+            if (isExplicitWatchPlayer || (isPlayerControl && hasBounds && rect.top < (displayHeight * 0.45f).toInt())) {
+                return true
+            }
+            val matchesWeakMarker = id.contains("player_view") ||
+                id.contains("player_control") ||
+                id.contains("player_overlays")
+            if (matchesWeakMarker && isUpperWatchSlot && !hasScrollableFeedAncestor(node)) {
+                return true
             }
         }
         val count = try { node.childCount } catch (_: Exception) { 0 }
@@ -1384,6 +1387,207 @@ class DakshAccessibilityService : AccessibilityService() {
             if (hasYouTubePlayerNode(child, depth + 1, displayHeight)) return true
         }
         return false
+    }
+
+    private fun hasScrollableFeedAncestor(node: AccessibilityNodeInfo): Boolean {
+        var cur: AccessibilityNodeInfo? = try { node.parent } catch (_: Exception) { null }
+        var steps = 0
+        while (cur != null && steps < 6) {
+            val cls = cur.className?.toString().orEmpty()
+            if (cls.contains("RecyclerView", ignoreCase = true) || cls.contains("ListView", ignoreCase = true)) {
+                return true
+            }
+            cur = try { cur.parent } catch (_: Exception) { null }
+            steps += 1
+        }
+        return false
+    }
+
+    fun clickTargetByTextOrDescription(rawTarget: String): String {
+        val root = rootInActiveWindow ?: return RESULT_NOT_FOUND
+        if (isCurrentScreenSensitive()) return RESULT_BLOCKED_SENSITIVE
+        val needle = rawTarget.trim().lowercase()
+        if (needle.isEmpty()) return RESULT_NOT_FOUND
+        val needleTokens = needle.split(Regex("\\s+")).filter { it.length >= 2 }
+
+        var exactMatch: AccessibilityNodeInfo? = null
+        var partialMatch: AccessibilityNodeInfo? = null
+        var inspected = 0
+
+        fun visit(node: AccessibilityNodeInfo?) {
+            if (node == null || exactMatch != null || inspected >= 240) return
+            inspected += 1
+            val visible = try { node.isVisibleToUser } catch (_: Exception) { false }
+            if (visible && !isSensitiveNode(node)) {
+                val text = node.text?.toString()?.trim()?.lowercase().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+                if (text == needle || desc == needle) {
+                    exactMatch = node
+                    return
+                }
+                if (partialMatch == null) {
+                    val combined = "$text $desc".trim()
+                    if (combined.isNotEmpty() && (
+                        combined.contains(needle) ||
+                            (needleTokens.isNotEmpty() && needleTokens.all { combined.contains(it) })
+                        )
+                    ) {
+                        partialMatch = node
+                    }
+                }
+            }
+            val count = try { node.childCount } catch (_: Exception) { 0 }
+            for (i in 0 until count) {
+                val child = try { node.getChild(i) } catch (_: Exception) { null }
+                visit(child)
+                if (exactMatch != null) return
+            }
+        }
+        visit(root)
+        val chosen = exactMatch ?: partialMatch ?: return RESULT_NOT_FOUND
+        val status = clickNodeHierarchy(chosen)
+        lastClickStatus = status
+        return status
+    }
+
+    private fun sanitizeOutgoingTextForCurrentApp(raw: String): String {
+        val trimmed = raw.trim()
+        val pkg = getForegroundPackage().lowercase()
+        val isSocialApp = pkg == "com.whatsapp" ||
+            pkg == "com.whatsapp.w4b" ||
+            pkg == "com.instagram.android" ||
+            pkg == "org.telegram.messenger" ||
+            pkg == "org.telegram.messenger.web" ||
+            pkg == "com.facebook.orca" ||
+            pkg == "com.facebook.katana" ||
+            pkg == "com.google.android.youtube"
+        val looksLikeJsonEnvelope = trimmed.startsWith("{") && trimmed.endsWith("}") &&
+            (trimmed.contains("\"reply\"") || trimmed.contains("\"message\"") || trimmed.contains("\"text\""))
+        return if (isSocialApp || looksLikeJsonEnvelope) {
+            NotificationReplyHelper.cleanOutgoingReply(raw).ifBlank { raw }
+        } else {
+            raw
+        }
+    }
+
+    private fun clickTargetByIdContains(idNeedle: String): String {
+        val root = rootInActiveWindow ?: return RESULT_NOT_FOUND
+        if (isCurrentScreenSensitive()) return RESULT_BLOCKED_SENSITIVE
+        val needle = idNeedle.trim().lowercase()
+        if (needle.isEmpty()) return RESULT_NOT_FOUND
+        var hit: AccessibilityNodeInfo? = null
+        var inspected = 0
+        fun visit(node: AccessibilityNodeInfo?) {
+            if (node == null || hit != null || inspected >= 260) return
+            inspected += 1
+            val visible = try { node.isVisibleToUser } catch (_: Exception) { false }
+            if (visible && !isSensitiveNode(node)) {
+                val id = extractShortId(node).lowercase()
+                if (id.contains(needle) && !id.contains("count")) {
+                    hit = node
+                    return
+                }
+            }
+            val count = try { node.childCount } catch (_: Exception) { 0 }
+            for (i in 0 until count) {
+                visit(try { node.getChild(i) } catch (_: Exception) { null })
+                if (hit != null) return
+            }
+        }
+        visit(root)
+        val chosen = hit ?: return RESULT_NOT_FOUND
+        val status = clickNodeHierarchy(chosen)
+        lastClickStatus = status
+        return status
+    }
+
+    fun commentOnYouTubeVideo(commentText: String, onComplete: (String) -> Unit) {
+        val title = UserPrefs.getUserTitle(this)
+        val cleanComment = NotificationReplyHelper.cleanOutgoingReply(commentText).ifBlank { commentText.trim() }
+        mainHandler.post {
+            try {
+                if (isCurrentScreenSensitive()) {
+                    onComplete("$title, सुरक्षा के लिए यह स्क्रीन ऑटोमेट नहीं की जा सकती।")
+                    return@post
+                }
+                if (!isYouTubePlayerOpen()) {
+                    clickContentItemAtIndex(1)
+                }
+                mainHandler.postDelayed(
+                    {
+                        val openedComments = clickTargetByTextOrDescription("Comments") == RESULT_CLICKED ||
+                            clickTargetByTextOrDescription("कमेंट") == RESULT_CLICKED ||
+                            clickTargetByTextOrDescription("comment") == RESULT_CLICKED ||
+                            clickTargetByIdContains("comment_button") == RESULT_CLICKED ||
+                            clickTargetByIdContains("comments_entry") == RESULT_CLICKED
+                        if (!openedComments) {
+                            onComplete("$title, YouTube पर कमेंट सेक्शन नहीं मिला — कृपया कमेंट पर टैप करें।")
+                            return@postDelayed
+                        }
+                        mainHandler.postDelayed(
+                            {
+                                val alreadyEditable = findEditableInputNode(rootInActiveWindow)
+                                val focusedInput = alreadyEditable != null ||
+                                    clickTargetByTextOrDescription("Add a comment...") == RESULT_CLICKED ||
+                                    clickTargetByTextOrDescription("Add a comment") == RESULT_CLICKED ||
+                                    clickTargetByTextOrDescription("कमेंट जोड़ें") == RESULT_CLICKED ||
+                                    clickTargetByTextOrDescription("कमेंट लिखें") == RESULT_CLICKED
+                                if (!focusedInput) {
+                                    onComplete("$title, कमेंट बॉक्स खुला नहीं — कृपया 'Add a comment' पर टैप करें।")
+                                    return@postDelayed
+                                }
+                                mainHandler.postDelayed(
+                                    {
+                                        val inputNode = findEditableInputNode(rootInActiveWindow)
+                                        if (inputNode == null || !setTextOnNode(inputNode, cleanComment, submit = false)) {
+                                            onComplete("$title, कमेंट बॉक्स में टेक्स्ट लिख नहीं सका।")
+                                            return@postDelayed
+                                        }
+                                        mainHandler.postDelayed(
+                                            {
+                                                val liveRoot = rootInActiveWindow
+                                                val liveInput = findEditableInputNode(liveRoot)
+                                                val iconSend = liveInput?.let { findIconOnlySendButtonRightOf(it) }
+                                                val sent = (iconSend != null && clickNodeHierarchy(iconSend) == RESULT_CLICKED) ||
+                                                    clickTargetByTextOrDescription("Send") == RESULT_CLICKED ||
+                                                    clickTargetByTextOrDescription("भेजें") == RESULT_CLICKED ||
+                                                    clickTargetByTextOrDescription("Post") == RESULT_CLICKED ||
+                                                    tryClickEnabledSendButton()
+                                                if (sent) {
+                                                    onComplete("$title, वीडियो पर आपका कमेंट पोस्ट कर दिया है।")
+                                                } else {
+                                                    onComplete("$title, कमेंट लिख दिया है — कृपया Send बटन दबा दीजिए।")
+                                                }
+                                            },
+                                            600L,
+                                        )
+                                    },
+                                    550L,
+                                )
+                            },
+                            700L,
+                        )
+                    },
+                    800L,
+                )
+            } catch (_: Exception) {
+                onComplete("$title, कमेंट करते समय दिक्कत आई।")
+            }
+        }
+    }
+
+    private fun findEditableInputNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        if (node.isVisibleToUser && (node.isEditable || isEditTextClass(node)) && !isSensitiveNode(node)) {
+            return node
+        }
+        val count = try { node.childCount } catch (_: Exception) { 0 }
+        for (i in 0 until count) {
+            val child = try { node.getChild(i) } catch (_: Exception) { null }
+            val hit = findEditableInputNode(child)
+            if (hit != null) return hit
+        }
+        return null
     }
 
     fun clickNodeDirect(node: AccessibilityNodeInfo): String = clickNodeHierarchy(node)
@@ -1586,6 +1790,79 @@ class DakshAccessibilityService : AccessibilityService() {
             if (found != null) return found
         }
         return null
+    }
+
+    /**
+     * Spatial fallback for icon-only Send buttons positioned immediately to the right of an active
+     * comment/message EditText (e.g., YouTube Comments sheet & Instagram DMs).
+     */
+    private fun findIconOnlySendButtonRightOf(inputNode: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        return try {
+            if (!inputNode.refresh()) return null
+            val editRect = Rect()
+            inputNode.getBoundsInScreen(editRect)
+            if (editRect.isEmpty || editRect.width() < 24 || editRect.height() < 16) return null
+
+            val ignoredHints = listOf("emoji", "sticker", "gif", "camera", "gallery", "mic", "voice", "record", "attach", "clear", "close")
+            var preferredCandidate: AccessibilityNodeInfo? = null
+            var preferredRightScore = Int.MIN_VALUE
+            var fallbackCandidate: AccessibilityNodeInfo? = null
+            var fallbackRightScore = Int.MIN_VALUE
+
+            var ancestor: AccessibilityNodeInfo? = inputNode.parent
+            var level = 0
+            while (ancestor != null && level < 4) {
+                val visited = mutableListOf<AccessibilityNodeInfo>()
+                fun collect(n: AccessibilityNodeInfo?, depth: Int) {
+                    if (n == null || depth > 4 || visited.size >= 60) return
+                    visited.add(n)
+                    val c = try { n.childCount } catch (_: Exception) { 0 }
+                    for (i in 0 until c) {
+                        collect(try { n.getChild(i) } catch (_: Exception) { null }, depth + 1)
+                    }
+                }
+                collect(ancestor, 0)
+
+                for (cand in visited) {
+                    if (cand == inputNode) continue
+                    val visible = try { cand.isVisibleToUser } catch (_: Exception) { false }
+                    if (!visible || !cand.isEnabled || !cand.isClickable || cand.isEditable || isEditTextClass(cand) || isSensitiveNode(cand)) {
+                        continue
+                    }
+                    val r = Rect()
+                    cand.getBoundsInScreen(r)
+                    if (r.isEmpty || r.width() < 24 || r.height() < 24 || r.width() > 320 || r.height() > 260) {
+                        continue
+                    }
+                    val toTheRight = r.left >= editRect.right - 28 && r.centerX() > editRect.centerX()
+                    val verticalOverlap = r.bottom >= editRect.top - 48 && r.top <= editRect.bottom + 48
+                    if (!toTheRight || !verticalOverlap) continue
+
+                    val combined = "${extractLabel(cand)} ${cand.contentDescription ?: ""} ${extractShortId(cand)}".lowercase()
+                    val explicitSend = combined.contains("send") || combined.contains("post") ||
+                        combined.contains("submit") || combined.contains("भेज")
+                    val looksIgnored = !explicitSend && ignoredHints.any { combined.contains(it) }
+                    if (looksIgnored) continue
+
+                    // Prefer rightmost explicit send icon; otherwise rightmost non-ignored clickable button
+                    val score = r.right + if (explicitSend) 10000 else 0
+                    if (explicitSend && score > preferredRightScore) {
+                        preferredRightScore = score
+                        preferredCandidate = cand
+                    } else if (score > fallbackRightScore) {
+                        fallbackRightScore = score
+                        fallbackCandidate = cand
+                    }
+                }
+                if (preferredCandidate != null) return preferredCandidate
+                if (fallbackCandidate != null) return fallbackCandidate
+                ancestor = ancestor.parent
+                level += 1
+            }
+            preferredCandidate ?: fallbackCandidate
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun findSearchSubmitNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
@@ -2144,42 +2421,9 @@ class DakshAccessibilityService : AccessibilityService() {
     }
 
     fun clickDirectNodeSafe(node: AccessibilityNodeInfo): String {
-        return try {
-            if (isCurrentScreenSensitive()) {
-                lastClickStatus = RESULT_BLOCKED_SENSITIVE
-                return RESULT_BLOCKED_SENSITIVE
-            }
-            if (!node.refresh()) return RESULT_NOT_FOUND
-            if (isSensitiveNode(node)) {
-                lastClickStatus = RESULT_BLOCKED_SENSITIVE
-                return RESULT_BLOCKED_SENSITIVE
-            }
-            var candidate: AccessibilityNodeInfo? = node
-            var depth = 0
-            while (candidate != null && depth <= 3) {
-                if (isSensitiveNode(candidate)) {
-                    lastClickStatus = RESULT_BLOCKED_SENSITIVE
-                    return RESULT_BLOCKED_SENSITIVE
-                }
-                if (candidate.isClickable) {
-                    val ok = candidate.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    if (ok) {
-                        lastClickStatus = RESULT_CLICKED
-                        return RESULT_CLICKED
-                    }
-                    break
-                }
-                candidate = candidate.parent
-                depth += 1
-            }
-            val ok = node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            val status = if (ok || tapNodeBoundsCenter(node)) RESULT_CLICKED else RESULT_FAILED
-            lastClickStatus = status
-            status
-        } catch (_: Exception) {
-            lastClickStatus = RESULT_FAILED
-            RESULT_FAILED
-        }
+        val status = clickNodeHierarchy(node)
+        lastClickStatus = status
+        return status
     }
 
     /**

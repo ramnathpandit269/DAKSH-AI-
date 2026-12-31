@@ -94,6 +94,6 @@ class ChatRepository(private val chatDao: ChatDao) {
     }
 
     companion object {
-        const val DEFAULT_CONTEXT_WINDOW = 10
+        const val DEFAULT_CONTEXT_WINDOW = 16
     }
 }

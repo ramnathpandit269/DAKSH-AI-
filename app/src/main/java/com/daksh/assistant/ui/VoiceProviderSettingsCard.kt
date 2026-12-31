@@ -101,6 +101,7 @@ import com.daksh.assistant.ui.theme.VoidBlack
 import com.daksh.assistant.voice.ElevenLabsSynthesisResult
 import com.daksh.assistant.voice.ElevenLabsVoiceClient
 import com.daksh.assistant.voice.ElevenLabsVoiceFetchResult
+import com.daksh.assistant.voice.FillerVoiceEngine
 import com.daksh.assistant.voice.GeminiSynthesisResult
 import com.daksh.assistant.voice.GeminiTtsClient
 import com.daksh.assistant.voice.GeminiVoicePreviewPlayer
@@ -145,6 +146,8 @@ internal fun VoiceProviderSettingsPanel(
     val expressiveModeEnabled by GeminiTtsClient.expressiveModeEnabledFlow.collectAsStateWithLifecycle()
     val geminiMaleVoice by GeminiTtsClient.maleVoiceNameFlow.collectAsStateWithLifecycle()
     val geminiFemaleVoice by GeminiTtsClient.femaleVoiceNameFlow.collectAsStateWithLifecycle()
+    val lastSpokenEngine by FillerVoiceEngine.lastSpokenEngineFlow.collectAsStateWithLifecycle()
+    val lastSpokenEngineReason by FillerVoiceEngine.lastSpokenEngineReasonFlow.collectAsStateWithLifecycle()
 
     val allManagedKeys by ApiKeyManager.keysFlow.collectAsStateWithLifecycle()
     val elevenKeys = remember(allManagedKeys) {
@@ -306,6 +309,52 @@ internal fun VoiceProviderSettingsPanel(
                     enabled = true,
                     accentColor = SignalAmber,
                 )
+            }
+
+            if (lastSpokenEngine != FillerVoiceEngine.ActiveVoiceEngine.IDLE) {
+                Spacer(modifier = Modifier.height(8.dp))
+                val engColor = when (lastSpokenEngine) {
+                    FillerVoiceEngine.ActiveVoiceEngine.ELEVENLABS -> SignalEmerald
+                    FillerVoiceEngine.ActiveVoiceEngine.GEMINI_LIVE,
+                    FillerVoiceEngine.ActiveVoiceEngine.GEMINI_TTS -> TealCyan
+                    FillerVoiceEngine.ActiveVoiceEngine.ANDROID_FALLBACK -> SignalAmber
+                    FillerVoiceEngine.ActiveVoiceEngine.IDLE -> TextMuted
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(engColor.copy(alpha = 0.12f))
+                        .border(1.dp, engColor.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                        .testTag("settings_active_voice_engine_indicator"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.GraphicEq,
+                        contentDescription = null,
+                        tint = engColor,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = buildString {
+                            append("Last spoke via: ${lastSpokenEngine.label}")
+                            if (lastSpokenEngineReason.isNotBlank()) {
+                                append(" (")
+                                append(lastSpokenEngineReason.take(64))
+                                append(")")
+                            }
+                        },
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontSize = 10.sp,
+                        ),
+                        color = engColor,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.height(10.dp))

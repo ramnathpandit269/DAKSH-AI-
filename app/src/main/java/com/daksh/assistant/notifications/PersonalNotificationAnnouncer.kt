@@ -45,6 +45,7 @@ class PersonalNotificationAnnouncer(
 
     fun onNewPersonalMessage(record: PersonalMessageRecord) {
         mainHandler.post {
+            // Read live SharedPreferences strictly so any toggle change applies immediately
             val initialPolicy = NotificationPrefs.getAppPolicyForPackage(appContext, record.packageName)
                 ?: return@post
             if (!initialPolicy.anyEnabled) return@post
@@ -73,6 +74,14 @@ class PersonalNotificationAnnouncer(
                         return@launch
                     }
 
+                    val targetLookupName = record.groupName.ifBlank { record.senderName }
+                    NotificationReplyHelper.recordSenderContext(
+                        packageName = record.packageName,
+                        senderOrGroup = targetLookupName,
+                        isIncoming = true,
+                        messageText = record.messageText,
+                    )
+
                     // Case 0: Explicit per-contact Auto-Chat Mode ON (strictly OFF by default)
                     val isAutoChatContact = (
                         record.packageName == NotificationRadarStore.PKG_WHATSAPP ||
@@ -81,19 +90,25 @@ class PersonalNotificationAnnouncer(
                         NotificationPrefs.isAutoChatEnabledForContact(appContext, record.senderName) &&
                         !NotificationReplyHelper.isAutomatedOrBusinessPromo(record.senderName, record.messageText)
                     if (isAutoChatContact) {
-                        handleAutoAiReply(record)
+                        handleSmartAutoReplySilently(
+                            record = record,
+                            silentMode = NotificationPrefs.isAutoReplySilentModeEnabled(appContext),
+                        )
                         return@launch
                     }
 
-                    // Case 1: Only Auto-Reply is ON (Read Aloud & Ask by Voice both OFF)
-                    if (!policy.readAloud && !policy.askByVoice && policy.autoReply) {
-                        scheduleNoMicAutoReplyFallback(record)
+                    val activeMode = policy.replyMode
+                    val silentMode = NotificationPrefs.isAutoReplySilentModeEnabled(appContext)
+                    if (activeMode == NotificationReplyMode.SMART_AUTO_REPLY && silentMode) {
+                        // Silent (मौन) Mode: do NOT speak aloud; read context memory and send natural reply silently.
+                        handleSmartAutoReplySilently(record, silentMode = true)
                         return@launch
                     }
 
+                    val askForReply = activeMode == NotificationReplyMode.ASK_BEFORE_REPLY
                     val announcement = NotificationReplyHelper.buildAnnouncement(
                         record = record,
-                        askForReply = policy.askByVoice,
+                        askForReply = askForReply,
                     )
                     taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, announcement)
                     onStatusReplyText?.invoke(announcement)
@@ -102,33 +117,40 @@ class PersonalNotificationAnnouncer(
                     voiceEngine.speakFinal(announcement) {
                         if (!isActive) return@speakFinal
                         val livePolicy = NotificationPrefs.getAppPolicyForPackage(appContext, record.packageName)
-                        if (livePolicy == null || NotificationReplyHelper.isInPhoneCall(appContext)) {
+                        if (livePolicy == null ||
+                            !livePolicy.anyEnabled ||
+                            NotificationReplyHelper.isInPhoneCall(appContext)
+                        ) {
                             finishFlow(keepGlow = false)
                             return@speakFinal
                         }
 
-                        if (!livePolicy.askByVoice) {
-                            if (livePolicy.autoReply) {
-                                scheduleNoMicAutoReplyFallback(record)
-                            } else {
+                        when (livePolicy.replyMode) {
+                            NotificationReplyMode.READ_ALOUD_ONLY -> {
+                                // Strictly read aloud only — do NOT ask and do NOT reply.
                                 finishFlow(keepGlow = false)
                             }
-                            return@speakFinal
-                        }
 
-                        val hasMicPerm = ContextCompat.checkSelfPermission(
-                            appContext,
-                            Manifest.permission.RECORD_AUDIO,
-                        ) == PackageManager.PERMISSION_GRANTED
-                        if (!hasMicPerm) {
-                            if (livePolicy.autoReply) {
-                                scheduleNoMicAutoReplyFallback(record)
-                            } else {
-                                finishFlow(keepGlow = false)
+                            NotificationReplyMode.ASK_BEFORE_REPLY -> {
+                                val hasMicPerm = ContextCompat.checkSelfPermission(
+                                    appContext,
+                                    Manifest.permission.RECORD_AUDIO,
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (!hasMicPerm) {
+                                    finishFlow(keepGlow = false)
+                                    return@speakFinal
+                                }
+                                listenForSingleReply(record)
                             }
-                            return@speakFinal
+
+                            NotificationReplyMode.SMART_AUTO_REPLY -> {
+                                // Immediately generate human-like Gemini reply and send silently via RemoteInput.
+                                handleSmartAutoReplySilently(
+                                    record = record,
+                                    silentMode = NotificationPrefs.isAutoReplySilentModeEnabled(appContext),
+                                )
+                            }
                         }
-                        listenForSingleReply(record)
                     }
                 } catch (ce: CancellationException) {
                     throw ce
@@ -139,18 +161,8 @@ class PersonalNotificationAnnouncer(
         }
     }
 
-    private fun scheduleNoMicAutoReplyFallback(record: PersonalMessageRecord) {
-        listenTimeoutJob?.cancel()
-        listenTimeoutJob = scope.launch(Dispatchers.Main) {
-            delay(AUTO_REPLY_LISTEN_TIMEOUT_MS)
-            if (!isActive) return@launch
-            attemptSilentAutoReplyOnTimeout(record)
-        }
-    }
-
     private fun listenForSingleReply(record: PersonalMessageRecord) {
         if (!isActive) return
-        val autoReplyOn = NotificationPrefs.getAppPolicyForPackage(appContext, record.packageName)?.autoReply == true
         val handledOrCancelled = AtomicBoolean(false)
         val speechStarted = AtomicBoolean(false)
 
@@ -158,15 +170,11 @@ class PersonalNotificationAnnouncer(
 
         listenTimeoutJob?.cancel()
         listenTimeoutJob = scope.launch(Dispatchers.Main) {
-            delay(AUTO_REPLY_LISTEN_TIMEOUT_MS)
+            delay(ASK_LISTEN_TIMEOUT_MS)
             if (!isActive || speechStarted.get()) return@launch
             if (!handledOrCancelled.compareAndSet(false, true)) return@launch
             voiceEngine.stopListening()
-            if (autoReplyOn) {
-                attemptSilentAutoReplyOnTimeout(record)
-            } else {
-                finishFlow(keepGlow = false)
-            }
+            finishFlow(keepGlow = false)
         }
 
         voiceEngine.startListening(
@@ -179,24 +187,18 @@ class PersonalNotificationAnnouncer(
 
                 val cleaned = transcript.trim()
                 if (cleaned.isEmpty()) {
-                    val liveAutoReply = NotificationPrefs.getAppPolicyForPackage(appContext, record.packageName)?.autoReply == true
-                    if (liveAutoReply) {
-                        attemptSilentAutoReplyOnTimeout(record)
-                    } else {
-                        finishFlow(keepGlow = false)
-                    }
+                    finishFlow(keepGlow = false)
                     return@startListening
                 }
 
                 taskMemoryStore.logChat(TaskMemoryStore.ROLE_USER, cleaned)
                 when (val decision = NotificationReplyHelper.classifyFollowUpReply(cleaned)) {
                     FollowUpReplyDecision.Stop -> {
-                        // Explicit stop words ("रहने दो", "मत भेजो", "बंद करो") cancel without auto-reply.
                         finishFlow(keepGlow = false)
                     }
 
                     FollowUpReplyDecision.AutoAi -> {
-                        handleAutoAiReply(record)
+                        handleSmartAutoReplySilently(record, silentMode = false)
                     }
 
                     is FollowUpReplyDecision.Manual -> {
@@ -209,13 +211,7 @@ class PersonalNotificationAnnouncer(
                 listenTimeoutJob = null
                 if (!handledOrCancelled.compareAndSet(false, true)) return@startListening
                 voiceEngine.stopListening()
-                if (!isActive) return@startListening
-                val liveAutoReply = NotificationPrefs.getAppPolicyForPackage(appContext, record.packageName)?.autoReply == true
-                if (liveAutoReply && !speechStarted.get()) {
-                    attemptSilentAutoReplyOnTimeout(record)
-                } else {
-                    finishFlow(keepGlow = false)
-                }
+                finishFlow(keepGlow = false)
             },
             onAmplitude = { amp ->
                 if (isActive) {
@@ -232,79 +228,89 @@ class PersonalNotificationAnnouncer(
     }
 
     /**
-     * Silent RemoteInput auto-reply when user gave no response within ~4 seconds.
-     * Enforces: per-app toggle ON, never groups/promos/OTP, 20-min cooldown per contact,
-     * and NEVER opens any app screen.
+     * Generates a natural 1st-person Hindi/Hinglish reply via Gemini (never disclosing AI/Daksh/assistant)
+     * and sends it silently via RemoteInput WITHOUT opening any screen or showing any popup.
      */
-    private fun attemptSilentAutoReplyOnTimeout(record: PersonalMessageRecord) {
-        if (!isActive) return
-        val policy = NotificationPrefs.getAppPolicyForPackage(appContext, record.packageName)
-        if (policy == null || !policy.autoReply) {
-            finishFlow(keepGlow = false)
-            return
-        }
-        if (NotificationReplyHelper.isAutomatedOrBusinessPromo(record.senderName, record.messageText)) {
-            finishFlow(keepGlow = false)
-            return
-        }
-        if (!NotificationPrefs.canAutoReplyToSender(appContext, record.packageName, record.senderName)) {
-            finishFlow(keepGlow = false)
-            return
-        }
-
-        val autoReplyText = NotificationPrefs.getWhatsAppAutoReplyText(appContext)
-        val sent = NotificationRadarService.sendAutoReply(
-            notifKey = record.notifKey,
-            packageName = record.packageName,
-            senderName = record.senderName,
-            replyText = autoReplyText,
-        )
-
-        if (sent) {
-            NotificationPrefs.recordAutoReplySent(appContext, record.packageName, record.senderName)
-            speakAndFinish("${record.senderName} को ऑटो-रिप्लाई भेज दिया।")
-        } else {
-            // Do NOT open screen if notification is already gone / RemoteInput unavailable.
-            finishFlow(keepGlow = false)
-        }
-    }
-
-    private fun handleAutoAiReply(record: PersonalMessageRecord) {
+    private fun handleSmartAutoReplySilently(
+        record: PersonalMessageRecord,
+        silentMode: Boolean,
+    ) {
         activeJob?.cancel()
         activeJob = scope.launch(Dispatchers.Main) {
             try {
-                onGlowChanged(true, 0.14f)
+                if (NotificationReplyHelper.isAutomatedOrBusinessPromo(record.senderName, record.messageText)) {
+                    finishFlow(keepGlow = false)
+                    return@launch
+                }
+
+                val targetLookupName = record.groupName.ifBlank { record.senderName }
+                val appHindi = MessagingApp.resolveForPackage(appContext, record.packageName)?.hindiLabel
+                    ?: record.appLabel
+                val recentCtx = NotificationReplyHelper.formatRecentSenderContext(
+                    packageName = record.packageName,
+                    senderOrGroup = targetLookupName,
+                    excludeLatestIncoming = record.messageText,
+                )
+
+                if (!silentMode) {
+                    onGlowChanged(true, 0.14f)
+                }
                 val drafted = brainClient.draftPersonalMessageReply(
                     appLabel = record.appLabel,
                     senderName = record.senderName,
                     incomingMessage = record.messageText,
+                    conversationContext = recentCtx,
                 )
                 if (!isActive) return@launch
-                if (drafted.isNullOrBlank()) {
-                    val offlineReply = GeminiBrainClient.OFFLINE_FRIENDLY_REPLY_HI
-                    speakAndFinish(offlineReply)
+
+                val rawReply = if (!drafted.isNullOrBlank()) {
+                    drafted
+                } else {
+                    NotificationPrefs.getWhatsAppAutoReplyText(appContext)
+                }
+                val safeReply = NotificationReplyHelper.cleanOutgoingReply(
+                    NotificationReplyHelper.sanitizeAiDraftForSensitiveContent(
+                        incomingMessage = record.messageText,
+                        aiDraft = rawReply,
+                    ),
+                )
+                if (safeReply.isBlank()) {
+                    finishFlow(keepGlow = false)
                     return@launch
                 }
 
-                val safeReply = NotificationReplyHelper.sanitizeAiDraftForSensitiveContent(
-                    incomingMessage = record.messageText,
-                    aiDraft = drafted,
-                )
-                val spokenConfirm = "भेज दिया ${UserPrefs.getUserTitle(appContext)} — $safeReply"
                 val sent = NotificationRadarService.sendAutoReply(
                     notifKey = record.notifKey,
                     packageName = record.packageName,
-                    senderName = record.senderName,
+                    senderName = targetLookupName,
                     replyText = safeReply,
                 )
+
                 if (sent) {
-                    speakAndFinish(spokenConfirm)
-                } else {
-                    handleDismissedNotificationFallback(
-                        record = record,
-                        replyText = safeReply,
-                        sentSpeechReply = spokenConfirm,
+                    NotificationReplyHelper.recordSenderContext(
+                        packageName = record.packageName,
+                        senderOrGroup = targetLookupName,
+                        isIncoming = false,
+                        messageText = safeReply,
                     )
+                    NotificationPrefs.recordAutoReplySent(appContext, record.packageName, targetLookupName)
+                    val confirmText = "$appHindi पर $targetLookupName को रिप्लाई भेज दिया।"
+                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, "$confirmText (\"$safeReply\")")
+                    onStatusReplyText?.invoke(confirmText)
+                    if (!silentMode && NotificationPrefs.isConfirmAfterAutoReplyEnabled(appContext)) {
+                        voiceEngine.speakFinal(confirmText) {
+                            finishFlow(keepGlow = false)
+                        }
+                    } else {
+                        finishFlow(keepGlow = false)
+                    }
+                } else {
+                    // Never open any screen or popup during Smart Auto-Reply.
+                    taskMemoryStore.logChat(
+                        TaskMemoryStore.ROLE_ASSISTANT,
+                        "$appHindi पर $targetLookupName के लिए RemoteInput उपलब्ध नहीं था — ऑटो-रिप्लाई छोड़ा गया।",
+                    )
+                    finishFlow(keepGlow = false)
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -316,19 +322,33 @@ class PersonalNotificationAnnouncer(
 
     private fun handleManualReply(record: PersonalMessageRecord, manualReply: String) {
         if (!isActive) return
-        val spokenConfirm = "भेज दिया ${UserPrefs.getUserTitle(appContext)}।"
+        val targetLookupName = record.groupName.ifBlank { record.senderName }
+        val appHindi = MessagingApp.resolveForPackage(appContext, record.packageName)?.hindiLabel
+            ?: record.appLabel
+        val spokenConfirm = "$appHindi पर $targetLookupName को रिप्लाई भेज दिया।"
+        val cleanedManual = NotificationReplyHelper.cleanOutgoingReply(manualReply)
+        if (cleanedManual.isBlank()) {
+            finishFlow(keepGlow = false)
+            return
+        }
         val sent = NotificationRadarService.sendAutoReply(
             notifKey = record.notifKey,
             packageName = record.packageName,
-            senderName = record.senderName,
-            replyText = manualReply,
+            senderName = targetLookupName,
+            replyText = cleanedManual,
         )
         if (sent) {
+            NotificationReplyHelper.recordSenderContext(
+                packageName = record.packageName,
+                senderOrGroup = targetLookupName,
+                isIncoming = false,
+                messageText = cleanedManual,
+            )
             speakAndFinish(spokenConfirm)
         } else {
             handleDismissedNotificationFallback(
                 record = record,
-                replyText = manualReply,
+                replyText = cleanedManual,
                 sentSpeechReply = spokenConfirm,
             )
         }
@@ -366,7 +386,7 @@ class PersonalNotificationAnnouncer(
 
     private fun isDuplicateAnnouncement(record: PersonalMessageRecord): Boolean {
         val now = System.currentTimeMillis()
-        val sig = "${record.packageName.lowercase()}|${record.senderName.trim().lowercase()}|${record.messageText.trim().lowercase()}"
+        val sig = "${record.packageName.lowercase()}|${record.groupName.trim().lowercase()}|${record.senderName.trim().lowercase()}|${record.messageText.trim().lowercase()}"
         val prev = recentAnnouncementSignatures[sig]
         recentAnnouncementSignatures[sig] = now
         if (recentAnnouncementSignatures.size > 60) {
@@ -399,8 +419,8 @@ class PersonalNotificationAnnouncer(
     }
 
     companion object {
-        private const val ANNOUNCE_DELAY_MS = 600L
-        private const val AUTO_REPLY_LISTEN_TIMEOUT_MS = 4_000L
-        private const val DEDUPE_ANNOUNCEMENT_WINDOW_MS = 12_000L
+        private const val ANNOUNCE_DELAY_MS = 550L
+        private const val ASK_LISTEN_TIMEOUT_MS = 6_000L
+        private const val DEDUPE_ANNOUNCEMENT_WINDOW_MS = 10_000L
     }
 }

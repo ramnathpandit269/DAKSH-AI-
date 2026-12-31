@@ -423,6 +423,39 @@ object ContactMatcher {
             .take(maxResults.coerceIn(1, 10))
     }
 
+    fun scoreCandidate(rawQuery: String, displayName: String): Float {
+        val trimmedQuery = rawQuery.trim()
+        val trimmedName = displayName.trim()
+        if (trimmedQuery.isEmpty() || trimmedName.isEmpty()) return 0f
+        val cleanedQuery = stripFillerWords(trimmedQuery).ifBlank { trimmedQuery }
+        val queryTokens = tokenizeCleaned(cleanedQuery).ifEmpty { tokenizeCleaned(trimmedQuery) }
+        val queryPhoneticTokens = queryTokens.map { toPhoneticKey(it) }.filter { it.isNotEmpty() }
+        val querySkeletonTokens = queryPhoneticTokens.map { toConsonantSkeleton(it) }.filter { it.isNotEmpty() }
+        if (queryPhoneticTokens.isEmpty()) return 0f
+
+        val nameTokens = tokenizeCleaned(trimmedName)
+        val namePhoneticTokens = nameTokens.map { toPhoneticKey(it) }.filter { it.isNotEmpty() }
+        val nameSkeletonTokens = namePhoneticTokens.map { toConsonantSkeleton(it) }.filter { it.isNotEmpty() }
+        val entry = ContactEntry(
+            displayName = trimmedName,
+            number = "",
+            normalizedFull = nameTokens.joinToString(""),
+            phoneticFull = namePhoneticTokens.joinToString(""),
+            tokens = nameTokens,
+            phoneticTokens = namePhoneticTokens,
+            skeletonTokens = nameSkeletonTokens,
+        )
+        return scoreEntry(
+            entry = entry,
+            rawLower = trimmedQuery.lowercase(),
+            cleanedLower = cleanedQuery.lowercase(),
+            queryNormFull = queryTokens.joinToString(""),
+            queryPhoneticFull = queryPhoneticTokens.joinToString(""),
+            queryPhoneticTokens = queryPhoneticTokens,
+            querySkeletonTokens = querySkeletonTokens,
+        )
+    }
+
     private fun scoreEntry(
         entry: ContactEntry,
         rawLower: String,

@@ -51,6 +51,7 @@ object NotificationRadarStore {
 
     const val PKG_WHATSAPP = "com.whatsapp"
     const val PKG_WHATSAPP_BUSINESS = "com.whatsapp.w4b"
+    const val PKG_GMAIL = "com.google.android.gm"
 
     private val _unreadCountFlow = MutableStateFlow(0)
     val unreadCountFlow: StateFlow<Int> = _unreadCountFlow.asStateFlow()

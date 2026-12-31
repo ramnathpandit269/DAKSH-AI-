@@ -164,6 +164,9 @@ fun DakshScreen(
     onToggleWhatsAppConfirmBeforeSend: (Boolean) -> Unit = {},
     onToggleVoiceBoost: (Boolean) -> Unit = {},
     onToggleHighAccuracyAudio: (Boolean) -> Unit = {},
+    onToggleLivePersonaUiMode: (Boolean) -> Unit = {},
+    onToggleLiveSessionLogging: (Boolean) -> Unit = {},
+    onToggleGeminiLiveAudio: (Boolean) -> Unit = {},
     agentTimelineState: AgentTimelineUiState = AgentTimelineUiState(),
     agentInlineReplyInput: String = "",
     isAgentPromptListening: Boolean = false,
@@ -177,6 +180,9 @@ fun DakshScreen(
     onAgentInlineReplySubmitted: () -> Unit = {},
     onAgentQuickConfirmBlocked: () -> Unit = {},
     onChatInputChanged: (String) -> Unit = {},
+    onPickChatImageClicked: () -> Unit = {},
+    onPickChatDocumentClicked: () -> Unit = {},
+    onClearChatAttachmentClicked: () -> Unit = {},
     onChatMicClicked: () -> Unit = {},
     onChatSendClicked: () -> Unit = {},
     replayingChatMessageId: Long? = null,
@@ -186,9 +192,17 @@ fun DakshScreen(
 ) {
     var selectedTab by rememberSaveable { mutableStateOf(DakshTab.HOME) }
     var showPersonaGallery by rememberSaveable { mutableStateOf(false) }
+    var openedSettingsFromLive by rememberSaveable { mutableStateOf(false) }
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    val shouldHideFloatingBubble = selectedTab == DakshTab.SETTINGS || showPersonaGallery
+    val showLivePersonaScreen = uiState.livePersonaUiModeEnabled && !openedSettingsFromLive && !showPersonaGallery
+    val shouldHideFloatingBubble = selectedTab == DakshTab.SETTINGS || showPersonaGallery || showLivePersonaScreen
+
+    LaunchedEffect(uiState.livePersonaUiModeEnabled) {
+        if (!uiState.livePersonaUiModeEnabled) {
+            openedSettingsFromLive = false
+        }
+    }
 
     LaunchedEffect(shouldHideFloatingBubble) {
         FloatingDakshService.setBubbleHiddenForSettings(shouldHideFloatingBubble)
@@ -217,7 +231,11 @@ fun DakshScreen(
         showPersonaGallery = false
     }
 
-    BackHandler(enabled = !showPersonaGallery && selectedTab != DakshTab.HOME) {
+    BackHandler(enabled = uiState.livePersonaUiModeEnabled && openedSettingsFromLive && !showPersonaGallery) {
+        openedSettingsFromLive = false
+    }
+
+    BackHandler(enabled = !showPersonaGallery && !showLivePersonaScreen && !(uiState.livePersonaUiModeEnabled && openedSettingsFromLive) && selectedTab != DakshTab.HOME) {
         selectedTab = DakshTab.HOME
     }
 
@@ -229,6 +247,26 @@ fun DakshScreen(
             onSelectPersona = onSelectPersona,
             onSetPersonaVoice = onSetPersonaVoice,
             onBack = { showPersonaGallery = false },
+            modifier = modifier,
+        )
+        return
+    }
+
+    if (showLivePersonaScreen) {
+        LivePersonaVoiceScreen(
+            uiState = uiState,
+            activePersona = activePersona,
+            onSelectPersona = onSelectPersona,
+            onToggleLiveOrSpeak = onToggleLiveMode,
+            onStopClicked = {
+                if (uiState.isLiveMode || uiState.isListening || uiState.isAskingBrain || uiState.isSpeaking) {
+                    onToggleLiveMode()
+                }
+            },
+            onOpenSettings = {
+                selectedTab = DakshTab.SETTINGS
+                openedSettingsFromLive = true
+            },
             modifier = modifier,
         )
         return
@@ -284,6 +322,7 @@ fun DakshScreen(
                             streamingReply = uiState.brainAction?.replyHi,
                             isStreaming = uiState.isAskingBrain,
                             chatInput = uiState.chatInput,
+                            pendingAttachment = uiState.pendingChatAttachment,
                             isChatListening = uiState.isChatListening,
                             usageAccessNeeded = uiState.usageAccessNeeded,
                             notificationAccessNeeded = uiState.notificationAccessNeeded,
@@ -294,6 +333,9 @@ fun DakshScreen(
                             onSelectSession = onSelectChatSession,
                             onDeleteSession = onDeleteChatSession,
                             onChatInputChanged = onChatInputChanged,
+                            onPickImageClicked = onPickChatImageClicked,
+                            onPickDocumentClicked = onPickChatDocumentClicked,
+                            onClearAttachmentClicked = onClearChatAttachmentClicked,
                             onChatMicClicked = onChatMicClicked,
                             onChatSendClicked = onChatSendClicked,
                             replayingMessageId = replayingChatMessageId,
@@ -366,6 +408,22 @@ fun DakshScreen(
                             onToggleWhatsAppConfirmBeforeSend = onToggleWhatsAppConfirmBeforeSend,
                             onToggleVoiceBoost = onToggleVoiceBoost,
                             onToggleHighAccuracyAudio = onToggleHighAccuracyAudio,
+                            onToggleLivePersonaUiMode = { enabled ->
+                                onToggleLivePersonaUiMode(enabled)
+                                if (enabled) {
+                                    openedSettingsFromLive = false
+                                }
+                            },
+                            onToggleLiveSessionLogging = onToggleLiveSessionLogging,
+                            onToggleGeminiLiveAudio = onToggleGeminiLiveAudio,
+                            onOpenChatHistoryShortcut = {
+                                openedSettingsFromLive = true
+                                selectedTab = DakshTab.TASKS
+                            },
+                            onOpenTaskLogsShortcut = {
+                                openedSettingsFromLive = true
+                                selectedTab = DakshTab.TASKS
+                            },
                             onToggleTool = onToggleTool,
                         )
                     }

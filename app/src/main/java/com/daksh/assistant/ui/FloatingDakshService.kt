@@ -105,6 +105,7 @@ class FloatingDakshService : Service() {
 
     private var bubbleView: View? = null
     private var bubbleCoreView: View? = null
+    private var bubbleInnerContainer: FrameLayout? = null
     private var bubblePulseRingView: View? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
     private var bubbleEmblemImage: ImageView? = null
@@ -362,6 +363,7 @@ class FloatingDakshService : Service() {
                     updateBubbleAppearance(persona)
                     orbView?.setPersona(persona)
                     edgeGlowView?.setPersona(persona)
+                    updateForegroundPersonaNotification(persona)
                 }
             }
         }
@@ -370,6 +372,27 @@ class FloatingDakshService : Service() {
                 mainHandler.post {
                     orbView?.setCinematicDanceEnabled(enabled)
                     bubbleMiniOrbView?.setCinematicDanceEnabled(enabled)
+                }
+            }
+        }
+        serviceScope.launch {
+            UserPrefs.livePersonaUiModeFlow.collect {
+                mainHandler.post {
+                    updateBubbleAppearance(PersonaRegistry.getActivePersona(this@FloatingDakshService))
+                }
+            }
+        }
+        serviceScope.launch {
+            voiceEngine.isListening.collect { listening ->
+                mainHandler.post {
+                    val speakingNow = voiceEngine.isSpeaking.value || externalSpeaking.value
+                    bubbleMiniOrbView?.setMode(
+                        when {
+                            speakingNow -> OrbMode.SPEAKING
+                            listening -> OrbMode.LISTENING
+                            else -> OrbMode.IDLE
+                        },
+                    )
                 }
             }
         }
@@ -448,7 +471,9 @@ class FloatingDakshService : Service() {
             ring.scaleY = 1f
             ring.alpha = 0f
         }
-        bubbleMiniOrbView?.setMode(OrbMode.IDLE)
+        bubbleMiniOrbView?.setMode(
+            if (voiceEngine.isListening.value) OrbMode.LISTENING else OrbMode.IDLE,
+        )
     }
 
     private fun observeEdgeGlowSignals() {
@@ -461,6 +486,7 @@ class FloatingDakshService : Service() {
                 if (isOrbExpanded) {
                     orbView?.setAmplitude(mergedAmp)
                 }
+                bubbleMiniOrbView?.setAmplitude(mergedAmp)
             }
         }
         serviceScope.launch {
@@ -481,6 +507,7 @@ class FloatingDakshService : Service() {
                 if (isOrbExpanded) {
                     orbView?.setAmplitude(mergedAmp)
                 }
+                bubbleMiniOrbView?.setAmplitude(mergedAmp)
             }
         }
         serviceScope.launch {
@@ -667,7 +694,11 @@ class FloatingDakshService : Service() {
             gravity = Gravity.CENTER_VERTICAL
         }
         val title = TextView(this).apply {
-            text = "WhatsApp • ${state.senderName}"
+            text = if (state.packageName == com.daksh.assistant.notifications.NotificationRadarStore.PKG_GMAIL) {
+                "Gmail • ${state.senderName}"
+            } else {
+                "WhatsApp • ${state.senderName}"
+            }
             setTextColor(accent)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setSingleLine(true)
@@ -1124,7 +1155,18 @@ class FloatingDakshService : Service() {
         }
     }
 
-    private fun buildSilentNotification(): Notification {
+    private fun updateForegroundPersonaNotification(persona: PersonaConfig) {
+        try {
+            val nm = getSystemService(NotificationManager::class.java) ?: return
+            nm.notify(NOTIFICATION_ID, buildSilentNotification(persona))
+        } catch (_: Exception) {
+            // Ignore transient notification update errors when service is stopping.
+        }
+    }
+
+    private fun buildSilentNotification(
+        activePersona: PersonaConfig = PersonaRegistry.getActivePersona(this),
+    ): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
@@ -1145,10 +1187,13 @@ class FloatingDakshService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+        val titleText = "DAKSH • ${activePersona.codeName} Listening"
+        val bodyText = "Active: ${activePersona.hindiName} · Live voice & automation ready"
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(getString(R.string.notification_title))
-            .setContentText(getString(R.string.notification_text))
+            .setContentTitle(titleText)
+            .setContentText(bodyText)
             .setContentIntent(openPending)
             .setOngoing(true)
             .setSilent(true)
@@ -1218,10 +1263,11 @@ class FloatingDakshService : Service() {
             ),
         )
 
+        val useMiniOrb = activePersona.id != "daksh" || UserPrefs.isLivePersonaUiModeEnabled(this)
         val inner = FrameLayout(this).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(COLOR_VOID)
+                setColor(bubbleInnerBackdropColor(activePersona.id))
             }
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
@@ -1230,6 +1276,7 @@ class FloatingDakshService : Service() {
             }
             clipToOutline = true
         }
+        bubbleInnerContainer = inner
         val innerLp = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT,
@@ -1247,7 +1294,7 @@ class FloatingDakshService : Service() {
             setAmplitude(0f)
             isClickable = false
             isFocusable = false
-            visibility = if (activePersona.id == "daksh") View.GONE else View.VISIBLE
+            visibility = if (useMiniOrb) View.VISIBLE else View.GONE
         }
         bubbleMiniOrbView = miniOrb
         inner.addView(
@@ -1262,7 +1309,7 @@ class FloatingDakshService : Service() {
             setImageResource(R.drawable.daksh_neon_icon_1798295891592)
             scaleType = ImageView.ScaleType.CENTER_CROP
             contentDescription = activePersona.codeName
-            visibility = if (activePersona.id == "daksh") View.VISIBLE else View.GONE
+            visibility = if (useMiniOrb) View.GONE else View.VISIBLE
         }
         bubbleEmblemImage = emblemImage
         inner.addView(
@@ -1380,17 +1427,36 @@ class FloatingDakshService : Service() {
         }
         bubbleView?.contentDescription = persona.codeName
         core.contentDescription = persona.codeName
-        val isDefaultDaksh = persona.id == "daksh"
+        val useMiniOrb = persona.id != "daksh" || UserPrefs.isLivePersonaUiModeEnabled(this)
+        bubbleInnerContainer?.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(bubbleInnerBackdropColor(persona.id))
+        }
         bubbleEmblemImage?.apply {
             contentDescription = persona.codeName
-            visibility = if (isDefaultDaksh) View.VISIBLE else View.GONE
+            visibility = if (useMiniOrb) View.GONE else View.VISIBLE
+        }
+        val currentMode = when {
+            voiceEngine.isSpeaking.value || externalSpeaking.value -> OrbMode.SPEAKING
+            voiceEngine.isListening.value -> OrbMode.LISTENING
+            else -> OrbMode.IDLE
         }
         bubbleMiniOrbView?.apply {
             setPersona(persona)
-            setMode(OrbMode.IDLE)
-            setAmplitude(0f)
-            visibility = if (isDefaultDaksh) View.GONE else View.VISIBLE
+            setMode(currentMode)
+            setAmplitude(maxOf(voiceEngine.amplitude.value, externalGlowAmplitude.value))
+            visibility = if (useMiniOrb) View.VISIBLE else View.GONE
         }
+    }
+
+    private fun bubbleInnerBackdropColor(personaId: String): Int = when (personaId) {
+        "venom" -> Color.BLACK
+        "ultron" -> Color.parseColor("#120204")
+        "rudra" -> Color.parseColor("#160700")
+        "maya" -> Color.parseColor("#0D0314")
+        "friday" -> Color.parseColor("#020A14")
+        "jarvis", "nova" -> Color.parseColor("#040914")
+        else -> COLOR_VOID
     }
 
     private fun snapBubbleToEdge(
@@ -2300,7 +2366,21 @@ class FloatingDakshService : Service() {
                                     return@launch
                                 }
                                 val contactHint = decision.contact.ifBlank { decision.phone }.trim()
-                                if (targetApp.isBlank() && contactHint.isNotBlank()) {
+                                if (targetApp.contains("whatsapp", ignoreCase = true) && contactHint.isNotBlank()) {
+                                    val waCallRes = IntentActionRouter.executeWhatsAppVideoCallDirect(
+                                        context = this@FloatingDakshService,
+                                        contact = decision.contact,
+                                        phone = decision.phone,
+                                        dynamicSay = decision.say,
+                                        onAsyncReply = { followUp ->
+                                            taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, followUp)
+                                            finishOverlayActionSpeech(followUp, keepFollowUp = false)
+                                        },
+                                    )
+                                    collapseToBubble(keepGlow = false)
+                                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, waCallRes.reply)
+                                    finishOverlayActionSpeech(waCallRes.reply, keepFollowUp = false)
+                                } else if (targetApp.isBlank() && contactHint.isNotBlank()) {
                                     val dialReply = IntentActionRouter.executeVideoOrAudioDialerFallback(
                                         context = this@FloatingDakshService,
                                         target = contactHint,
@@ -2512,6 +2592,27 @@ class FloatingDakshService : Service() {
                                 }
                             }
 
+                            GeminiBrainClient.INTENT_MAPS -> {
+                                PendingTaskManager.clear()
+                                val dest = decision.query.trim()
+                                val mapReply = IntentActionRouter.executeWithCallback(
+                                    context = this@FloatingDakshService,
+                                    action = DakshAction(decision.say, GeminiBrainClient.ACTION_MAPS, dest, false),
+                                    userPrompt = transcript,
+                                ).reply
+                                collapseToBubble(keepGlow = false)
+                                logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, mapReply)
+                                finishOverlayActionSpeech(mapReply, keepFollowUp = false)
+                            }
+
+                            GeminiBrainClient.INTENT_GMAIL -> {
+                                PendingTaskManager.clear()
+                                val mailReply = IntentActionRouter.handleGmail(this@FloatingDakshService, decision.query, decision.say)
+                                collapseToBubble(keepGlow = false)
+                                logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, mailReply)
+                                finishOverlayActionSpeech(mailReply, keepFollowUp = false)
+                            }
+
                             "chrome_search" -> {
                                 PendingTaskManager.clear()
                                 if (!isToolEnabled(DakshTool.UNIVERSAL_APPS_PLAY_STORE)) {
@@ -2519,18 +2620,24 @@ class FloatingDakshService : Service() {
                                     return@launch
                                 }
                                 val chromeQuery = decision.query.ifBlank { decision.app.ifBlank { transcript } }
-                                val chromeGoal = if (IntentActionRouter.resolveKnownWebsiteUrl(chromeQuery) != null &&
-                                    IntentActionRouter.isOpenSiteOnlyIntent(transcript)
-                                ) {
-                                    chromeQuery
+                                val knownSiteUrl = IntentActionRouter.resolveKnownWebsiteUrl(chromeQuery)
+                                    ?: IntentActionRouter.resolveKnownWebsiteUrl(transcript)
+                                if (knownSiteUrl != null && IntentActionRouter.isOpenSiteOnlyIntent(transcript)) {
+                                    val directReply = IntentActionRouter.executeWithCallback(
+                                        context = this@FloatingDakshService,
+                                        action = DakshAction(decision.say, GeminiBrainClient.ACTION_CHROME, knownSiteUrl, false),
+                                        userPrompt = transcript,
+                                    ).reply
+                                    collapseToBubble(keepGlow = false)
+                                    logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, directReply)
+                                    finishOverlayActionSpeech(directReply, keepFollowUp = false)
                                 } else {
-                                    transcript
+                                    launchTaskLoopFromOverlay(
+                                        goal = transcript,
+                                        initialTargetApp = "chrome",
+                                        initialDynamicSay = decision.say,
+                                    )
                                 }
-                                launchTaskLoopFromOverlay(
-                                    goal = chromeGoal,
-                                    initialTargetApp = "chrome",
-                                    initialDynamicSay = decision.say,
-                                )
                             }
 
                             "task" -> {
@@ -3568,6 +3675,7 @@ class FloatingDakshService : Service() {
         isStatusPillAttached = false
         bubbleEmblemImage = null
         bubbleMiniOrbView = null
+        bubbleInnerContainer = null
         bubblePulseRingView = null
         bubbleCoreView = null
         bubbleView = null

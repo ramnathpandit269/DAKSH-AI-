@@ -101,6 +101,42 @@ object GeminiTtsClient {
             styleNote = "Clear, crisp & confident tone",
         ),
         GeminiVoiceOption(
+            voiceName = "Orus",
+            displayName = "Orus",
+            gender = PersonaVoiceGender.MALE,
+            styleNote = "Firm, authoritative & balanced tone",
+        ),
+        GeminiVoiceOption(
+            voiceName = "Alnilam",
+            displayName = "Alnilam",
+            gender = PersonaVoiceGender.MALE,
+            styleNote = "Steady, firm & articulate narration",
+        ),
+        GeminiVoiceOption(
+            voiceName = "Enceladus",
+            displayName = "Enceladus",
+            gender = PersonaVoiceGender.MALE,
+            styleNote = "Soft, warm & relaxed delivery",
+        ),
+        GeminiVoiceOption(
+            voiceName = "Umbriel",
+            displayName = "Umbriel",
+            gender = PersonaVoiceGender.MALE,
+            styleNote = "Easy-going, calm & friendly voice",
+        ),
+        GeminiVoiceOption(
+            voiceName = "Achird",
+            displayName = "Achird",
+            gender = PersonaVoiceGender.MALE,
+            styleNote = "Friendly, casual & approachable tone",
+        ),
+        GeminiVoiceOption(
+            voiceName = "Algieba",
+            displayName = "Algieba",
+            gender = PersonaVoiceGender.MALE,
+            styleNote = "Smooth, polished & composed delivery",
+        ),
+        GeminiVoiceOption(
             voiceName = "Aoede",
             displayName = "Aoede",
             gender = PersonaVoiceGender.FEMALE,
@@ -117,6 +153,54 @@ object GeminiTtsClient {
             displayName = "Leda",
             gender = PersonaVoiceGender.FEMALE,
             styleNote = "Gentle, bright & youthful tone",
+        ),
+        GeminiVoiceOption(
+            voiceName = "Zephyr",
+            displayName = "Zephyr",
+            gender = PersonaVoiceGender.FEMALE,
+            styleNote = "Bright, cheerful & energetic tone",
+        ),
+        GeminiVoiceOption(
+            voiceName = "Autonoe",
+            displayName = "Autonoe",
+            gender = PersonaVoiceGender.FEMALE,
+            styleNote = "Bright, lively & clear delivery",
+        ),
+        GeminiVoiceOption(
+            voiceName = "Callirrhoe",
+            displayName = "Callirrhoe",
+            gender = PersonaVoiceGender.FEMALE,
+            styleNote = "Easy-going, relaxed & warm tone",
+        ),
+        GeminiVoiceOption(
+            voiceName = "Despina",
+            displayName = "Despina",
+            gender = PersonaVoiceGender.FEMALE,
+            styleNote = "Smooth, gentle & poised voice",
+        ),
+        GeminiVoiceOption(
+            voiceName = "Erinome",
+            displayName = "Erinome",
+            gender = PersonaVoiceGender.FEMALE,
+            styleNote = "Clear, articulate & natural delivery",
+        ),
+        GeminiVoiceOption(
+            voiceName = "Gacrux",
+            displayName = "Gacrux",
+            gender = PersonaVoiceGender.FEMALE,
+            styleNote = "Mature, calm & reassuring tone",
+        ),
+        GeminiVoiceOption(
+            voiceName = "Laomedeia",
+            displayName = "Laomedeia",
+            gender = PersonaVoiceGender.FEMALE,
+            styleNote = "Upbeat, warm & friendly voice",
+        ),
+        GeminiVoiceOption(
+            voiceName = "Sulafat",
+            displayName = "Sulafat",
+            gender = PersonaVoiceGender.FEMALE,
+            styleNote = "Warm, comforting & expressive tone",
         ),
     )
 
@@ -342,10 +426,32 @@ object GeminiTtsClient {
 
     fun sanitizeForSpeech(raw: String): String {
         if (raw.isBlank()) return ""
-        return raw
+        val mathCleaned = com.daksh.assistant.brain.GeminiBrainClient.cleanLatexToUnicode(raw)
+        return mathCleaned
             .replace(Regex("```[\\s\\S]*?```"), " ")
             .replace(Regex("```[\\s\\S]*$"), " ")
             .replace(Regex("""\[([^\]]+)\]\([^)]+\)"""), "$1")
+            // Natural spoken math & Greek symbols
+            .replace("θ", " थीटा ")
+            .replace("α", " अल्फा ")
+            .replace("β", " बीटा ")
+            .replace("γ", " गामा ")
+            .replace("π", " पाई ")
+            .replace("√", " स्क्वायर रूट ")
+            .replace("×", " गुणा ")
+            .replace("÷", " बटा ")
+            .replace("±", " प्लस माइनस ")
+            .replace("≤", " से कम या बराबर ")
+            .replace("≥", " से ज़्यादा या बराबर ")
+            .replace("≠", " बराबर नहीं ")
+            .replace("≈", " लगभग ")
+            .replace("∞", " अनंत ")
+            .replace("°", " डिग्री ")
+            // Strip stray LaTeX/JSON/markdown punctuation so TTS sounds natural & human
+            .replace("$", "")
+            .replace("{", "")
+            .replace("}", "")
+            .replace("\\", "")
             .replace("`", "")
             .replace("_", " ")
             .replace(Regex("\\*+"), "")
@@ -542,7 +648,11 @@ object GeminiTtsClient {
 
     private fun resolvePersonaDirective(persona: PersonaConfig): String =
         when (persona.id.lowercase()) {
-            "ultron", "rudra" -> "Say confidently and clearly"
+            "ultron" -> "Say deeply, sharply, and commandingly"
+            "venom" -> "Say deeply, intensely, and clearly"
+            "rudra" -> "Say powerfully, confidently, and clearly"
+            "friday" -> "Say crisply, smartly, and warmly"
+            "maya" -> "Say warmly, softly, and expressively"
             "jarvis" -> "Say calmly and smartly"
             else -> "Say warmly and naturally"
         }

@@ -42,7 +42,8 @@ object WhatsAppChatCoordinator {
 
     fun onIncomingWhatsAppMessage(context: Context, record: PersonalMessageRecord) {
         if (record.packageName != NotificationRadarStore.PKG_WHATSAPP &&
-            record.packageName != NotificationRadarStore.PKG_WHATSAPP_BUSINESS
+            record.packageName != NotificationRadarStore.PKG_WHATSAPP_BUSINESS &&
+            record.packageName != NotificationRadarStore.PKG_GMAIL
         ) {
             return
         }
@@ -153,8 +154,10 @@ object WhatsAppChatCoordinator {
             }
             return@withContext null
         }
+        val channelName = if (state.packageName == NotificationRadarStore.PKG_GMAIL) "Gmail" else "WhatsApp"
         val prompt = buildString {
-            appendLine("You are drafting a short, polite, natural WhatsApp reply in Hindi/Hinglish (1 sentence, friendly tone, no quotes, no markdown).")
+            appendLine("Write a short, natural, human-like 1st-person $channelName reply in casual Hindi/Hinglish (1 concise sentence, no quotes, no markdown).")
+            appendLine("CRITICAL: Reply directly as the user themselves ('मैं', 'अभी', 'करता हूँ'). NEVER mention AI, assistant, bot, Daksh, or 'व्यस्त हैं' in 3rd person.")
             appendLine("Sender name: ${state.senderName}")
             if (state.lastIncomingText.isNotBlank()) {
                 appendLine("Incoming message: ${state.lastIncomingText}")
@@ -165,7 +168,7 @@ object WhatsAppChatCoordinator {
         }
         var rawReply: String? = null
         brain.askRawJson(
-            systemInstructionText = "Reply with ONLY a single plain short WhatsApp reply message in friendly Hindi/Hinglish. No JSON, no quotes, no extra commentary.",
+            systemInstructionText = "Reply ONLY as the user in 1st-person casual Hindi/Hinglish (1 short sentence). NEVER mention being an AI, assistant, bot, or Daksh. No JSON, no quotes, no extra commentary.",
             userText = prompt,
             escalationLevel = 0,
             strictHighQuota = false,
@@ -174,9 +177,8 @@ object WhatsAppChatCoordinator {
             onStatus = {},
             onResult = { rawReply = it },
         )
-        val sanitized = rawReply?.trim()
-            ?.removeSurrounding("\"")
-            ?.removeSurrounding("'")
+        val sanitized = rawReply
+            ?.let { NotificationReplyHelper.cleanOutgoingReply(it) }
             ?.let { NotificationReplyHelper.sanitizeAiDraftForSensitiveContent(state.lastIncomingText, it) }
             .orEmpty()
         if (sanitized.isBlank()) {
@@ -202,7 +204,7 @@ object WhatsAppChatCoordinator {
         replyText: String,
     ): String {
         val state = _activeChat.value ?: return "कोई सक्रिय WhatsApp चैट नहीं है।"
-        val cleaned = replyText.trim()
+        val cleaned = NotificationReplyHelper.cleanOutgoingReply(replyText)
         if (cleaned.isEmpty()) return "रिप्लाई टेक्स्ट खाली है।"
 
         val sentSilent = NotificationRadarService.sendAutoReply(
@@ -212,14 +214,46 @@ object WhatsAppChatCoordinator {
             replyText = cleaned,
         )
         if (sentSilent) {
+            NotificationReplyHelper.recordSenderContext(state.packageName, state.senderName, isIncoming = false, messageText = cleaned)
             NotificationPrefs.recordAutoReplySent(context, state.packageName, state.senderName)
+            val appLabel = if (state.packageName == NotificationRadarStore.PKG_GMAIL) "Gmail" else "WhatsApp"
             _activeChat.update {
                 it?.copy(
                     draftReplyText = "",
                     statusNote = "${state.senderName} को बैकग्राउंड में भेज दिया गया!",
                 )
             }
-            return "${state.senderName} को WhatsApp पर बैकग्राउंड रिप्लाई भेज दिया।"
+            return "${state.senderName} को $appLabel पर बैकग्राउंड रिप्लाई भेज दिया।"
+        }
+
+        if (state.packageName == NotificationRadarStore.PKG_GMAIL) {
+            val emailAddress = Regex("""[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}""")
+                .find(state.senderName)
+                ?.value
+                .orEmpty()
+            val openedGmail = runCatching {
+                val mailIntent = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:$emailAddress")).apply {
+                    putExtra(Intent.EXTRA_TEXT, cleaned)
+                    setPackage(NotificationRadarStore.PKG_GMAIL)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(mailIntent)
+                true
+            }.getOrElse {
+                runCatching {
+                    context.packageManager.getLaunchIntentForPackage(NotificationRadarStore.PKG_GMAIL)?.let {
+                        it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        context.startActivity(it)
+                        true
+                    } ?: false
+                }.getOrDefault(false)
+            }
+            return if (openedGmail) {
+                _activeChat.update { it?.copy(draftReplyText = "", statusNote = "Gmail में ड्राफ्ट खोल दिया गया") }
+                "${state.senderName} के लिए Gmail कंपोज़ खोल दिया है।"
+            } else {
+                "Gmail नहीं खुल सका।"
+            }
         }
 
         // Fallback: open WhatsApp chat via phone number if matched

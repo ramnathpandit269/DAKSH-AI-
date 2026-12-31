@@ -33,18 +33,23 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AddComment
+import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DataUsage
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Forum
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsActive
@@ -54,6 +59,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -69,8 +76,10 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -98,6 +107,7 @@ import com.daksh.assistant.notifications.ActiveWhatsAppChatState
 import com.daksh.assistant.notifications.NotificationRadarService
 import com.daksh.assistant.notifications.WhatsAppChatCoordinator
 import com.daksh.assistant.scheduler.ScheduledActionManager
+import com.daksh.assistant.voice.FillerVoiceEngine
 import com.daksh.assistant.ui.theme.AmberWash
 import com.daksh.assistant.ui.theme.EmeraldBorder
 import com.daksh.assistant.ui.theme.EmeraldGlowWash
@@ -130,6 +140,7 @@ fun ChatScreen(
     streamingReply: String?,
     isStreaming: Boolean,
     chatInput: String = "",
+    pendingAttachment: ChatAttachment? = null,
     isChatListening: Boolean = false,
     usageAccessNeeded: Boolean = false,
     notificationAccessNeeded: Boolean = false,
@@ -140,6 +151,9 @@ fun ChatScreen(
     onSelectSession: (String) -> Unit = {},
     onDeleteSession: (String) -> Unit = {},
     onChatInputChanged: (String) -> Unit = {},
+    onPickImageClicked: () -> Unit = {},
+    onPickDocumentClicked: () -> Unit = {},
+    onClearAttachmentClicked: () -> Unit = {},
     onChatMicClicked: () -> Unit = {},
     onChatSendClicked: () -> Unit = {},
     replayingMessageId: Long? = null,
@@ -152,6 +166,8 @@ fun ChatScreen(
     val listState = rememberLazyListState()
     val thinkingState by ThinkingStatusStore.state.collectAsStateWithLifecycle()
     val waChatState by WhatsAppChatCoordinator.activeChat.collectAsStateWithLifecycle()
+    val lastSpokenEngine by FillerVoiceEngine.lastSpokenEngineFlow.collectAsStateWithLifecycle()
+    val lastSpokenEngineReason by FillerVoiceEngine.lastSpokenEngineReasonFlow.collectAsStateWithLifecycle()
     val waScope = rememberCoroutineScope()
     val accentColor = remember(activePersona.secondaryColorHex) {
         Color(activePersona.secondaryColorHex)
@@ -257,17 +273,59 @@ fun ChatScreen(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Text(
-                        text = "ROOM MEMORY · ${sessions.size} CHATS",
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontFamily = JetBrainsMonoFontFamily,
-                            letterSpacing = 1.sp,
-                            fontSize = 9.5.sp,
-                        ),
-                        color = accentColor.copy(alpha = 0.85f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "ROOM MEMORY · ${sessions.size} CHATS",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFontFamily,
+                                letterSpacing = 0.8.sp,
+                                fontSize = 9.5.sp,
+                            ),
+                            color = accentColor.copy(alpha = 0.85f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (lastSpokenEngine != FillerVoiceEngine.ActiveVoiceEngine.IDLE) {
+                            val badgeColor = when (lastSpokenEngine) {
+                                FillerVoiceEngine.ActiveVoiceEngine.ELEVENLABS -> NeonMint
+                                FillerVoiceEngine.ActiveVoiceEngine.GEMINI_LIVE,
+                                FillerVoiceEngine.ActiveVoiceEngine.GEMINI_TTS -> accentColor
+                                FillerVoiceEngine.ActiveVoiceEngine.ANDROID_FALLBACK -> SignalAmber
+                                FillerVoiceEngine.ActiveVoiceEngine.IDLE -> TextMuted
+                            }
+                            val badgeText = if (
+                                lastSpokenEngine == FillerVoiceEngine.ActiveVoiceEngine.ANDROID_FALLBACK &&
+                                lastSpokenEngineReason.isNotBlank()
+                            ) {
+                                "${lastSpokenEngine.label} · ${lastSpokenEngineReason.take(18)}"
+                            } else {
+                                lastSpokenEngine.label
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(badgeColor.copy(alpha = 0.14f))
+                                    .border(1.dp, badgeColor.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                                    .testTag("active_voice_engine_badge"),
+                            ) {
+                                Text(
+                                    text = badgeText,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontSize = 8.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                    color = badgeColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
                 }
 
                 IconButton(
@@ -524,10 +582,14 @@ fun ChatScreen(
 
             ChatBottomInputBar(
                 input = chatInput,
+                pendingAttachment = pendingAttachment,
                 isListening = isChatListening,
                 isSending = isStreaming,
                 accentColor = accentColor,
                 onInputChanged = onChatInputChanged,
+                onPickImageClicked = onPickImageClicked,
+                onPickDocumentClicked = onPickDocumentClicked,
+                onClearAttachmentClicked = onClearAttachmentClicked,
                 onMicClicked = onChatMicClicked,
                 onSendClicked = onChatSendClicked,
                 modifier = Modifier
@@ -743,103 +805,192 @@ private fun ChatSessionsDrawerContent(
 @Composable
 private fun ChatBottomInputBar(
     input: String,
+    pendingAttachment: ChatAttachment? = null,
     isListening: Boolean,
     isSending: Boolean,
     accentColor: Color,
     onInputChanged: (String) -> Unit,
+    onPickImageClicked: () -> Unit,
+    onPickDocumentClicked: () -> Unit,
+    onClearAttachmentClicked: () -> Unit,
     onMicClicked: () -> Unit,
     onSendClicked: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val canSend = input.isNotBlank() && !isSending
+    val canSend = (input.isNotBlank() || pendingAttachment != null) && !isSending
     val pillShape = RoundedCornerShape(28.dp)
-    Row(
-        modifier = modifier
-            .clip(pillShape)
-            .background(PanelElevated.copy(alpha = 0.96f))
-            .border(
-                width = 1.dp,
-                color = if (isListening) SignalDanger.copy(alpha = 0.72f) else accentColor.copy(alpha = 0.34f),
-                shape = pillShape,
-            )
-            .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    var attachMenuExpanded by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        OutlinedTextField(
-            value = input,
-            onValueChange = onInputChanged,
-            placeholder = {
+        if (pendingAttachment != null) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(PanelElevated.copy(alpha = 0.96f))
+                    .border(1.dp, accentColor.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+                    .padding(start = 10.dp, end = 2.dp, top = 2.dp, bottom = 2.dp)
+                    .testTag("chat_attachment_chip"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = if (pendingAttachment.isImage) Icons.Rounded.Image else Icons.Rounded.Description,
+                    contentDescription = null,
+                    tint = accentColor,
+                    modifier = Modifier.size(16.dp),
+                )
                 Text(
-                    text = stringResource(R.string.chat_input_placeholder),
-                    style = MaterialTheme.typography.bodyMedium.copy(
+                    text = pendingAttachment.displayName,
+                    style = MaterialTheme.typography.labelSmall.copy(
                         fontFamily = NotoSansDevanagariFontFamily,
-                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
                     ),
-                    color = TextMuted,
+                    color = TextPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 220.dp),
                 )
-            },
-            maxLines = 4,
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-            keyboardActions = KeyboardActions(
-                onSend = {
-                    if (canSend) onSendClicked()
-                },
-            ),
-            textStyle = MaterialTheme.typography.bodyMedium.copy(
-                fontFamily = NotoSansDevanagariFontFamily,
-                fontSize = 14.5.sp,
-                color = TextPrimary,
-            ),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = Color.Transparent,
-                unfocusedBorderColor = Color.Transparent,
-                cursorColor = accentColor,
-                focusedContainerColor = Color.Transparent,
-                unfocusedContainerColor = Color.Transparent,
-            ),
-            modifier = Modifier
-                .weight(1f)
-                .testTag("chat_input_field"),
-        )
-
-        IconButton(
-            onClick = onMicClicked,
-            modifier = Modifier
-                .clip(CircleShape)
-                .background(
-                    if (isListening) SignalDanger.copy(alpha = 0.22f) else accentColor.copy(alpha = 0.14f),
-                )
-                .testTag("chat_mic_button"),
-        ) {
-            Icon(
-                imageVector = if (isListening) Icons.Rounded.Stop else Icons.Rounded.Mic,
-                contentDescription = stringResource(R.string.chat_mic_desc),
-                tint = if (isListening) SignalDanger else accentColor,
-                modifier = Modifier.size(22.dp),
-            )
+                IconButton(
+                    onClick = onClearAttachmentClicked,
+                    modifier = Modifier.testTag("chat_attachment_remove"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Remove attachment",
+                        tint = TextMuted,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
         }
 
-        IconButton(
-            onClick = {
-                if (canSend) onSendClicked()
-            },
-            enabled = canSend,
+        Row(
             modifier = Modifier
-                .clip(CircleShape)
-                .background(
-                    if (canSend) accentColor else TextMuted.copy(alpha = 0.18f),
+                .fillMaxWidth()
+                .clip(pillShape)
+                .background(PanelElevated.copy(alpha = 0.96f))
+                .border(
+                    width = 1.dp,
+                    color = if (isListening) SignalDanger.copy(alpha = 0.72f) else accentColor.copy(alpha = 0.34f),
+                    shape = pillShape,
                 )
-                .testTag("chat_send_button"),
+                .padding(start = 4.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Rounded.Send,
-                contentDescription = stringResource(R.string.chat_send_desc),
-                tint = if (canSend) VoidBlack else TextMuted.copy(alpha = 0.6f),
-                modifier = Modifier.size(20.dp),
+            Box {
+                IconButton(
+                    onClick = { attachMenuExpanded = true },
+                    modifier = Modifier.testTag("chat_attach_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = "Attach photo or file",
+                        tint = accentColor,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+                DropdownMenu(
+                    expanded = attachMenuExpanded,
+                    onDismissRequest = { attachMenuExpanded = false },
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("फ़ोटो चुनें (Gallery)") },
+                        leadingIcon = { Icon(Icons.Rounded.Image, contentDescription = null) },
+                        onClick = {
+                            attachMenuExpanded = false
+                            onPickImageClicked()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("फ़ाइल / PDF चुनें") },
+                        leadingIcon = { Icon(Icons.Rounded.AttachFile, contentDescription = null) },
+                        onClick = {
+                            attachMenuExpanded = false
+                            onPickDocumentClicked()
+                        },
+                    )
+                }
+            }
+
+            OutlinedTextField(
+                value = input,
+                onValueChange = onInputChanged,
+                placeholder = {
+                    Text(
+                        text = stringResource(R.string.chat_input_placeholder),
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontFamily = NotoSansDevanagariFontFamily,
+                            fontSize = 14.sp,
+                        ),
+                        color = TextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                maxLines = 4,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(
+                    onSend = {
+                        if (canSend) onSendClicked()
+                    },
+                ),
+                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                    fontFamily = NotoSansDevanagariFontFamily,
+                    fontSize = 14.5.sp,
+                    color = TextPrimary,
+                ),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = Color.Transparent,
+                    unfocusedBorderColor = Color.Transparent,
+                    cursorColor = accentColor,
+                    focusedContainerColor = Color.Transparent,
+                    unfocusedContainerColor = Color.Transparent,
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("chat_input_field"),
             )
+
+            IconButton(
+                onClick = onMicClicked,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(
+                        if (isListening) SignalDanger.copy(alpha = 0.22f) else accentColor.copy(alpha = 0.14f),
+                    )
+                    .testTag("chat_mic_button"),
+            ) {
+                Icon(
+                    imageVector = if (isListening) Icons.Rounded.Stop else Icons.Rounded.Mic,
+                    contentDescription = stringResource(R.string.chat_mic_desc),
+                    tint = if (isListening) SignalDanger else accentColor,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+
+            IconButton(
+                onClick = {
+                    if (canSend) onSendClicked()
+                },
+                enabled = canSend,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(
+                        if (canSend) accentColor else TextMuted.copy(alpha = 0.18f),
+                    )
+                    .testTag("chat_send_button"),
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.Send,
+                    contentDescription = stringResource(R.string.chat_send_desc),
+                    tint = if (canSend) VoidBlack else TextMuted.copy(alpha = 0.6f),
+                    modifier = Modifier.size(20.dp),
+                )
+            }
         }
     }
 }
@@ -951,26 +1102,45 @@ private fun LiveChatBubbleCard(
                     .clip(userShape)
                     .background(EmeraldGlowWash.copy(alpha = 0.78f))
                     .border(1.dp, EmeraldBorder, userShape)
-                    .padding(horizontal = 15.dp, vertical = 10.dp)
+                    .padding(start = 15.dp, end = 6.dp, top = 10.dp, bottom = 2.dp)
                     .testTag("chat_live_item_${entry.id}"),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                Text(
-                    text = entry.text,
-                    style = MaterialTheme.typography.bodyMedium.copy(
-                        fontFamily = NotoSansDevanagariFontFamily,
-                        fontSize = 14.5.sp,
-                        lineHeight = 21.sp,
-                    ),
-                    color = TextPrimary,
-                )
-                if (timeLabel.isNotBlank()) {
+                SelectionContainer {
                     Text(
-                        text = timeLabel,
-                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                        color = NeonMint.copy(alpha = 0.78f),
-                        modifier = Modifier.align(Alignment.End),
+                        text = entry.text,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontFamily = NotoSansDevanagariFontFamily,
+                            fontSize = 14.5.sp,
+                            lineHeight = 21.sp,
+                        ),
+                        color = TextPrimary,
+                        modifier = Modifier.padding(end = 9.dp),
                     )
+                }
+                Row(
+                    modifier = Modifier.align(Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    if (timeLabel.isNotBlank()) {
+                        Text(
+                            text = timeLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            color = NeonMint.copy(alpha = 0.78f),
+                        )
+                    }
+                    IconButton(
+                        onClick = onCopy,
+                        modifier = Modifier.testTag("chat_copy_user_${entry.id}"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = stringResource(R.string.chat_copy_button),
+                            tint = NeonMint.copy(alpha = 0.85f),
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
                 }
             }
         }
@@ -1141,8 +1311,13 @@ private fun WhatsAppSmartChatCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
+            val channelTitle = if (state.packageName == com.daksh.assistant.notifications.NotificationRadarStore.PKG_GMAIL) {
+                "Gmail • ${state.senderName}"
+            } else {
+                "WhatsApp • ${state.senderName}"
+            }
             Text(
-                text = "WhatsApp • ${state.senderName}",
+                text = channelTitle,
                 style = MaterialTheme.typography.labelMedium.copy(
                     fontFamily = NotoSansDevanagariFontFamily,
                     fontWeight = FontWeight.Bold,

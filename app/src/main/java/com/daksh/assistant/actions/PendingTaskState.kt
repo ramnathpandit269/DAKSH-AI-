@@ -5,16 +5,27 @@ package com.daksh.assistant.actions
  * Prevents subsequent spoken phone numbers (e.g., "नंबर लिखो 9876543210") from being
  * routed to the App Launcher or Play Store.
  */
+data class ContactCandidate(
+    val displayName: String,
+    val number: String,
+)
+
 data class PendingTaskState(
     val type: String,
     val messageText: String,
     val contactHint: String,
     val createdAtMs: Long = System.currentTimeMillis(),
+    val actionKind: String = PendingTaskManager.ACTION_KIND_WHATSAPP_SEND,
+    val candidates: List<ContactCandidate> = emptyList(),
 )
 
 object PendingTaskManager {
 
     const val TYPE_WHATSAPP_SEND = "WHATSAPP_SEND"
+    const val TYPE_CONTACT_DISAMBIGUATION = "CONTACT_DISAMBIGUATION"
+    const val ACTION_KIND_CALL = "CALL"
+    const val ACTION_KIND_WHATSAPP_VIDEO = "WHATSAPP_VIDEO_CALL"
+    const val ACTION_KIND_WHATSAPP_SEND = "WHATSAPP_SEND"
     const val TTL_MS = 45_000L // 45 seconds auto-expiry context hint
 
     @Volatile
@@ -28,6 +39,24 @@ object PendingTaskManager {
             messageText = cleanedMsg,
             contactHint = contactHint.trim(),
             createdAtMs = System.currentTimeMillis(),
+            actionKind = ACTION_KIND_WHATSAPP_SEND,
+        )
+    }
+
+    fun setPendingContactChoice(
+        actionKind: String,
+        contactHint: String,
+        candidates: List<ContactCandidate>,
+        messageText: String = "",
+    ) {
+        if (candidates.isEmpty()) return
+        activeState = PendingTaskState(
+            type = TYPE_CONTACT_DISAMBIGUATION,
+            messageText = messageText.trim(),
+            contactHint = contactHint.trim(),
+            createdAtMs = System.currentTimeMillis(),
+            actionKind = actionKind,
+            candidates = candidates.take(4),
         )
     }
 
@@ -42,6 +71,70 @@ object PendingTaskManager {
 
     fun clear() {
         activeState = null
+    }
+
+    fun looksLikeDisambiguationReply(rawInput: String, state: PendingTaskState): Boolean {
+        if (state.type != TYPE_CONTACT_DISAMBIGUATION || state.candidates.isEmpty()) return false
+        return looksLikeCancel(rawInput) || resolveCandidateFromReply(rawInput, state.candidates) != null
+    }
+
+    fun resolveCandidateFromReply(
+        rawInput: String,
+        candidates: List<ContactCandidate>,
+    ): ContactCandidate? {
+        if (candidates.isEmpty() || rawInput.isBlank()) return null
+        val normalized = convertDevanagariDigits(rawInput.trim())
+        val lower = normalized.lowercase()
+
+        // 1. Explicit ordinal match ("पहला", "दूसरा", "2nd", "2", etc.)
+        val ordinalIndex = when {
+            Regex("""(?:^|\b)(?:पहला|पहली|पहले|1st|first|one|एक|1)(?:\b|$)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> 0
+            Regex("""(?:^|\b)(?:दूसरा|दूसरी|दूसरे|2nd|second|two|दो|2)(?:\b|$)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> 1
+            Regex("""(?:^|\b)(?:तीसरा|तीसरी|तीसरे|3rd|third|three|तीन|3)(?:\b|$)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> 2
+            Regex("""(?:^|\b)(?:चौथा|चौथी|चौथे|4th|fourth|four|चार|4)(?:\b|$)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> 3
+            else -> null
+        }
+        if (ordinalIndex != null && ordinalIndex in candidates.indices) {
+            return candidates[ordinalIndex]
+        }
+
+        // 2. Spoken emoji/symbol description match (e.g. "हाथ जोड़े वाला", "दिल वाला")
+        val emojiCueGroups: List<Pair<List<String>, List<String>>> = listOf(
+            listOf("हाथ जोड़", "हाथ जोड़े", "नमस्ते", "प्रणाम", "namaste", "pranam", "folded", "pray", "🙏", "🙌") to listOf("🙏", "🙌"),
+            listOf("दिल", "हार्ट", "प्यार", "heart", "love", "❤", "♥", "💖", "💕", "💗", "💓") to listOf("❤", "♥", "💖", "💕", "💗", "💓", "💜", "💙", "💚"),
+            listOf("मुस्कान", "हँस", "हंस", "स्माइल", "smile", "happy", "😊", "😄", "🙂", "😁") to listOf("😊", "😄", "🙂", "😁", "😃"),
+            listOf("फूल", "गुलाब", "flower", "rose", "🌸", "🌹", "🌺") to listOf("🌸", "🌹", "🌺", "🌻", "💐"),
+            listOf("तारा", "स्टार", "star", "⭐", "🌟") to listOf("⭐", "🌟", "✨"),
+            listOf("आग", "फायर", "fire", "🔥") to listOf("🔥"),
+            listOf("कॉल", "फोन", "phone", "call", "📞", "📱") to listOf("📞", "📱", "☎"),
+        )
+        for ((cues, symbols) in emojiCueGroups) {
+            if (cues.any { lower.contains(it) }) {
+                val emojiMatch = candidates.firstOrNull { cand ->
+                    symbols.any { sym -> cand.displayName.contains(sym) }
+                }
+                if (emojiMatch != null) return emojiMatch
+            }
+        }
+
+        // 3. Phone number digits substring match (>= 4 digits)
+        val spokenDigits = normalized.filter { it.isDigit() }
+        if (spokenDigits.length >= 4) {
+            val digitMatch = candidates.firstOrNull { cand ->
+                cand.number.filter { it.isDigit() }.contains(spokenDigits)
+            }
+            if (digitMatch != null) return digitMatch
+        }
+
+        // 4. Fuzzy token match on candidate display name
+        val scored = candidates
+            .map { cand -> cand to ContactMatcher.scoreCandidate(rawInput, cand.displayName) }
+            .maxByOrNull { it.second }
+        if (scored != null && scored.second >= 0.68f) {
+            return scored.first
+        }
+
+        return null
     }
 
     /**

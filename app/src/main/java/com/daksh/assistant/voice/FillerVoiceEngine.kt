@@ -203,17 +203,15 @@ class FillerVoiceEngine(context: Context) {
                 PersonaRegistry.activePersonaFlow,
                 PersonaRegistry.voiceMapFlow,
             ) { activePersona, voiceMap ->
-                voiceMap[activePersona.id] ?: activePersona.defaultVoice
-            }.collect { desiredGender ->
+                activePersona.id to (voiceMap[activePersona.id] ?: activePersona.defaultVoice)
+            }.collect { (_, desiredGender) ->
                 GeminiTtsClient.onAvatarGenderChanged(appContext, desiredGender)
-                if (desiredGender != currentVoiceGender || isTtsReady.get()) {
-                    currentVoiceGender = desiredGender
-                    runOnMain {
-                        val engine = tts
-                        if (isTtsReady.get() && engine != null && !isReleased.get()) {
-                            configureHindiVoice(engine, desiredGender)
-                            applyTtsTuning(engine)
-                        }
+                currentVoiceGender = desiredGender
+                runOnMain {
+                    val engine = tts
+                    if (isTtsReady.get() && engine != null && !isReleased.get()) {
+                        configureHindiVoice(engine, desiredGender)
+                        applyTtsTuning(engine)
                     }
                 }
             }
@@ -642,7 +640,8 @@ class FillerVoiceEngine(context: Context) {
     private fun applyTtsTuning(engine: TextToSpeech?) {
         if (engine == null) return
         try {
-            val pitch = if (usingPitchFallbackForGender) {
+            val activePersonaId = PersonaRegistry.getActivePersona(appContext).id.lowercase()
+            val basePitch = if (usingPitchFallbackForGender) {
                 when (currentVoiceGender) {
                     PersonaVoiceGender.MALE -> FALLBACK_PITCH_MALE
                     PersonaVoiceGender.FEMALE -> FALLBACK_PITCH_FEMALE
@@ -650,8 +649,24 @@ class FillerVoiceEngine(context: Context) {
             } else {
                 FIXED_PITCH
             }
-            engine.setPitch(pitch)
-            engine.setSpeechRate(FIXED_SPEECH_RATE)
+            val personaPitchOffset = when (activePersonaId) {
+                "ultron" -> -0.10f
+                "venom" -> -0.14f
+                "rudra" -> -0.05f
+                "maya" -> 0.06f
+                "friday" -> 0.02f
+                else -> 0.0f
+            }
+            val personaRate = when (activePersonaId) {
+                "ultron" -> 0.96f
+                "venom" -> 0.94f
+                "rudra" -> 1.08f
+                "friday" -> 1.08f
+                "maya" -> 1.02f
+                else -> FIXED_SPEECH_RATE
+            }
+            engine.setPitch((basePitch + personaPitchOffset).coerceIn(0.75f, 1.35f))
+            engine.setSpeechRate(personaRate.coerceIn(0.85f, 1.25f))
         } catch (e: Exception) {
             recordTtsError("TTS pitch/rate error: ${e.message ?: e.javaClass.simpleName}")
         }
@@ -1149,6 +1164,7 @@ class FillerVoiceEngine(context: Context) {
             )
             return
         }
+        reportSpokenEngine(ActiveVoiceEngine.ANDROID_FALLBACK, "Offline / No Cloud Key")
         val utteranceId = "${UTTERANCE_NARRATION_PREFIX}_${finalUtteranceSeq.incrementAndGet()}"
         speakOnMain(cleaned, utteranceId = utteranceId, flush = true)
     }
@@ -1224,6 +1240,7 @@ class FillerVoiceEngine(context: Context) {
             return
         }
 
+        reportSpokenEngine(ActiveVoiceEngine.ANDROID_FALLBACK, "Offline / No Cloud Key")
         speakFinalOfflineInternal(cleaned, onFinished)
     }
 
@@ -1251,6 +1268,7 @@ class FillerVoiceEngine(context: Context) {
             onFinished?.let { mainHandler.post(it) }
             return
         }
+        reportSpokenEngine(ActiveVoiceEngine.ANDROID_FALLBACK, "Replay (Local)")
         speakFinalOfflineInternal(cleaned, onFinished)
     }
 
@@ -1326,18 +1344,26 @@ class FillerVoiceEngine(context: Context) {
             GeminiTtsClient.isReadyForSpeech(appContext)
     }
 
+    private data class SynthesizedCloudAudio(
+        val file: File,
+        val engine: ActiveVoiceEngine,
+        val detail: String,
+    )
+
     /**
      * Strict sequential fallback synthesizer:
-     * 1) ElevenLabs (if ON & has enabled keys -> round-robin Key 1 -> 2 -> 3 -> 1)
+     * 1) ElevenLabs (if ON & has enabled keys -> eleven_multilingual_v2, round-robin Key 1 -> 2 -> 3 -> 1)
      * 2) Gemini Native Voice (if ON & has enabled keys -> 3.8-flash-tts / 3.8-flash-lite-tts, Key 1 -> 2 -> 3 -> 1)
-     * Returns null when both cloud providers are OFF or exhausted so caller falls back to Android TTS (hi-IN).
+     * Returns null ONLY when offline, keys are missing, or cloud APIs return errors.
      */
     private suspend fun synthesizeCloudAudioStrictOrder(
         chunk: String,
         moodSourceText: String,
         activeGender: PersonaVoiceGender,
-    ): File? {
-        if (!NetworkUtils.isOnline(appContext)) return null
+    ): Pair<SynthesizedCloudAudio?, String> {
+        if (!NetworkUtils.isOnline(appContext)) return null to "ऑफ़लाइन"
+
+        val reasons = mutableListOf<String>()
 
         // 1) ElevenLabs priority
         if (ElevenLabsVoiceClient.isReadyForSpeech(appContext)) {
@@ -1350,9 +1376,15 @@ class FillerVoiceEngine(context: Context) {
                 )
             } ?: ElevenLabsSynthesisResult.Failure(null, "timeout")
             when (elResult) {
-                is ElevenLabsSynthesisResult.Success -> return elResult.audioFile
+                is ElevenLabsSynthesisResult.Success -> return SynthesizedCloudAudio(
+                    file = elResult.audioFile,
+                    engine = ActiveVoiceEngine.ELEVENLABS,
+                    detail = elResult.usedKeyLabel ?: "ElevenLabs",
+                ) to ""
                 is ElevenLabsSynthesisResult.Failure -> {
-                    Log.w(TAG, "ElevenLabs fallback -> Gemini/Android (http=${elResult.httpCode}, reason=${elResult.detail})")
+                    val err = "ElevenLabs: ${elResult.httpCode?.let { "HTTP $it " }.orEmpty()}${elResult.detail}"
+                    reasons.add(err)
+                    Log.w(TAG, "ElevenLabs fallback -> Gemini/Android ($err)")
                 }
             }
         }
@@ -1368,16 +1400,27 @@ class FillerVoiceEngine(context: Context) {
                     voiceNameOverride = geminiVoice,
                     isPreview = false,
                 )
-            } ?: GeminiSynthesisResult.Failure(null, "7s timeout")
+            } ?: GeminiSynthesisResult.Failure(null, "timeout")
             when (gemResult) {
-                is GeminiSynthesisResult.Success -> return gemResult.audioFile
+                is GeminiSynthesisResult.Success -> return SynthesizedCloudAudio(
+                    file = gemResult.audioFile,
+                    engine = ActiveVoiceEngine.GEMINI_TTS,
+                    detail = geminiVoice,
+                ) to ""
                 is GeminiSynthesisResult.Failure -> {
-                    Log.w(TAG, "Gemini TTS fallback -> Android TTS (http=${gemResult.httpCode}, reason=${gemResult.detail})")
+                    val err = "Gemini TTS: ${gemResult.httpCode?.let { "HTTP $it " }.orEmpty()}${gemResult.detail}"
+                    reasons.add(err)
+                    Log.w(TAG, "Gemini TTS fallback -> Android TTS ($err)")
                 }
             }
         }
 
-        return null
+        val fallbackReason = if (reasons.isNotEmpty()) {
+            reasons.joinToString(" | ")
+        } else {
+            "API key missing or disabled"
+        }
+        return null to fallbackReason
     }
 
     private fun speakWithGeminiTtsOrFallback(
@@ -1391,6 +1434,8 @@ class FillerVoiceEngine(context: Context) {
         currentVoiceGender = activeGender
 
         if (!shouldUseGeminiTts()) {
+            val reason = if (!NetworkUtils.isOnline(appContext)) "ऑफ़लाइन" else "API key missing or disabled"
+            reportSpokenEngine(ActiveVoiceEngine.ANDROID_FALLBACK, reason)
             if (isFinal) {
                 speakFinalOfflineInternal(cleanedText, onFinished)
             } else {
@@ -1428,14 +1473,15 @@ class FillerVoiceEngine(context: Context) {
                         return@launch
                     }
                     val chunk = chunks[idx]
-                    val audioFile = synthesizeCloudAudioStrictOrder(chunk, moodSourceText, activeGender)
+                    val (synth, failReason) = synthesizeCloudAudioStrictOrder(chunk, moodSourceText, activeGender)
 
                     if (!isActive || isReleased.get() || seq != geminiSpeechSeq.get()) {
                         return@launch
                     }
 
-                    val playedOk = if (audioFile != null) {
-                        playGeminiFileAwait(seq, audioFile)
+                    val playedOk = if (synth != null) {
+                        reportSpokenEngine(synth.engine, synth.detail)
+                        playGeminiFileAwait(seq, synth.file)
                     } else {
                         false
                     }
@@ -1445,6 +1491,7 @@ class FillerVoiceEngine(context: Context) {
                     }
 
                     if (!playedOk) {
+                        reportSpokenEngine(ActiveVoiceEngine.ANDROID_FALLBACK, failReason.ifBlank { "Cloud playback failed" })
                         stopGeminiMediaPlayerOnly()
                         stopSpeechPulseWave()
                         abandonAudioFocusSafe()
@@ -1495,10 +1542,11 @@ class FillerVoiceEngine(context: Context) {
                 val activeGender = PersonaRegistry.getActiveVoiceGender(appContext)
                 currentVoiceGender = activeGender
                 if (!fellBack && shouldUseGeminiTts()) {
-                    val audioFile = synthesizeCloudAudioStrictOrder(sentence, sentence, activeGender)
+                    val (synth, failReason) = synthesizeCloudAudioStrictOrder(sentence, sentence, activeGender)
                     if (isReleased.get() || seq != geminiSpeechSeq.get()) return
-                    val played = if (audioFile != null) {
-                        playGeminiFileAwait(seq, audioFile)
+                    val played = if (synth != null) {
+                        reportSpokenEngine(synth.engine, synth.detail)
+                        playGeminiFileAwait(seq, synth.file)
                     } else {
                         false
                     }
@@ -1506,6 +1554,7 @@ class FillerVoiceEngine(context: Context) {
                         fellBack = true
                         geminiStreamFallenBack = true
                         geminiStreamActive.set(false)
+                        reportSpokenEngine(ActiveVoiceEngine.ANDROID_FALLBACK, failReason.ifBlank { "Cloud playback failed" })
                         stopGeminiMediaPlayerOnly()
                         stopSpeechPulseWave()
                         abandonAudioFocusSafe()
@@ -1515,6 +1564,7 @@ class FillerVoiceEngine(context: Context) {
                     }
                 } else {
                     fellBack = true
+                    reportSpokenEngine(ActiveVoiceEngine.ANDROID_FALLBACK, if (!NetworkUtils.isOnline(appContext)) "ऑफ़लाइन" else "API key missing or disabled")
                     speakStreamSentenceOffline(sentence)
                 }
             }
@@ -2009,6 +2059,14 @@ class FillerVoiceEngine(context: Context) {
         else -> "ERROR_UNKNOWN"
     }
 
+    enum class ActiveVoiceEngine(val label: String) {
+        IDLE(""),
+        GEMINI_LIVE("Gemini Live"),
+        ELEVENLABS("ElevenLabs"),
+        GEMINI_TTS("Gemini TTS"),
+        ANDROID_FALLBACK("Android Fallback"),
+    }
+
     companion object {
         private const val TAG = "DakshTTS"
         private const val GOOGLE_TTS_PACKAGE = "com.google.android.tts"
@@ -2025,6 +2083,17 @@ class FillerVoiceEngine(context: Context) {
 
         private val _lastTtsError = MutableStateFlow<String?>(null)
         val lastTtsError: StateFlow<String?> = _lastTtsError.asStateFlow()
+
+        private val _lastSpokenEngineFlow = MutableStateFlow(ActiveVoiceEngine.IDLE)
+        val lastSpokenEngineFlow: StateFlow<ActiveVoiceEngine> = _lastSpokenEngineFlow.asStateFlow()
+
+        private val _lastSpokenEngineReasonFlow = MutableStateFlow("")
+        val lastSpokenEngineReasonFlow: StateFlow<String> = _lastSpokenEngineReasonFlow.asStateFlow()
+
+        fun reportSpokenEngine(engine: ActiveVoiceEngine, detail: String = "") {
+            _lastSpokenEngineFlow.value = engine
+            _lastSpokenEngineReasonFlow.value = detail.trim()
+        }
 
         fun clearTtsError() {
             _lastTtsError.value = null
@@ -2055,7 +2124,7 @@ class FillerVoiceEngine(context: Context) {
         private const val TTS_RETRY_BACKOFF_MS = 700L
         private const val MAX_TTS_CHUNK_CHARS = 3400
         private const val GEMINI_TTS_CHUNK_MAX_CHARS = 900
-        private const val GEMINI_TTS_TIMEOUT_GUARD_MS = 7050L
+        private const val GEMINI_TTS_TIMEOUT_GUARD_MS = 9800L
         private const val CHUNK_WATCHDOG_MAX_MS = 30000L
         private const val STREAM_TOTAL_FALLBACK_MAX_MS = 300000L
         private const val CODE_BLOCK_SPOKEN_NOTICE = " बाकी कोड चैट पेज पर लिखा है। "
@@ -2067,23 +2136,13 @@ class FillerVoiceEngine(context: Context) {
             "प्रोसेस हो रहा",
         )
 
-        private fun stripMarkdownAndEmojiForTts(raw: String): String =
-            raw
-                // Skip raw fenced code blocks completely and read all surrounding text
+        private fun stripMarkdownAndEmojiForTts(raw: String): String {
+            if (raw.isBlank()) return ""
+            val codeReplaced = raw
                 .replace(Regex("```[\\s\\S]*?```"), CODE_BLOCK_SPOKEN_NOTICE)
                 .replace(Regex("```[\\s\\S]*$"), CODE_BLOCK_SPOKEN_NOTICE)
-                .replace(Regex("\\[([^\\]]+)]\\([^)]+\\)"), "$1")
-                .replace("`", "")
-                .replace("_", " ")
-                .replace(Regex("\\*+"), "")
-                .replace(Regex("(?m)^\\s*#+\\s*"), "")
-                .replace("#", "")
-                .replace(Regex("(?m)^\\s*[-•*>~]+\\s+"), "")
-                .replace("•", " ")
-                .replace("~", " ")
-                .replace(Regex("[\\p{So}\\p{Cs}]+"), "")
-                .replace(Regex("\\s+"), " ")
-                .trim()
+            return GeminiTtsClient.sanitizeForSpeech(codeReplaced)
+        }
 
         private val MALE_TOKENS = listOf(
             "male", "hid", "hie", "prabhat", "madhur", "rishi", "arjun", "mohan", "hemant", "amit",

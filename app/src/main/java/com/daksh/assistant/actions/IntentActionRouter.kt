@@ -234,6 +234,21 @@ object IntentActionRouter {
         if (cleaned.isEmpty()) return null
 
         val lowerClean = cleaned.lowercase()
+        val knownSiteUrl = when {
+            lowerClean.contains("myaadhaar") ||
+                lowerClean.contains("uidai") ||
+                lowerClean.contains("aadhaar") ||
+                lowerClean.contains("aadhar") ||
+                rawTarget.contains("आधार") -> "https://myaadhaar.uidai.gov.in"
+            lowerClean.contains("aistudio") ||
+                lowerClean.contains("ai studio") ||
+                rawTarget.contains("एआई स्टूडियो") -> "https://aistudio.google.com"
+            lowerClean.contains("digilocker") || rawTarget.contains("डिजिलॉकर") -> "https://www.digilocker.gov.in"
+            lowerClean.contains("parivahan") || rawTarget.contains("परिवहन") -> "https://parivahan.gov.in"
+            lowerClean.contains("irctc") || rawTarget.contains("आईआरसीटीसी") -> "https://www.irctc.co.in"
+            else -> null
+        }
+        if (knownSiteUrl != null) return knownSiteUrl
         if (!lowerClean.contains(' ') && BARE_DOMAIN_REGEX.matches(lowerClean)) {
             return "https://$lowerClean"
         }
@@ -356,6 +371,7 @@ object IntentActionRouter {
             LocalCommandParser.ACTION_DISMISS_TIMER,
             LocalCommandParser.ACTION_SET_REMINDER,
             LocalCommandParser.ACTION_YOUTUBE_SEARCH,
+            LocalCommandParser.ACTION_GMAIL,
             LocalCommandParser.ACTION_WHATSAPP_MESSAGE,
             LocalCommandParser.ACTION_WHATSAPP_SHARE_DOWNLOAD,
             LocalCommandParser.ACTION_TAKE_SELFIE,
@@ -369,11 +385,14 @@ object IntentActionRouter {
         return when (actionName.trim().uppercase()) {
             LocalCommandParser.ACTION_OPEN_APP,
             LocalCommandParser.ACTION_YOUTUBE_SEARCH,
+            LocalCommandParser.ACTION_YOUTUBE_COMMENT,
+            LocalCommandParser.ACTION_GMAIL,
             LocalCommandParser.ACTION_WHATSAPP_MESSAGE,
             LocalCommandParser.ACTION_WHATSAPP_TYPE_SEND,
             LocalCommandParser.ACTION_IN_APP_SCROLL,
             LocalCommandParser.ACTION_IN_APP_SEARCH,
             LocalCommandParser.ACTION_IN_APP_CLICK_FIRST,
+            LocalCommandParser.ACTION_IN_APP_CLICK_TARGET,
             LocalCommandParser.ACTION_MEDIA_PAUSE,
             GeminiBrainClient.ACTION_MAPS,
             GeminiBrainClient.ACTION_CHROME,
@@ -432,6 +451,16 @@ object IntentActionRouter {
                 onAsyncReply = onAsyncReply,
                 onFallbackToTaskLoop = onFallbackToTaskLoop,
             )
+            LocalCommandParser.ACTION_IN_APP_CLICK_TARGET -> return handleInAppClickTarget(
+                rawTarget = target,
+                userPrompt = userPrompt,
+                onFallbackToTaskLoop = onFallbackToTaskLoop,
+            )
+            LocalCommandParser.ACTION_YOUTUBE_COMMENT -> return handleYouTubeComment(
+                commentText = target,
+                onAsyncReply = onAsyncReply,
+            )
+            LocalCommandParser.ACTION_GMAIL -> handleGmail(context, target, action.replyHi)
             LocalCommandParser.ACTION_IN_APP_SEARCH -> return handleInAppSearch(
                 context = context,
                 query = target,
@@ -589,14 +618,16 @@ object IntentActionRouter {
                         )
                         return ExecutionResult("$title, कॉन्टैक्ट खोजने के लिए READ_CONTACTS अनुमति चालू करें, या 10 अंकों का नंबर बता दीजिए।")
                     }
-                    val match = lookupContactMatch(context, cleanContact)
-                    if (match == null) {
-                        PendingTaskManager.setPendingWhatsApp(
-                            messageText = cleanMessage,
-                            contactHint = cleanContact,
-                        )
-                        return ExecutionResult("$title, \"$cleanContact\" नाम से कोई कॉन्टैक्ट नहीं मिला। कृपया सही नाम या 10 अंकों का नंबर बता दीजिए।")
+                    val contactRes = resolveContactOrDisambiguate(
+                        context = context,
+                        rawQuery = cleanContact,
+                        actionKind = PendingTaskManager.ACTION_KIND_WHATSAPP_SEND,
+                        messageText = cleanMessage,
+                    )
+                    if (contactRes.promptReply != null) {
+                        return ExecutionResult(contactRes.promptReply)
                     }
+                    val match = contactRes.match ?: return ExecutionResult("$title, \"$cleanContact\" नाम से कोई कॉन्टैक्ट नहीं मिला।")
                     val waDigits = normalizeIndianWhatsAppDigits(match.number)
                     if (waDigits.length < 7) {
                         PendingTaskManager.setPendingWhatsApp(
@@ -636,6 +667,70 @@ object IntentActionRouter {
             dynamicSay = dynamicSay,
             onAsyncReply = onAsyncReply,
         )
+    }
+
+    fun executeWhatsAppVideoCallDirect(
+        context: Context,
+        contact: String,
+        phone: String = "",
+        dynamicSay: String = "",
+        onAsyncReply: ((String) -> Unit)? = null,
+    ): ExecutionResult {
+        val title = UserPrefs.getUserTitle(context)
+        val cleanContact = contact.trim()
+        val cleanPhone = phone.filter { it.isDigit() }
+        val (resolvedDigits, displayName) = when {
+            cleanPhone.length >= 7 -> normalizeIndianWhatsAppDigits(cleanPhone) to (cleanContact.ifBlank { cleanPhone.takeLast(10) })
+            cleanContact.isNotBlank() -> {
+                val digitsInContact = PendingTaskManager.extractPhoneDigits(cleanContact)
+                if (digitsInContact != null) {
+                    digitsInContact to cleanContact
+                } else {
+                    val res = resolveContactOrDisambiguate(
+                        context = context,
+                        rawQuery = cleanContact,
+                        actionKind = PendingTaskManager.ACTION_KIND_WHATSAPP_VIDEO,
+                    )
+                    if (res.promptReply != null) {
+                        return ExecutionResult(res.promptReply)
+                    }
+                    val match = res.match ?: return ExecutionResult("$title, \"$cleanContact\" नाम से कोई कॉन्टैक्ट नहीं मिला।")
+                    normalizeIndianWhatsAppDigits(match.number) to match.displayName
+                }
+            }
+            else -> return ExecutionResult("$title, वीडियो कॉल के लिए नाम या नंबर बता दीजिए।")
+        }
+
+        val waDirect = openWhatsAppChatDirect(context, resolvedDigits)
+        if (!waDirect.opened) {
+            return ExecutionResult(
+                executeVideoOrAudioDialerFallback(context, resolvedDigits, preferVideo = true, dynamicSay = dynamicSay),
+            )
+        }
+        val spoken = dynamicSay.ifBlank { "$title, $displayName को WhatsApp वीडियो कॉल लगा रहा हूँ।" }
+        if (onAsyncReply != null && waDirect.directChatOpened) {
+            helperScope.launch {
+                kotlinx.coroutines.delay(900L)
+                var clicked = false
+                repeat(4) {
+                    if (!clicked) {
+                        val svc = DakshAccessibilityService.instance
+                        if (svc != null && svc.isWhatsAppOpen()) {
+                            clicked = svc.clickTargetByTextOrDescription("Video call") == DakshAccessibilityService.RESULT_CLICKED ||
+                                svc.clickTargetByTextOrDescription("वीडियो कॉल") == DakshAccessibilityService.RESULT_CLICKED
+                        }
+                        if (!clicked) kotlinx.coroutines.delay(550L)
+                    }
+                }
+                if (!clicked) {
+                    mainHandler.post {
+                        onAsyncReply("$title, $displayName की चैट खोल दी है — ऊपर वीडियो कॉल आइकन टैप कर दीजिए।")
+                    }
+                }
+            }
+            return ExecutionResult(reply = spoken, awaitingAsyncReply = true)
+        }
+        return ExecutionResult(reply = spoken)
     }
 
     fun executeYouTubeFromAi(
@@ -735,16 +830,13 @@ object IntentActionRouter {
             if (!hasContactsPerm) {
                 return "$title, कॉन्टैक्ट खोजने के लिए READ_CONTACTS अनुमति चालू करें।"
             }
-            val matches = ContactMatcher.findAllMatches(context, target, maxResults = 4)
-            if (matches.isEmpty()) {
-                return "$title, \"$target\" नाम का कोई नंबर कॉन्टैक्ट्स में नहीं मिला।"
-            }
-            val top = matches.first()
-            val closeAlternatives = matches.filter { it.score >= top.score - 0.08f && it.score >= 0.78f }
-            if (closeAlternatives.size > 1 && top.score < 0.99f) {
-                val options = closeAlternatives.take(3).joinToString(", ") { it.displayName }
-                return "$title, कई मिलते-जुलते कॉन्टैक्ट मिले हैं: $options — कृपया बताएं किस पर कॉल लगाऊँ?"
-            }
+            val res = resolveContactOrDisambiguate(
+                context = context,
+                rawQuery = target,
+                actionKind = if (preferVideo) PendingTaskManager.ACTION_KIND_WHATSAPP_VIDEO else PendingTaskManager.ACTION_KIND_CALL,
+            )
+            if (res.promptReply != null) return res.promptReply
+            val top = res.match ?: return "$title, \"$target\" नाम का कोई नंबर कॉन्टैक्ट्स में नहीं मिला।"
             phoneNumber = top.number
             displayLabel = top.displayName
         }
@@ -1441,16 +1533,39 @@ object IntentActionRouter {
         onAsyncReply: ((String) -> Unit)?,
     ): ExecutionResult? {
         val pending = PendingTaskManager.getActive() ?: return null
-        if (pending.type != PendingTaskManager.TYPE_WHATSAPP_SEND) return null
         val trimmed = rawTranscript.trim()
         if (trimmed.isEmpty()) return null
         val title = UserPrefs.getUserTitle(context)
 
         if (PendingTaskManager.looksLikeCancel(trimmed)) {
             PendingTaskManager.clear()
-            return ExecutionResult("ठीक है $title, मैसेज भेजना कैंसल कर दिया।")
+            return ExecutionResult("ठीक है $title, यह काम कैंसल कर दिया।")
         }
 
+        if (pending.type == PendingTaskManager.TYPE_CONTACT_DISAMBIGUATION && pending.candidates.isNotEmpty()) {
+            val chosen = PendingTaskManager.resolveCandidateFromReply(trimmed, pending.candidates) ?: return null
+            PendingTaskManager.clear()
+            return when (pending.actionKind) {
+                PendingTaskManager.ACTION_KIND_CALL ->
+                    ExecutionResult(handleCall(context, chosen.number, "${chosen.displayName} को कॉल लगा रहा हूँ।"))
+                PendingTaskManager.ACTION_KIND_WHATSAPP_VIDEO ->
+                    executeWhatsAppVideoCallDirect(
+                        context = context,
+                        contact = chosen.displayName,
+                        phone = chosen.number,
+                        onAsyncReply = onAsyncReply,
+                    )
+                else -> launchWhatsAppAndAutoSend(
+                    context = context,
+                    normalizedDigits = normalizeIndianWhatsAppDigits(chosen.number),
+                    displayName = chosen.displayName,
+                    message = pending.messageText,
+                    onAsyncReply = onAsyncReply,
+                )
+            }
+        }
+
+        if (pending.type != PendingTaskManager.TYPE_WHATSAPP_SEND) return null
         val extractedDigits = PendingTaskManager.extractPhoneDigits(trimmed)
         if (extractedDigits != null) {
             PendingTaskManager.clear()
@@ -1503,14 +1618,16 @@ object IntentActionRouter {
                 )
                 return ExecutionResult("$title, कॉन्टैक्ट खोजने के लिए READ_CONTACTS अनुमति चालू करें, या सीधे 10 अंकों का नंबर बता दीजिए।")
             }
-            val match = lookupContactMatch(context, recipientRaw)
-            if (match == null) {
-                PendingTaskManager.setPendingWhatsApp(
-                    messageText = localComposedMsg,
-                    contactHint = recipientRaw,
-                )
-                return ExecutionResult("$title, इस नाम से कोई कॉन्टैक्ट नहीं मिला। कृपया सही नाम या नंबर बता दीजिए।")
+            val contactRes = resolveContactOrDisambiguate(
+                context = context,
+                rawQuery = recipientRaw,
+                actionKind = PendingTaskManager.ACTION_KIND_WHATSAPP_SEND,
+                messageText = localComposedMsg,
+            )
+            if (contactRes.promptReply != null) {
+                return ExecutionResult(contactRes.promptReply)
             }
+            val match = contactRes.match ?: return ExecutionResult("$title, इस नाम से कोई कॉन्टैक्ट नहीं मिला। कृपया सही नाम या नंबर बता दीजिए।")
             match.number to match.displayName
         }
 
@@ -1823,6 +1940,54 @@ object IntentActionRouter {
                 }
             }
         }
+    }
+
+    private fun handleInAppClickTarget(
+        rawTarget: String,
+        userPrompt: String,
+        onFallbackToTaskLoop: ((String) -> Unit)?,
+    ): ExecutionResult {
+        val title = UserPrefs.getUserTitle()
+        val service = DakshAccessibilityService.instance
+            ?: return ExecutionResult("$title, स्क्रीन पर क्लिक करने के लिए Settings में Accessibility Service चालू करें।")
+        val target = rawTarget.trim()
+        if (target.isEmpty()) {
+            return ExecutionResult("$title, किस बटन या आइकन पर क्लिक करना है?")
+        }
+        return when (service.clickTargetByTextOrDescription(target)) {
+            DakshAccessibilityService.RESULT_CLICKED ->
+                ExecutionResult("$target पर क्लिक कर दिया, $title।")
+            DakshAccessibilityService.RESULT_BLOCKED_SENSITIVE ->
+                ExecutionResult("$title, सुरक्षा के लिए यह काम (पैसा / पासवर्ड / डिलीट) आप खुद कन्फ़र्म कर दें।")
+            else -> {
+                if (onFallbackToTaskLoop != null && userPrompt.isNotBlank()) {
+                    onFallbackToTaskLoop(userPrompt)
+                    ExecutionResult(reply = "$title, स्क्रीन पर $target खोज रहा हूँ...", awaitingAsyncReply = true)
+                } else {
+                    ExecutionResult("$title, इस स्क्रीन पर \"$target\" नहीं मिला।")
+                }
+            }
+        }
+    }
+
+    private fun handleYouTubeComment(
+        commentText: String,
+        onAsyncReply: ((String) -> Unit)?,
+    ): ExecutionResult {
+        val title = UserPrefs.getUserTitle()
+        val service = DakshAccessibilityService.instance
+            ?: return ExecutionResult("$title, YouTube पर कमेंट करने के लिए Settings में Accessibility Service चालू करें।")
+        val cleaned = commentText.trim()
+        if (cleaned.isEmpty()) {
+            return ExecutionResult("$title, वीडियो पर क्या कमेंट लिखूँ?")
+        }
+        if (onAsyncReply != null) {
+            service.commentOnYouTubeVideo(cleaned) { msg ->
+                mainHandler.post { onAsyncReply(msg) }
+            }
+            return ExecutionResult(reply = "$title, वीडियो पर \"$cleaned\" कमेंट कर रहा हूँ...", awaitingAsyncReply = true)
+        }
+        return ExecutionResult("$title, कमेंट भेजने की प्रक्रिया शुरू कर रहा हूँ।")
     }
 
     private fun handleInAppSearch(
@@ -2560,16 +2725,13 @@ object IntentActionRouter {
             if (!hasContactsPerm) {
                 return "$title, कॉन्टैक्ट खोजने के लिए READ_CONTACTS अनुमति चालू करें।"
             }
-            val matches = ContactMatcher.findAllMatches(context, rawTarget, maxResults = 4)
-            if (matches.isEmpty()) {
-                return "$title, \"$rawTarget\" नाम का कोई नंबर कॉन्टैक्ट्स में नहीं मिला।"
-            }
-            val top = matches.first()
-            val closeAlternatives = matches.filter { it.score >= top.score - 0.08f && it.score >= 0.78f }
-            if (closeAlternatives.size > 1 && top.score < 0.99f) {
-                val options = closeAlternatives.take(3).joinToString(", ") { it.displayName }
-                return "$title, कई मिलते-जुलते कॉन्टैक्ट मिले हैं: $options — कृपया बताएं किस पर कॉल करूँ?"
-            }
+            val res = resolveContactOrDisambiguate(
+                context = context,
+                rawQuery = rawTarget,
+                actionKind = PendingTaskManager.ACTION_KIND_CALL,
+            )
+            if (res.promptReply != null) return res.promptReply
+            val top = res.match ?: return "$title, \"$rawTarget\" नाम का कोई नंबर कॉन्टैक्ट्स में नहीं मिला।"
             phoneNumber = top.number
             displayLabel = top.displayName
         }
@@ -2598,6 +2760,55 @@ object IntentActionRouter {
         }
     }
 
+    private data class ContactLookupOutcome(
+        val match: ContactMatch? = null,
+        val promptReply: String? = null,
+    )
+
+    private fun resolveContactOrDisambiguate(
+        context: Context,
+        rawQuery: String,
+        actionKind: String,
+        messageText: String = "",
+    ): ContactLookupOutcome {
+        val title = UserPrefs.getUserTitle(context)
+        if (!ContactMatcher.hasReadContactsPermission(context)) {
+            if (actionKind == PendingTaskManager.ACTION_KIND_WHATSAPP_SEND) {
+                PendingTaskManager.setPendingWhatsApp(messageText = messageText, contactHint = rawQuery)
+            }
+            return ContactLookupOutcome(
+                promptReply = "$title, कॉन्टैक्ट खोजने के लिए READ_CONTACTS अनुमति चालू करें।",
+            )
+        }
+        val matches = ContactMatcher.findAllMatches(context, rawQuery, maxResults = 4)
+        if (matches.isEmpty()) {
+            if (actionKind == PendingTaskManager.ACTION_KIND_WHATSAPP_SEND) {
+                PendingTaskManager.setPendingWhatsApp(messageText = messageText, contactHint = rawQuery)
+            }
+            return ContactLookupOutcome(
+                promptReply = "$title, \"$rawQuery\" नाम का कोई नंबर कॉन्टैक्ट्स में नहीं मिला। कृपया सही नाम या 10 अंकों का नंबर बता दीजिए।",
+            )
+        }
+        val top = matches.first()
+        val closeAlternatives = matches.filter { it.score >= top.score - 0.12f && it.score >= 0.72f }
+        if (closeAlternatives.size > 1 && top.score < 0.99f) {
+            val candidates = closeAlternatives.take(4).map { ContactCandidate(it.displayName, it.number) }
+            PendingTaskManager.setPendingContactChoice(
+                actionKind = actionKind,
+                contactHint = rawQuery,
+                candidates = candidates,
+                messageText = messageText,
+            )
+            val ordinalWords = listOf("पहला", "दूसरा", "तीसरा", "चौथा")
+            val numbered = candidates.mapIndexed { idx, c -> "${ordinalWords.getOrElse(idx) { "${idx + 1}" }}: ${c.displayName}" }
+                .joinToString(", ")
+            return ContactLookupOutcome(
+                promptReply = "$title, एक से ज़्यादा मिलते-जुलते कॉन्टैक्ट मिले: $numbered — बताएं किसको चुनूँ?",
+            )
+        }
+        return ContactLookupOutcome(match = ContactMatch(top.displayName, top.number))
+    }
+
     private fun lookupContactPhoneNumber(context: Context, contactName: String): String? =
         lookupContactMatch(context, contactName)?.number
 
@@ -2607,11 +2818,56 @@ object IntentActionRouter {
         return ContactMatch(displayName = match.displayName, number = match.number)
     }
 
+    fun handleGmail(context: Context, target: String = "", defaultReply: String = ""): String {
+        val title = UserPrefs.getUserTitle(context)
+        val trimmed = target.trim()
+        val isEmail = trimmed.contains("@") && trimmed.contains(".")
+        val wantsCompose = isEmail || trimmed.equals("COMPOSE", ignoreCase = true)
+        if (wantsCompose) {
+            val mailUri = if (isEmail) Uri.parse("mailto:${Uri.encode(trimmed)}") else Uri.parse("mailto:")
+            val composeIntent = Intent(Intent.ACTION_SENDTO, mailUri).apply {
+                setPackage("com.google.android.gm")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (tryStartActivity(context, composeIntent)) {
+                return defaultReply.ifBlank { "जी $title, Gmail कंपोज़ खोल रहा हूँ।" }
+            }
+            composeIntent.setPackage(null)
+            if (tryStartActivity(context, composeIntent)) {
+                return defaultReply.ifBlank { "जी $title, ईमेल ऐप खोल रहा हूँ।" }
+            }
+        }
+        val launchGmail = context.packageManager.getLaunchIntentForPackage("com.google.android.gm")?.apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (launchGmail != null && tryStartActivity(context, launchGmail)) {
+            return defaultReply.ifBlank { "जी $title, Gmail खोल रहा हूँ।" }
+        }
+        val fallbackMail = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:")).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return if (tryStartActivity(context, fallbackMail)) {
+            defaultReply.ifBlank { "जी $title, ईमेल ऐप खोल रहा हूँ।" }
+        } else {
+            "$title, फ़ोन में Gmail ऐप नहीं मिला।"
+        }
+    }
+
     private fun handleMaps(context: Context, target: String, defaultReply: String): String {
         val title = UserPrefs.getUserTitle(context)
-        val query = target.ifBlank { "" }
-        val geoUri = Uri.parse("geo:0,0?q=" + Uri.encode(query))
+        val query = target.trim()
+        if (query.isNotEmpty()) {
+            val navUri = Uri.parse("google.navigation:q=" + Uri.encode(query))
+            val navIntent = Intent(Intent.ACTION_VIEW, navUri).apply {
+                setPackage("com.google.android.apps.maps")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (tryStartActivity(context, navIntent)) {
+                return defaultReply.ifBlank { "जी $title, Google Maps में $query का नेविगेशन शुरू कर रहा हूँ।" }
+            }
+        }
 
+        val geoUri = Uri.parse("geo:0,0?q=" + Uri.encode(query))
         val mapsIntent = Intent(Intent.ACTION_VIEW, geoUri).apply {
             setPackage("com.google.android.apps.maps")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

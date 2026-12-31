@@ -205,10 +205,19 @@ class TaskMemoryStore(context: Context) : SQLiteOpenHelper(
     fun logChat(role: String, text: String) {
         val cleaned = text.trim()
         if (cleaned.isEmpty()) return
+        if (liveModeActive && !liveSessionLoggingEnabled) {
+            return
+        }
         val safeRole = if (role == ROLE_USER) ROLE_USER else ROLE_ASSISTANT
+        val finalContent = if (liveModeActive) {
+            val compact = cleaned.replace(Regex("\\s+"), " ").take(140)
+            "[$activePersonaTag] $compact"
+        } else {
+            cleaned.take(16_000)
+        }
         val values = ContentValues().apply {
             put(COL_CHAT_ROLE, safeRole)
-            put(COL_CHAT_TEXT, cleaned.take(16_000))
+            put(COL_CHAT_TEXT, finalContent)
             put(COL_CHAT_TIMESTAMP, System.currentTimeMillis())
         }
         try {
@@ -387,6 +396,15 @@ class TaskMemoryStore(context: Context) : SQLiteOpenHelper(
 
         const val ROLE_USER = "user"
         const val ROLE_ASSISTANT = "assistant"
+
+        @Volatile
+        var liveModeActive: Boolean = false
+
+        @Volatile
+        var liveSessionLoggingEnabled: Boolean = true
+
+        @Volatile
+        var activePersonaTag: String = "DAKSH"
 
         const val STATUS_RUNNING = "RUNNING"
         const val STATUS_THINKING = "THINKING"

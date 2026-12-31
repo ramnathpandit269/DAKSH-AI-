@@ -460,15 +460,23 @@ class Daksh3DOrbView @JvmOverloads constructor(
         val cosP = cos(pitchRad)
         val sinP = sin(pitchRad)
 
-        if (!lowBatteryMode || !cinematicDanceEnabled || effectiveMode == OrbMode.IDLE) {
-            drawLatitudeRings(canvas, cx, cy, dynamicRadius, amp, cosY, sinY, cosP, sinP, primaryColor, density)
-            drawLongitudeRings(canvas, cx, cy, dynamicRadius, amp, cosY, sinY, cosP, sinP, secondaryColor, density)
+        val showSignatureArt = persona.id in SIGNATURE_PERSONA_IDS
+        if ((!lowBatteryMode && !showSignatureArt) || (persona.id == "daksh" || persona.id == "jarvis" || persona.id == "nova")) {
+            if (!lowBatteryMode || !cinematicDanceEnabled || effectiveMode == OrbMode.IDLE) {
+                drawLatitudeRings(canvas, cx, cy, dynamicRadius, amp, cosY, sinY, cosP, sinP, primaryColor, density)
+                drawLongitudeRings(canvas, cx, cy, dynamicRadius, amp, cosY, sinY, cosP, sinP, secondaryColor, density)
+            }
         }
 
-        // 7. Depth-sorted 3D glowing particle lattice
+        // 7. Depth-sorted 3D glowing particle lattice (toned down for sharp icon-like mini bubble personas)
         val focal = baseRadius * 3.6f
         val fluidStyle = persona.pulseStyle == PersonaPulseStyle.FLUID_WAVE
-        val particleStep = if (lowBatteryMode) 2 else 1
+        val particleStep = when {
+            lowBatteryMode && showSignatureArt -> 6
+            lowBatteryMode -> 2
+            showSignatureArt -> 2
+            else -> 1
+        }
         var activeCount = 0
         var i = 0
         while (i < particles.size) {
@@ -511,7 +519,12 @@ class Daksh3DOrbView @JvmOverloads constructor(
             sortedIndices[j + 1] = key
         }
 
-        val particleAlphaScale = if (cinematicDanceEnabled && effectiveMode == OrbMode.IDLE) 0.72f else 1f
+        val particleAlphaScale = when {
+            showSignatureArt && lowBatteryMode -> 0.42f
+            showSignatureArt -> 0.56f
+            cinematicDanceEnabled && effectiveMode == OrbMode.IDLE -> 0.72f
+            else -> 1f
+        }
         for (k in 0 until activeCount) {
             val idx = sortedIndices[k]
             val offset = idx * 3
@@ -519,7 +532,7 @@ class Daksh3DOrbView @JvmOverloads constructor(
             val sy = projectedBuffer[offset + 1]
             val zNorm = ((projectedBuffer[offset + 2] + 1f) * 0.5f).coerceIn(0f, 1f)
 
-            val alpha = ((42 + zNorm * 195 + amp * 30) * particleAlphaScale).toInt().coerceIn(26, 255)
+            val alpha = ((42 + zNorm * 195 + amp * 30) * particleAlphaScale).toInt().coerceIn(22, 255)
             val radiusPx = (1.15f + zNorm * 2.4f + amp * 1.15f) * density
             val blendColor = when {
                 idx % 3 == 0 -> primaryColor
@@ -531,7 +544,22 @@ class Daksh3DOrbView @JvmOverloads constructor(
             canvas.drawCircle(sx, sy, radiusPx, particlePaint)
         }
 
-        // 8. Cinematic HUD Orb Dance layer (only when cinematic_orb_dance is ON)
+        // 8. Persona Signature Art (Ultron plasma, Rudra Trishul/Mandala, Venom tendrils, Maya heart, Friday HUD)
+        drawPersonaSignatureArt(
+            canvas = canvas,
+            cx = cx,
+            cy = cy,
+            baseRadius = baseRadius,
+            coreR = coreR,
+            amp = amp,
+            mode = effectiveMode,
+            primaryColor = primaryColor,
+            secondaryColor = secondaryColor,
+            accentColor = accentColor,
+            density = density,
+        )
+
+        // 9. Cinematic HUD Orb Dance layer (only when cinematic_orb_dance is ON)
         if (cinematicDanceEnabled) {
             drawCinematicHudLayer(
                 canvas = canvas,
@@ -1213,6 +1241,455 @@ class Daksh3DOrbView @JvmOverloads constructor(
         }
     }
 
+    private fun drawPersonaSignatureArt(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        baseRadius: Float,
+        coreR: Float,
+        amp: Float,
+        mode: OrbMode,
+        primaryColor: Int,
+        secondaryColor: Int,
+        accentColor: Int,
+        density: Float,
+    ) {
+        val activeBoost = when (mode) {
+            OrbMode.SPEAKING -> 1f
+            OrbMode.LISTENING -> 0.72f
+            OrbMode.THINKING -> 0.85f
+            OrbMode.WAKE_BURST -> 1f
+            else -> 0.3f
+        }
+        val reactAmp = (amp * 0.9f + activeBoost * 0.25f).coerceIn(0f, 1.35f)
+        when (persona.id) {
+            "ultron" -> drawMiniUltronPlasma(canvas, cx, cy, baseRadius, coreR, reactAmp, density)
+            "rudra" -> drawMiniRudraTrishul(canvas, cx, cy, baseRadius, reactAmp, density)
+            "venom" -> drawMiniVenomSymbiote(canvas, cx, cy, baseRadius, coreR, reactAmp, density)
+            "maya" -> drawMiniMayaHeart(canvas, cx, cy, baseRadius, reactAmp, density)
+            "friday" -> drawMiniFridayArcHud(canvas, cx, cy, baseRadius, coreR, reactAmp, density)
+            "jarvis", "daksh", "nova" -> drawMiniHologramRings(canvas, cx, cy, baseRadius, reactAmp, primaryColor, secondaryColor, accentColor, density)
+        }
+    }
+
+    private fun drawMiniUltronPlasma(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        baseRadius: Float,
+        coreR: Float,
+        amp: Float,
+        density: Float,
+    ) {
+        // Dark metallic crimson core
+        stardustPaint.color = withAlpha(COLOR_ULTRON_CORE, 215)
+        canvas.drawCircle(cx, cy, coreR * 0.82f, stardustPaint)
+
+        // Heartbeat crimson pulse ring
+        val pulse = 0.5f + 0.5f * kotlin.math.abs(sin(timeSec * 3.8)).toFloat()
+        val pulseR = baseRadius * (0.98f + pulse * 0.14f + amp * 0.18f)
+        specialEffectPaint.pathEffect = null
+        specialEffectPaint.style = Paint.Style.STROKE
+        specialEffectPaint.strokeWidth = (1.8f + amp * 1.1f) * density
+        specialEffectPaint.color = withAlpha(COLOR_ULTRON_RED, (145 + pulse * 95).toInt().coerceIn(80, 255))
+        canvas.drawCircle(cx, cy, pulseR, specialEffectPaint)
+
+        // Sharp counter-rotating targeting crosshairs
+        val rCross = baseRadius * (1.20f + amp * 0.08f)
+        val rot1 = (timeSec * 46.0).toFloat()
+        specialEffectPaint.strokeWidth = 1.6f * density
+        specialEffectPaint.color = withAlpha(COLOR_ULTRON_BRIGHT, 215)
+        canvas.save()
+        canvas.rotate(rot1, cx, cy)
+        for (i in 0 until 4) {
+            val a = i * (PI / 2.0)
+            val cosA = cos(a).toFloat()
+            val sinA = sin(a).toFloat()
+            canvas.drawLine(
+                cx + cosA * (rCross * 0.68f),
+                cy + sinA * (rCross * 0.68f),
+                cx + cosA * (rCross * 1.04f),
+                cy + sinA * (rCross * 1.04f),
+                specialEffectPaint,
+            )
+        }
+        canvas.restore()
+
+        // Counter-rotating sharp outer arcs
+        drawArcSegments(
+            canvas = canvas,
+            cx = cx,
+            cy = cy,
+            radius = baseRadius * 1.28f,
+            startDeg = -(timeSec * 68.0).toFloat(),
+            sweepDeg = 46f,
+            count = 3,
+            color = COLOR_ULTRON_RED,
+            alpha = 210,
+            strokeWidth = 1.8f * density,
+        )
+
+        // Jagged electric plasma arcs
+        val boltCount = if (lowBatteryMode) 3 else 5
+        specialEffectPaint.strokeWidth = (1.25f + amp * 0.8f) * density
+        for (b in 0 until boltCount) {
+            thunderArcPath.reset()
+            val baseA = timeSec * 1.9 + b * (2.0 * PI / boltCount)
+            val segs = 6
+            for (s in 0..segs) {
+                val frac = s.toFloat() / segs
+                val r = baseRadius * (0.38f + frac * (0.86f + amp * 0.14f))
+                val jitter = if (s == 0 || s == segs) 0.0 else sin(timeSec * 42.0 + s * 3.7 + b * 2.9) * (0.22 + amp * 0.18)
+                val a = baseA + jitter
+                val px = cx + (cos(a) * r).toFloat()
+                val py = cy + (sin(a) * r).toFloat()
+                if (s == 0) thunderArcPath.moveTo(px, py) else thunderArcPath.lineTo(px, py)
+            }
+            specialEffectPaint.color = withAlpha(
+                if (b % 2 == 0) COLOR_ULTRON_BRIGHT else COLOR_ULTRON_HOT,
+                (170 + amp * 80).toInt().coerceIn(90, 255),
+            )
+            canvas.drawPath(thunderArcPath, specialEffectPaint)
+        }
+
+        // Red ember sparks
+        val sparkCount = if (lowBatteryMode) 5 else 10
+        for (s in 0 until sparkCount) {
+            val phase = ((timeSec * 0.8 + s * 0.19) % 1.0).toFloat()
+            val ang = s * 1.31 + timeSec * 0.9
+            val r = baseRadius * (0.55f + phase * 0.88f)
+            stardustPaint.color = withAlpha(COLOR_ULTRON_HOT, ((1f - phase) * 240).toInt().coerceIn(0, 240))
+            canvas.drawCircle(cx + (cos(ang) * r).toFloat(), cy + (sin(ang) * r).toFloat(), (1.1f + (1f - phase) * 1.1f) * density, stardustPaint)
+        }
+
+        // Glowing hot crimson eye dot in center
+        stardustPaint.color = withAlpha(COLOR_ULTRON_HOT, 245)
+        canvas.drawCircle(cx, cy, (3.2f + amp * 2.2f) * density, stardustPaint)
+    }
+
+    private fun drawMiniRudraTrishul(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        baseRadius: Float,
+        amp: Float,
+        density: Float,
+    ) {
+        // Expanding sacred fire energy wave
+        val waveP = ((timeSec * 0.62) % 1.0).toFloat()
+        specialEffectPaint.pathEffect = null
+        specialEffectPaint.style = Paint.Style.STROKE
+        specialEffectPaint.strokeWidth = 1.6f * density
+        specialEffectPaint.color = withAlpha(COLOR_RUDRA_SAFFRON, ((1f - waveP) * 195).toInt().coerceIn(0, 210))
+        canvas.drawCircle(cx, cy, baseRadius * (0.65f + waveP * 0.78f), specialEffectPaint)
+
+        // Rotating sacred dual-triangle mandala
+        val mandR = baseRadius * (1.06f + amp * 0.08f)
+        canvas.save()
+        canvas.rotate((timeSec * 22.0).toFloat(), cx, cy)
+        jaggedOuterPath.reset()
+        for (i in 0 until 3) {
+            val a = -PI / 2.0 + i * (2.0 * PI / 3.0)
+            val px = cx + (cos(a) * mandR).toFloat()
+            val py = cy + (sin(a) * mandR).toFloat()
+            if (i == 0) jaggedOuterPath.moveTo(px, py) else jaggedOuterPath.lineTo(px, py)
+        }
+        jaggedOuterPath.close()
+        specialEffectPaint.strokeWidth = 1.3f * density
+        specialEffectPaint.color = withAlpha(COLOR_RUDRA_GOLD, 185)
+        canvas.drawPath(jaggedOuterPath, specialEffectPaint)
+
+        jaggedInnerPath.reset()
+        for (i in 0 until 3) {
+            val a = PI / 2.0 + i * (2.0 * PI / 3.0)
+            val px = cx + (cos(a) * mandR).toFloat()
+            val py = cy + (sin(a) * mandR).toFloat()
+            if (i == 0) jaggedInnerPath.moveTo(px, py) else jaggedInnerPath.lineTo(px, py)
+        }
+        jaggedInnerPath.close()
+        specialEffectPaint.color = withAlpha(COLOR_RUDRA_SAFFRON, 175)
+        canvas.drawPath(jaggedInnerPath, specialEffectPaint)
+        canvas.restore()
+
+        // Rising fire embers
+        val embers = if (lowBatteryMode) 5 else 12
+        for (e in 0 until embers) {
+            val p = ((timeSec * 0.65 + e * 0.17) % 1.0).toFloat()
+            val ex = cx + (sin(e * 2.1 + timeSec * 1.6) * baseRadius * 0.95).toFloat()
+            val ey = cy + baseRadius * (0.95f - p * 2.0f)
+            val col = if (e % 2 == 0) COLOR_RUDRA_GOLD else COLOR_RUDRA_SAFFRON
+            stardustPaint.color = withAlpha(col, ((1f - p) * 235).toInt().coerceIn(0, 235))
+            canvas.drawCircle(ex, ey, (1.1f + (1f - p) * 1.2f) * density, stardustPaint)
+        }
+
+        // Sharp glowing 3D-style Trishul silhouette centered
+        val h = baseRadius * (1.28f + amp * 0.08f)
+        val prongW = h * 0.42f
+        val topY = cy - h * 0.80f
+        val forkY = cy - h * 0.16f
+        val botY = cy + h * 0.84f
+
+        // Outer fiery glow pass
+        specialEffectPaint.strokeWidth = (4.2f + amp * 1.4f) * density
+        specialEffectPaint.color = withAlpha(COLOR_RUDRA_SAFFRON, 130)
+        drawTrishulGeometry(canvas, cx, cy, topY, forkY, botY, prongW, h, specialEffectPaint)
+
+        // Bright molten gold core pass
+        specialEffectPaint.strokeWidth = (1.9f + amp * 0.6f) * density
+        specialEffectPaint.color = COLOR_RUDRA_WHITE_GOLD
+        drawTrishulGeometry(canvas, cx, cy, topY, forkY, botY, prongW, h, specialEffectPaint)
+    }
+
+    private fun drawTrishulGeometry(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        topY: Float,
+        forkY: Float,
+        botY: Float,
+        prongW: Float,
+        h: Float,
+        paint: Paint,
+    ) {
+        // Central shaft & spear tip
+        canvas.drawLine(cx, topY - h * 0.10f, cx, botY, paint)
+        // Left & right curved trident prongs
+        jaggedOuterPath.reset()
+        jaggedOuterPath.moveTo(cx - prongW, topY + h * 0.12f)
+        jaggedOuterPath.quadTo(cx - prongW * 1.08f, forkY + h * 0.05f, cx, forkY + h * 0.06f)
+        jaggedOuterPath.quadTo(cx + prongW * 1.08f, forkY + h * 0.05f, cx + prongW, topY + h * 0.12f)
+        canvas.drawPath(jaggedOuterPath, paint)
+        // Mini damaru crossbar
+        val damaruY = cy + h * 0.24f
+        canvas.drawLine(cx - prongW * 0.34f, damaruY - h * 0.08f, cx + prongW * 0.34f, damaruY + h * 0.08f, paint)
+        canvas.drawLine(cx + prongW * 0.34f, damaruY - h * 0.08f, cx - prongW * 0.34f, damaruY + h * 0.08f, paint)
+    }
+
+    private fun drawMiniVenomSymbiote(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        baseRadius: Float,
+        coreR: Float,
+        amp: Float,
+        density: Float,
+    ) {
+        // Aggressive outward liquid tendrils reacting strongly to voice/amp
+        val tendrilCount = if (lowBatteryMode) 8 else 14
+        val stretch = (0.28f + amp * 0.56f) * baseRadius
+        specialEffectPaint.pathEffect = null
+        specialEffectPaint.style = Paint.Style.STROKE
+        for (i in 0 until tendrilCount) {
+            val baseA = i * (2.0 * PI / tendrilCount) + sin(timeSec * 1.7 + i) * 0.22
+            val wave = sin(timeSec * 5.2 + i * 1.9).toFloat()
+            val tipR = baseRadius * 0.92f + stretch * (0.65f + 0.35f * kotlin.math.abs(wave))
+            val ctrlA = baseA + 0.26 * wave
+            val ctrlR = baseRadius * 0.62f + stretch * 0.35f
+            thunderArcPath.reset()
+            thunderArcPath.moveTo(cx + (cos(baseA) * coreR * 0.6f).toFloat(), cy + (sin(baseA) * coreR * 0.6f).toFloat())
+            thunderArcPath.quadTo(
+                cx + (cos(ctrlA) * ctrlR).toFloat(),
+                cy + (sin(ctrlA) * ctrlR).toFloat(),
+                cx + (cos(baseA) * tipR).toFloat(),
+                cy + (sin(baseA) * tipR).toFloat(),
+            )
+            specialEffectPaint.strokeWidth = (2.1f + amp * 1.4f) * density
+            specialEffectPaint.color = withAlpha(
+                if (i % 2 == 0) COLOR_VENOM_TOXIC else COLOR_VENOM_DARK,
+                (155 + amp * 90).toInt().coerceIn(100, 255),
+            )
+            canvas.drawPath(thunderArcPath, specialEffectPaint)
+        }
+
+        // Spiky morphing liquid symbiote silhouette
+        val pts = if (lowBatteryMode) 22 else 36
+        jaggedOuterPath.reset()
+        for (i in 0 until pts) {
+            val a = i * (2.0 * PI / pts) + timeSec * 0.75
+            val spike = (sin(a * 5.0 - timeSec * 4.4) * 0.5 + cos(a * 7.0 + timeSec * 3.1) * 0.5).toFloat()
+            val r = baseRadius * (0.76f + spike * (0.18f + amp * 0.16f))
+            val px = cx + (cos(a) * r).toFloat()
+            val py = cy + (sin(a) * r).toFloat()
+            if (i == 0) jaggedOuterPath.moveTo(px, py) else jaggedOuterPath.lineTo(px, py)
+        }
+        jaggedOuterPath.close()
+
+        stardustPaint.color = Color.BLACK
+        canvas.drawPath(jaggedOuterPath, stardustPaint)
+
+        specialEffectPaint.strokeWidth = (2.0f + amp * 0.9f) * density
+        specialEffectPaint.color = withAlpha(COLOR_VENOM_TOXIC, 235)
+        canvas.drawPath(jaggedOuterPath, specialEffectPaint)
+
+        // Sharp toxic green Venom-style eyes
+        val eyeY = cy - baseRadius * 0.08f
+        val eyeOffsetX = baseRadius * 0.28f
+        jaggedInnerPath.reset()
+        jaggedInnerPath.moveTo(cx - eyeOffsetX - baseRadius * 0.18f, eyeY - baseRadius * 0.14f)
+        jaggedInnerPath.quadTo(cx - eyeOffsetX, eyeY + baseRadius * 0.06f, cx - eyeOffsetX + baseRadius * 0.20f, eyeY + baseRadius * 0.12f)
+        jaggedInnerPath.quadTo(cx - eyeOffsetX - baseRadius * 0.05f, eyeY - baseRadius * 0.02f, cx - eyeOffsetX - baseRadius * 0.18f, eyeY - baseRadius * 0.14f)
+        jaggedInnerPath.close()
+        stardustPaint.color = COLOR_VENOM_TOXIC
+        canvas.drawPath(jaggedInnerPath, stardustPaint)
+
+        jaggedInnerPath.reset()
+        jaggedInnerPath.moveTo(cx + eyeOffsetX + baseRadius * 0.18f, eyeY - baseRadius * 0.14f)
+        jaggedInnerPath.quadTo(cx + eyeOffsetX, eyeY + baseRadius * 0.06f, cx + eyeOffsetX - baseRadius * 0.20f, eyeY + baseRadius * 0.12f)
+        jaggedInnerPath.quadTo(cx + eyeOffsetX + baseRadius * 0.05f, eyeY - baseRadius * 0.02f, cx + eyeOffsetX + baseRadius * 0.18f, eyeY - baseRadius * 0.14f)
+        jaggedInnerPath.close()
+        canvas.drawPath(jaggedInnerPath, stardustPaint)
+    }
+
+    private fun drawMiniMayaHeart(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        baseRadius: Float,
+        amp: Float,
+        density: Float,
+    ) {
+        // Dual-beat rhythmic heartbeat scale
+        val cycle = (timeSec * 1.15) % 1.0
+        val beat = when {
+            cycle < 0.14 -> sin(cycle / 0.14 * PI).toFloat()
+            cycle in 0.20..0.34 -> 0.7f * sin((cycle - 0.20) / 0.14 * PI).toFloat()
+            else -> 0f
+        }
+        val s = baseRadius * (0.94f + beat * 0.14f + amp * 0.14f)
+        val topY = cy - s * 0.18f
+        val botY = cy + s * 0.78f
+
+        jaggedOuterPath.reset()
+        jaggedOuterPath.moveTo(cx, botY)
+        jaggedOuterPath.cubicTo(cx - s * 1.18f, cy + s * 0.08f, cx - s * 0.85f, topY - s * 0.82f, cx, topY - s * 0.14f)
+        jaggedOuterPath.cubicTo(cx + s * 0.85f, topY - s * 0.82f, cx + s * 1.18f, cy + s * 0.08f, cx, botY)
+        jaggedOuterPath.close()
+
+        // Multi-layer neon bloom
+        specialEffectPaint.pathEffect = null
+        specialEffectPaint.style = Paint.Style.STROKE
+        specialEffectPaint.strokeWidth = (5.0f + beat * 2.0f) * density
+        specialEffectPaint.color = withAlpha(COLOR_MAYA_PURPLE, 115)
+        canvas.drawPath(jaggedOuterPath, specialEffectPaint)
+
+        stardustPaint.color = withAlpha(COLOR_MAYA_PINK, (95 + beat * 70 + amp * 50).toInt().coerceIn(70, 210))
+        canvas.drawPath(jaggedOuterPath, stardustPaint)
+
+        specialEffectPaint.strokeWidth = 2.0f * density
+        specialEffectPaint.color = COLOR_MAYA_WHITE_PINK
+        canvas.drawPath(jaggedOuterPath, specialEffectPaint)
+
+        // Orbiting starlight particles
+        val starCount = if (lowBatteryMode) 5 else 9
+        for (i in 0 until starCount) {
+            val a = timeSec * 0.9 + i * (2.0 * PI / starCount)
+            val r = baseRadius * (1.22f + 0.14f * sin(timeSec * 2.4 + i).toFloat())
+            val alpha = (130 + 115 * kotlin.math.abs(sin(timeSec * 3.5 + i))).toInt().coerceIn(80, 250)
+            stardustPaint.color = withAlpha(if (i % 2 == 0) COLOR_MAYA_WHITE_PINK else COLOR_MAYA_PINK, alpha)
+            canvas.drawCircle(cx + (cos(a) * r).toFloat(), cy + (sin(a) * r).toFloat(), (1.4f + (i % 2) * 0.6f) * density, stardustPaint)
+        }
+    }
+
+    private fun drawMiniFridayArcHud(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        baseRadius: Float,
+        coreR: Float,
+        amp: Float,
+        density: Float,
+    ) {
+        // Layered tactical cyan arc-reactor segments
+        drawArcSegments(
+            canvas = canvas,
+            cx = cx,
+            cy = cy,
+            radius = baseRadius * (1.22f + amp * 0.08f),
+            startDeg = (timeSec * 44.0).toFloat(),
+            sweepDeg = 42f,
+            count = 5,
+            color = COLOR_FRIDAY_CYAN,
+            alpha = 225,
+            strokeWidth = 2.1f * density,
+        )
+        drawArcSegments(
+            canvas = canvas,
+            cx = cx,
+            cy = cy,
+            radius = baseRadius * 0.92f,
+            startDeg = -(timeSec * 62.0).toFloat(),
+            sweepDeg = 68f,
+            count = 3,
+            color = COLOR_FRIDAY_BLUE,
+            alpha = 205,
+            strokeWidth = 1.6f * density,
+        )
+
+        // Glowing inverted Stark-style arc triangle
+        val triR = coreR * (1.05f + amp * 0.16f)
+        jaggedOuterPath.reset()
+        for (i in 0 until 3) {
+            val a = PI / 2.0 + i * (2.0 * PI / 3.0)
+            val px = cx + (cos(a) * triR).toFloat()
+            val py = cy + (sin(a) * triR).toFloat()
+            if (i == 0) jaggedOuterPath.moveTo(px, py) else jaggedOuterPath.lineTo(px, py)
+        }
+        jaggedOuterPath.close()
+        specialEffectPaint.pathEffect = null
+        specialEffectPaint.style = Paint.Style.STROKE
+        specialEffectPaint.strokeWidth = (2.1f + amp * 0.8f) * density
+        specialEffectPaint.color = COLOR_FRIDAY_CORE
+        canvas.drawPath(jaggedOuterPath, specialEffectPaint)
+
+        stardustPaint.color = withAlpha(COLOR_FRIDAY_CORE, (195 + amp * 60).toInt().coerceIn(140, 255))
+        canvas.drawCircle(cx, cy, coreR * 0.34f, stardustPaint)
+    }
+
+    private fun drawMiniHologramRings(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        baseRadius: Float,
+        amp: Float,
+        primaryColor: Int,
+        secondaryColor: Int,
+        accentColor: Int,
+        density: Float,
+    ) {
+        drawArcSegments(
+            canvas = canvas,
+            cx = cx,
+            cy = cy,
+            radius = baseRadius * (1.20f + amp * 0.08f),
+            startDeg = (timeSec * 40.0).toFloat(),
+            sweepDeg = 68f,
+            count = 3,
+            color = primaryColor,
+            alpha = 200,
+            strokeWidth = 1.6f * density,
+        )
+        drawArcSegments(
+            canvas = canvas,
+            cx = cx,
+            cy = cy,
+            radius = baseRadius * 0.98f,
+            startDeg = -(timeSec * 30.0).toFloat(),
+            sweepDeg = 92f,
+            count = 2,
+            color = secondaryColor,
+            alpha = 180,
+            strokeWidth = 1.25f * density,
+        )
+        val dotA = timeSec * 1.9
+        stardustPaint.color = withAlpha(accentColor, 240)
+        canvas.drawCircle(
+            cx + (cos(dotA) * baseRadius * 1.2f).toFloat(),
+            cy + (sin(dotA) * baseRadius * 1.2f).toFloat(),
+            2.4f * density,
+            stardustPaint,
+        )
+    }
+
     private fun drawLatitudeRings(
         canvas: Canvas,
         cx: Float,
@@ -1356,8 +1833,24 @@ class Daksh3DOrbView @JvmOverloads constructor(
     )
 
     companion object {
+        private val SIGNATURE_PERSONA_IDS = setOf("ultron", "rudra", "venom", "maya", "friday", "jarvis", "daksh", "nova")
         private val COLOR_AMBER = Color.parseColor("#FFB74D")
         private val COLOR_DANGER = Color.parseColor("#FF5252")
+        private val COLOR_ULTRON_CORE = Color.parseColor("#2A0408")
+        private val COLOR_ULTRON_RED = Color.parseColor("#FF1744")
+        private val COLOR_ULTRON_BRIGHT = Color.parseColor("#FF5252")
+        private val COLOR_ULTRON_HOT = Color.parseColor("#FF8A80")
+        private val COLOR_RUDRA_SAFFRON = Color.parseColor("#FF6D00")
+        private val COLOR_RUDRA_GOLD = Color.parseColor("#FFD740")
+        private val COLOR_RUDRA_WHITE_GOLD = Color.parseColor("#FFF8E1")
+        private val COLOR_VENOM_TOXIC = Color.parseColor("#00FF66")
+        private val COLOR_VENOM_DARK = Color.parseColor("#0B5D2A")
+        private val COLOR_MAYA_PURPLE = Color.parseColor("#9C27B0")
+        private val COLOR_MAYA_PINK = Color.parseColor("#FF4081")
+        private val COLOR_MAYA_WHITE_PINK = Color.parseColor("#FCE4EC")
+        private val COLOR_FRIDAY_CYAN = Color.parseColor("#00E5FF")
+        private val COLOR_FRIDAY_BLUE = Color.parseColor("#2979FF")
+        private val COLOR_FRIDAY_CORE = Color.parseColor("#E0F7FA")
     }
 }
 

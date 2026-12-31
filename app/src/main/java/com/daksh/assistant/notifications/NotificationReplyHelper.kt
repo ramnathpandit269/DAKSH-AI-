@@ -3,6 +3,8 @@ package com.daksh.assistant.notifications
 import android.content.Context
 import android.media.AudioManager
 import com.daksh.assistant.data.UserPrefs
+import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 
 enum class PersonalMediaKind {
     TEXT,
@@ -150,8 +152,9 @@ object NotificationReplyHelper {
         record: PersonalMessageRecord,
         askForReply: Boolean = true,
     ): String {
-        val userTitle = UserPrefs.getUserTitle()
         val sender = record.senderName.trim()
+        val group = record.groupName.trim()
+        val appLabel = record.appLabel
         val normalizedBody = record.messageText.replace(Regex("\\s+"), " ").trim()
         val mediaPhrase = when (record.mediaKind) {
             PersonalMediaKind.PHOTO -> "फोटो भेजी है"
@@ -164,18 +167,23 @@ object NotificationReplyHelper {
             PersonalMediaKind.TEXT -> null
         }
         val suffix = if (askForReply) {
-            " क्या मैं आपसे पूछकर रिप्लाई करूँ, या खुद समझकर ड्राफ्ट बनाऊँ?"
+            " क्या रिप्लाई भेजना है?"
         } else {
             ""
         }
 
         if (mediaPhrase != null) {
             val caption = extractCaptionIfAny(normalizedBody)
+            val whoWhere = if (group.isNotBlank()) {
+                "$appLabel ग्रुप '$group' में $sender ने $mediaPhrase"
+            } else {
+                "$sender ने $appLabel पर $mediaPhrase"
+            }
             return if (caption.isNullOrBlank()) {
-                "$sender ने ${record.appLabel} पर $mediaPhrase।$suffix"
+                "$whoWhere।$suffix"
             } else {
                 val shortCap = if (caption.length > 120) caption.take(120).trimEnd() + "…" else caption
-                "$sender ने ${record.appLabel} पर $mediaPhrase: '$shortCap'।$suffix"
+                "$whoWhere: '$shortCap'।$suffix"
             }
         }
 
@@ -184,7 +192,11 @@ object NotificationReplyHelper {
         } else {
             normalizedBody
         }
-        return "$sender का ${record.appLabel} मैसेज आया है: '$shortText'।$suffix"
+        return if (group.isNotBlank()) {
+            "$appLabel ग्रुप '$group' में $sender का मैसेज आया है: '$shortText'।$suffix"
+        } else {
+            "$sender का $appLabel मैसेज आया है: '$shortText'।$suffix"
+        }
     }
 
     private fun extractCaptionIfAny(body: String): String? {
@@ -242,8 +254,163 @@ object NotificationReplyHelper {
         }
     }
 
+    private val AI_DISCLOSURE_REGEX = Regex(
+        """(मैं\s*(?:उनका|इनका|एक)?\s*(?:ai|एआई|व्यक्तिगत)?\s*(?:असिस्टेंट|सहायक)\s*(?:दक्ष)?\s*(?:बोल\s*रहा\s*हूँ|हूँ)|असिस्टेंट\s*दक्ष|ai\s*assistant|i\s*am\s*(?:an?\s*)?(?:ai|assistant|daksh)|daksh\s+speaking|अक्षय\s+अभी\s+व्यस्त\s+हैं)""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val JSON_FIELD_REGEX = Regex(
+        """"(?:reply|text|message|response|content|say|answer)"\s*:\s*"((?:[^"\\]|\\.)*)"""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private const val MAX_CONTEXT_TURNS_PER_SENDER = 8
+    private val senderConversationHistory = ConcurrentHashMap<String, ArrayDeque<Pair<Boolean, String>>>()
+
+    fun recordSenderContext(
+        packageName: String,
+        senderOrGroup: String,
+        isIncoming: Boolean,
+        messageText: String,
+    ) {
+        val cleaned = cleanOutgoingReply(messageText).take(220)
+        if (cleaned.isBlank() || senderOrGroup.isBlank()) return
+        val key = NotificationPrefs.normalizedSenderKey(packageName, senderOrGroup)
+        val queue = senderConversationHistory.getOrPut(key) { ArrayDeque() }
+        synchronized(queue) {
+            val last = queue.lastOrNull()
+            if (last != null && last.first == isIncoming && last.second.equals(cleaned, ignoreCase = true)) {
+                return
+            }
+            queue.addLast(isIncoming to cleaned)
+            while (queue.size > MAX_CONTEXT_TURNS_PER_SENDER) {
+                queue.removeFirst()
+            }
+        }
+        if (senderConversationHistory.size > 120) {
+            val iterator = senderConversationHistory.entries.iterator()
+            var removed = 0
+            while (iterator.hasNext() && removed < 30) {
+                iterator.next()
+                iterator.remove()
+                removed++
+            }
+        }
+    }
+
+    fun formatRecentSenderContext(
+        packageName: String,
+        senderOrGroup: String,
+        excludeLatestIncoming: String = "",
+    ): String {
+        val key = NotificationPrefs.normalizedSenderKey(packageName, senderOrGroup)
+        val queue = senderConversationHistory[key] ?: return ""
+        val snapshot = synchronized(queue) { queue.toList() }
+        if (snapshot.isEmpty()) return ""
+        val latestTrimmed = excludeLatestIncoming.trim()
+        val trimmed = if (latestTrimmed.isNotEmpty() &&
+            snapshot.last().first &&
+            snapshot.last().second.equals(latestTrimmed, ignoreCase = true)
+        ) {
+            snapshot.dropLast(1)
+        } else {
+            snapshot
+        }
+        if (trimmed.isEmpty()) return ""
+        return trimmed.takeLast(6).joinToString("\n") { (incoming, text) ->
+            val role = if (incoming) senderOrGroup.ifBlank { "Them" } else "Me"
+            "$role: $text"
+        }
+    }
+
+    /**
+     * Ironclad sanitizer called RIGHT before RemoteInput or ACTION_SET_TEXT.
+     * Unwraps any accidental JSON wrapper like {"reply":"..."} and strips braces,
+     * backticks, markdown bold markers, and surrounding quotes so raw JSON is NEVER sent.
+     */
+    fun cleanOutgoingReply(raw: String): String {
+        var text = raw.trim()
+        if (text.isEmpty()) return ""
+
+        // Strip markdown code fences (```json ... ```)
+        if (text.contains("```")) {
+            text = text
+                .replace(Regex("```(?:json)?\\s*", RegexOption.IGNORE_CASE), "")
+                .replace("```", "")
+                .trim()
+        }
+
+        // Attempt to parse JSON object and extract ONLY the inner reply/text/message value
+        val firstBrace = text.indexOf('{')
+        val lastBrace = text.lastIndexOf('}')
+        if (firstBrace != -1 && lastBrace > firstBrace) {
+            val candidateJson = text.substring(firstBrace, lastBrace + 1)
+            val parsedValue = runCatching {
+                val obj = JSONObject(candidateJson)
+                listOf("reply", "text", "message", "response", "content", "say", "answer")
+                    .firstNotNullOfOrNull { key ->
+                        if (obj.has(key) && !obj.isNull(key)) {
+                            obj.optString(key, "").trim().takeIf { it.isNotEmpty() }
+                        } else {
+                            null
+                        }
+                    }
+            }.getOrNull()
+            if (!parsedValue.isNullOrBlank()) {
+                text = parsedValue
+            } else {
+                val regexHit = JSON_FIELD_REGEX.find(candidateJson)?.groupValues?.getOrNull(1)
+                if (!regexHit.isNullOrBlank()) {
+                    text = unescapeJsonFragment(regexHit)
+                }
+            }
+        } else if (text.contains("{") && text.contains(":")) {
+            // Handle truncated JSON like `{"reply": "Arre bhai...`
+            val regexHit = JSON_FIELD_REGEX.find(text)?.groupValues?.getOrNull(1)
+            if (!regexHit.isNullOrBlank()) {
+                text = unescapeJsonFragment(regexHit)
+            }
+        }
+
+        // Strip stray prefixes, braces, backticks, markdown stars, and wrapping quotes
+        text = text
+            .replace(Regex("""^(?:reply|response|message|जवाब)\s*:\s*""", RegexOption.IGNORE_CASE), "")
+            .replace("`", "")
+            .replace("**", "")
+            .replace("*", "")
+            .replace("{", "")
+            .replace("}", "")
+            .replace("\\n", " ")
+            .replace("\\\"", "\"")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .trim('"', '\'', '“', '”', '‘', '’')
+            .trim()
+
+        return text
+    }
+
+    private fun unescapeJsonFragment(raw: String): String =
+        raw
+            .replace("\\n", " ")
+            .replace("\\r", " ")
+            .replace("\\t", " ")
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+            .trim()
+
     fun sanitizeAiDraftForSensitiveContent(incomingMessage: String, aiDraft: String): String {
-        val cleaned = aiDraft.trim()
+        val cleaned = cleanOutgoingReply(aiDraft)
+        if (cleaned.isBlank()) {
+            return "अभी थोड़ा बिज़ी हूँ, थोड़ी देर में बात करता हूँ।"
+        }
+        val containsAiDisclosure = AI_DISCLOSURE_REGEX.containsMatchIn(cleaned) ||
+            Regex("""\b(assistant|chatbot|bot)\b""", RegexOption.IGNORE_CASE).containsMatchIn(cleaned) ||
+            cleaned.contains("असिस्टेंट") ||
+            cleaned.contains("दक्ष")
+        if (containsAiDisclosure) {
+            return "अभी थोड़ा बिज़ी हूँ, थोड़ी देर में बात करता हूँ।"
+        }
         val lowerIn = incomingMessage.lowercase()
         val asksSensitive = SENSITIVE_INCOMING_TOKENS.any { lowerIn.contains(it) }
         if (!asksSensitive) return cleaned

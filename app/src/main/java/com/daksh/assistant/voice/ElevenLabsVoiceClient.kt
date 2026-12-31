@@ -50,7 +50,8 @@ sealed interface ElevenLabsVoiceFetchResult {
  */
 object ElevenLabsVoiceClient {
 
-    const val MODEL_FLASH = "eleven_flash_v2_5"
+    const val MODEL_MULTILINGUAL = "eleven_multilingual_v2"
+    const val MODEL_FLASH = MODEL_MULTILINGUAL
     const val SAMPLE_PREVIEW_TEXT = "नमस्ते! यह ElevenLabs की आवाज़ का प्रीव्यू है। बताइए मैं क्या मदद करूँ?"
 
     private const val PREFS_NAME = "daksh_elevenlabs_prefs"
@@ -64,9 +65,9 @@ object ElevenLabsVoiceClient {
     private const val DEFAULT_MALE_VOICE_ID = "pNInz6obpgDQGcFmaJgB" // Adam
     private const val DEFAULT_FEMALE_VOICE_ID = "21m00Tcm4TlvDq8ikWAM" // Rachel
 
-    private const val CONNECT_TIMEOUT_MS = 3500L
-    private const val READ_TIMEOUT_MS = 6500L
-    private const val CALL_TIMEOUT_MS = 7500L
+    private const val CONNECT_TIMEOUT_MS = 4500L
+    private const val READ_TIMEOUT_MS = 8500L
+    private const val CALL_TIMEOUT_MS = 9500L
 
     val AVAILABLE_VOICES: List<ElevenLabsVoiceOption> = listOf(
         ElevenLabsVoiceOption(
@@ -416,12 +417,12 @@ object ElevenLabsVoiceClient {
 
         val payload = JSONObject()
             .put("text", cleanedText)
-            .put("model_id", MODEL_FLASH)
+            .put("model_id", MODEL_MULTILINGUAL)
             .put(
                 "voice_settings",
                 JSONObject()
                     .put("stability", 0.45)
-                    .put("similarity_boost", 0.78),
+                    .put("similarity_boost", 0.75),
             )
             .toString()
 
