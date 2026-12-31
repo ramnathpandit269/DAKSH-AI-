@@ -8,7 +8,9 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import com.daksh.assistant.calltimer.CallTimerPrefs
 import com.daksh.assistant.data.MediaApiPrefs
+import com.daksh.assistant.data.UserPrefs
 import com.daksh.assistant.media.ReferencePhotoManager
 import com.daksh.assistant.memory.AutoMemoryManager
 import com.daksh.assistant.voice.ElevenLabsVoiceClient
@@ -230,10 +232,13 @@ fun SettingsTabScreen(
     val imagenEnabled by MediaApiPrefs.imagenEnabledFlow.collectAsStateWithLifecycle()
     val veoEnabled by MediaApiPrefs.veoEnabledFlow.collectAsStateWithLifecycle()
     val appPolicies by NotificationPrefs.appPoliciesFlow.collectAsStateWithLifecycle()
+    val pendingCallTimers by CallTimerPrefs.pendingTimersFlow.collectAsStateWithLifecycle()
     LaunchedEffect(Unit) {
         ElevenLabsVoiceClient.initPrefs(context)
         MediaApiPrefs.init(context)
         NotificationPrefs.refreshAllAppPolicies(context)
+        CallTimerPrefs.refreshAll(context)
+        UserPrefs.init(context)
     }
     val geminiKeyCount = remember(managedKeys) {
         managedKeys.count { it.provider == ApiProvider.GEMINI && it.isEnabled }
@@ -307,6 +312,10 @@ fun SettingsTabScreen(
                             onToggleGeminiLiveAudio = onToggleGeminiLiveAudio,
                             onOpenChatHistory = onOpenChatHistoryShortcut,
                             onOpenTaskLogs = onOpenTaskLogsShortcut,
+                        )
+
+                        AutoNewChatSettingsCard(
+                            accentColor = EmeraldPrimary,
                         )
 
                         SettingsMenuCard(
@@ -405,6 +414,20 @@ fun SettingsTabScreen(
                             onClick = {
                                 focusManager.clearFocus()
                                 currentSubPage = SettingsSubPage.NOTIFICATION_AUTO_REPLY
+                            },
+                        )
+
+                        SettingsMenuCard(
+                            icon = Icons.Rounded.Alarm,
+                            title = "Call-Back & Timer Settings",
+                            subtitle = "कॉल-बैक डिटेक्शन, 'थोड़ी देर में' डिफ़ॉल्ट, Auto-Dial / Alert Only व सक्रिय टाइमर",
+                            badgeText = if (pendingCallTimers.isNotEmpty()) "${pendingCallTimers.size} ACTIVE" else "TIMER",
+                            badgeColor = if (pendingCallTimers.isNotEmpty()) SignalAmber else SignalEmerald,
+                            accentColor = SignalAmber,
+                            testTag = "settings_menu_call_back_timer",
+                            onClick = {
+                                focusManager.clearFocus()
+                                currentSubPage = SettingsSubPage.CALL_BACK_TIMER
                             },
                         )
 
@@ -656,6 +679,20 @@ fun SettingsTabScreen(
                             onOpenNotificationListenerSettings = onOpenNotificationListenerSettings,
                             accentColor = EmeraldPrimary,
                         )
+                    }
+
+                    SettingsSubPage.CALL_BACK_TIMER -> {
+                        SettingsSubPageTopBar(
+                            title = "Call-Back & Timer Settings",
+                            subtitle = "स्मार्ट कॉल-बैक डिटेक्शन, AlarmManager टाइमर और Auto-Dial",
+                            accentColor = SignalAmber,
+                            onBack = {
+                                focusManager.clearFocus()
+                                currentSubPage = SettingsSubPage.MENU
+                            },
+                        )
+
+                        CallBackTimerSettingsPanel(accentColor = SignalAmber)
                     }
 
                     SettingsSubPage.PERMISSIONS_ACCESSIBILITY -> {

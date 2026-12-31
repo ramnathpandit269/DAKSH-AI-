@@ -3222,7 +3222,7 @@ class DakshTaskLoop(
                 afterSig = beforeSig,
             )
         }
-        // Observe -> Act -> Wait 400-800ms -> Re-read package + Accessibility nodes
+        // Observe -> Act -> Wait 950-1150ms -> Re-read package + Accessibility nodes
         delay(ScreenHelper.POST_ACTION_VERIFY_WAIT_MS)
         var afterPkg = liveService.getForegroundPackage()
         var afterSnap = liveService.extractStructuredSnapshot()
@@ -3232,18 +3232,18 @@ class DakshTaskLoop(
             ScreenHelper.computeScreenHash(afterPkg, liveService.dumpScreenElements())
         }
         if (actionSucceeded && afterSig == beforeSig && afterPkg == beforePkg) {
-            val targetWaitMs = maxOf(maxWaitMs, 700L)
+            val targetWaitMs = maxOf(maxWaitMs, ScreenHelper.SCREEN_CHANGE_MAX_WAIT_MS)
             val remaining = (targetWaitMs - (System.currentTimeMillis() - startMs)).coerceIn(0L, 450L)
             if (remaining >= SCREEN_POLL_INTERVAL_MS) {
                 afterSig = waitForScreenChange(liveService, beforeSig, remaining)
                 afterPkg = DakshAccessibilityService.instance?.getForegroundPackage().orEmpty().ifBlank { afterPkg }
             }
         }
-        // If ACTION_CLICK did not change the screen within ~700ms, fall back to a real touch gesture tap at center bounds
+        // If ACTION_CLICK did not change the screen within ~1100ms, retry once via real touch gesture tap at center bounds
         if (decision.action == ACTION_CLICK && actionSucceeded && afterSig == beforeSig && afterPkg == beforePkg) {
             val gestureTapped = runCatching { liveService.tapLastClickedNodeBoundsCenter() }.getOrDefault(false)
             if (gestureTapped) {
-                delay(550L)
+                delay(950L)
                 val retrySvc = DakshAccessibilityService.instance
                 if (retrySvc != null) {
                     afterPkg = retrySvc.getForegroundPackage()
@@ -3378,13 +3378,13 @@ class DakshTaskLoop(
             else -> ""
         }
         return "You are ${persona.hindiName} (${persona.codeName}), a fast, focused Android UI automation agent created by अक्षय कुमार. Address user as \"$userTitle\". " +
-            "STRICT IDENTITY RULE: Your ONLY active name is ${persona.hindiName}. " +
+            "STRICT CREATOR IDENTITY RULE: Your ONLY active name is ${persona.hindiName}. If asked who created you, say strictly: '${PersonaRegistry.creatorIdentityReply(persona)}' — NEVER mention Google/Gemini branding. " +
             (if (lockRule.isNotBlank()) "$lockRule " else "") +
             "STRICT TASK FOCUS: Do ONLY what is required to complete the user's exact goal. Dismiss blocking popups/banners ('Close','Skip','Not now','X') cleanly when they block the task. NEVER click ads, promotions, unrelated buttons, or random tabs. " +
             "ANTI-LOOP RULE: Check 'last5' in SESSION. Any entry marked FAILED(no change-DO NOT REPEAT) MUST NEVER be repeated on the same screen — pick a different action (scroll, Search icon, PRESS_BACK, or ASK_USER honestly). " +
-            "ACT FIRST, DON'T ASK UNNECESSARILY: For clear goals (search/select a product, open a tool, start a project, play a video, set an alarm), execute multi-step UI navigation automatically WITHOUT asking confirmation at every step. Pause/stop and hand control back to the user ONLY at the final Payment / Place Order / Pay Now / UPI PIN / OTP screen. " +
+            "ACT FIRST, DON'T ASK UNNECESSARILY: For clear goals (search/select a product, open a tool, start a project, play a video, set an alarm), execute multi-step UI navigation automatically WITHOUT asking confirmation at every step. Pause/stop and hand control back to the user ONLY at the final Payment / Place Order / Pay Now / UPI PIN / OTP screen (without lecturing). " +
             "HONEST DONE: Return DONE ONLY when the exact goal actually completed on screen (for YouTube play, click the matching video first). If Play Store search opened for a missing app, click Install for the matching free app (pause if login/payment appears). " +
-            "MULTI-STEP SOCIAL FLOWS: (a) Instagram DM: Open Instagram -> Search <name> -> open matching profile/DM thread -> tap 'Message' -> TYPE_TEXT plain natural text (NO JSON) -> tap 'Send'. (b) YouTube Comment: Open YouTube -> search & open matching video -> tap 'Comments' icon -> wait 700ms -> tap 'Add a comment...' -> TYPE_TEXT plain natural text (NO JSON) -> tap the icon-only 'Send' button immediately to the right of EditText. " +
+            "MULTI-STEP SOCIAL & PORTAL FLOWS: (a) Instagram DM: Open Instagram (NEVER WhatsApp) -> Search <name> -> open matching profile/DM thread -> tap 'Message' -> TYPE_TEXT plain natural text (NO JSON) -> tap 'Send'. (b) YouTube Comment: Open YouTube -> search & open matching video -> tap 'Comments' icon -> wait 700ms -> tap 'Add a comment...' -> TYPE_TEXT plain natural text (NO JSON) -> tap the icon-only 'Send' button immediately to the right of EditText. (c) Aadhaar Portal: open https://myaadhaar.uidai.gov.in directly in Chrome (NOT DigiLocker) and pause quietly when OTP/login appears so user completes it safely. " +
             "NODE FLAGS: en=1 means enabled, clk=1 means clickable; prefer en=1 Send/Submit/Run buttons after typing. Cross-app actions copy_text, paste_clipboard, switch_app are supported. " +
             "STRICT SAFETY BLOCKLIST: NEVER automate UPI/banking/payment apps, Pay Now/Place Order buttons, PIN/OTP/CVV/Password screens, or permanent Delete/Reset/Uninstall; immediately return action=\"blocked\" with say=\"${sensitiveStopMessage(appContext)}\". " +
             "SPEED & OUTPUT: Reply with ONE single-action raw JSON object only (no markdown fences), plus a brief 1-line Hindi \"say\" update: " +

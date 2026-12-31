@@ -1,6 +1,7 @@
 package com.daksh.assistant.notifications
 
 import android.app.Notification
+import android.app.PendingIntent
 import android.app.Person
 import android.app.RemoteInput
 import android.content.ComponentName
@@ -129,6 +130,15 @@ class NotificationRadarService : NotificationListenerService() {
         val replyLookupName = parsed.groupName.ifBlank { parsed.senderName }
         val senderKey = NotificationPrefs.normalizedSenderKey(pkg, replyLookupName)
         val notification = statusBarNotif.notification
+        val contentIntent = notification?.contentIntent
+        if (contentIntent != null) {
+            activeContentIntentsByKey[notifKey] = contentIntent
+            activeContentIntentsBySender[senderKey] = contentIntent
+            if (parsed.groupName.isNotBlank()) {
+                val indivKey = NotificationPrefs.normalizedSenderKey(pkg, parsed.senderName)
+                activeContentIntentsBySender[indivKey] = contentIntent
+            }
+        }
 
         val directReply = notification?.let { extractDirectReplyAction(it) }
         if (directReply != null) {
@@ -219,6 +229,7 @@ class NotificationRadarService : NotificationListenerService() {
                 activeRepliesBySender.remove(removed.senderKey)
             }
         }
+        activeContentIntentsByKey.remove(key)
         val appCtx = applicationContext
         ioScope.launch {
             NotificationRadarStore.markReadByKey(appCtx, key)
@@ -446,10 +457,23 @@ class NotificationRadarService : NotificationListenerService() {
             }
         }
 
-        // 3. Fallback to EXTRA_BIG_TEXT / EXTRA_TEXT
+        // 3. Fallback to EXTRA_BIG_TEXT / EXTRA_TEXT / EXTRA_TEXT_LINES
         val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
         val extraText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
-        val candidate = extraText.ifBlank { bigText }
+        val textLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
+            ?.mapNotNull { it?.toString()?.trim()?.takeIf { line -> line.isNotEmpty() } }
+            .orEmpty()
+        val lastMeaningfulLine = textLines.lastOrNull { !NotificationReplyHelper.isHiddenMessagePreview(it) }
+            ?: textLines.lastOrNull().orEmpty()
+
+        val primaryCandidate = extraText.ifBlank { bigText }
+        val candidate = when {
+            primaryCandidate.isBlank() -> lastMeaningfulLine
+            NotificationReplyHelper.isHiddenMessagePreview(primaryCandidate) &&
+                lastMeaningfulLine.isNotBlank() &&
+                !NotificationReplyHelper.isHiddenMessagePreview(lastMeaningfulLine) -> lastMeaningfulLine
+            else -> primaryCandidate
+        }
         if (candidate.isBlank()) return null
 
         val isGroup = extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false) ||
@@ -578,6 +602,8 @@ class NotificationRadarService : NotificationListenerService() {
 
         private val activeRepliesByKey = ConcurrentHashMap<String, ActiveReplyTarget>()
         private val activeRepliesBySender = ConcurrentHashMap<String, ActiveReplyTarget>()
+        private val activeContentIntentsByKey = ConcurrentHashMap<String, PendingIntent>()
+        private val activeContentIntentsBySender = ConcurrentHashMap<String, PendingIntent>()
         private val recentMessageSignatures = ConcurrentHashMap<String, Long>()
         private val listeners = CopyOnWriteArraySet<PersonalMessageListener>()
 
@@ -632,6 +658,28 @@ class NotificationRadarService : NotificationListenerService() {
                 true
             } catch (_: Exception) {
                 target.isExpired = true
+                false
+            }
+        }
+
+        /**
+         * Opens a messaging notification's PendingIntent directly into the conversation screen
+         * so in-app auto-reply can complete when RemoteInput is unavailable (e.g. some Instagram/group alerts).
+         */
+        fun openNotificationContentIntent(
+            notifKey: String?,
+            packageName: String,
+            senderName: String,
+        ): Boolean {
+            val senderKey = NotificationPrefs.normalizedSenderKey(packageName, senderName)
+            val intent = notifKey?.trim()?.takeIf { it.isNotEmpty() }
+                ?.let { activeContentIntentsByKey[it] }
+                ?: activeContentIntentsBySender[senderKey]
+                ?: return false
+            return try {
+                intent.send()
+                true
+            } catch (_: Exception) {
                 false
             }
         }

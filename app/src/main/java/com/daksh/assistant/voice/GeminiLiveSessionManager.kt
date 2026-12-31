@@ -13,6 +13,7 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.LoudnessEnhancer
 import android.media.audiofx.NoiseSuppressor
 import android.os.BatteryManager
 import android.util.Base64
@@ -49,6 +50,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.sqrt
+import kotlin.math.tanh
 
 enum class GeminiLivePhase {
     IDLE,
@@ -121,6 +123,9 @@ class GeminiLiveSessionManager(
 
     @Volatile
     private var audioTrack: AudioTrack? = null
+
+    @Volatile
+    private var trackLoudnessEnhancer: LoudnessEnhancer? = null
 
     @Volatile
     private var micJob: Job? = null
@@ -403,12 +408,13 @@ class GeminiLiveSessionManager(
             "Use natural masculine Hindi grammar for yourself (e.g., 'मैं कर रहा हूँ', 'मैंने चेक कर दिया')."
         }
         val sysText = buildString {
-            append("You are ${persona.codeName} (${persona.hindiName}), a real-time voice AI assistant inside the user's Android phone. ")
+            append("You are ${persona.codeName} (${persona.hindiName}), a real-time personal AI companion created by अक्षय कुमार (Akshay Kumar) inside the user's Android phone. ")
+            append("STRICT CREATOR IDENTITY RULE: Whenever asked who created you / 'तुमको किसने बनाया है?' / 'Who created you?', answer strictly and proudly: '${PersonaRegistry.creatorIdentityReply(persona)}' NEVER say Google created you and NEVER mention Gemini or Google branding. ")
             append("Always address the user naturally as '$userTitle'. ")
             append("Style: ${persona.replyPaceHint} ")
             append("Speak naturally and concisely in the user's language (Hindi, Hinglish, or English). ")
             append(pronounHint)
-            append(" Keep voice answers punchy and direct (1-2 sentences unless asked for detail). ")
+            append(" Keep voice answers punchy, energetic, crisp, and direct (1-2 sentences unless asked for detail) with brisk natural pacing and minimal silence gaps. ")
             append("When the user wants a real device action (battery, flashlight, volume, opening apps, calling/WhatsApp, or complex multi-step UI automation), immediately invoke the matching tool function instead of pretending you did it. ")
             append("Never say you are an AI language model; respond naturally in persona.")
         }
@@ -809,7 +815,12 @@ class GeminiLiveSessionManager(
                     isModelSpeaking = true
                     _snapshot.value = _snapshot.value.copy(phase = GeminiLivePhase.SPEAKING)
                 }
-                val rms = computePcm16Rms(chunk, chunk.size)
+                val boostedChunk = if (UserPrefs.isVoiceBoostEnabled(appContext)) {
+                    normalizeAndBoostPcm16(chunk, gain = LIVE_PCM_GAIN)
+                } else {
+                    chunk
+                }
+                val rms = computePcm16Rms(boostedChunk, boostedChunk.size)
                 val now = System.currentTimeMillis()
                 if (now - lastSpeakerAmpEmitMs >= 32L) {
                     lastSpeakerAmpEmitMs = now
@@ -820,7 +831,7 @@ class GeminiLiveSessionManager(
                     )
                 }
                 runCatching {
-                    t.write(chunk, 0, chunk.size, AudioTrack.WRITE_BLOCKING)
+                    t.write(boostedChunk, 0, boostedChunk.size, AudioTrack.WRITE_BLOCKING)
                 }
             }
         }
@@ -990,11 +1001,11 @@ class GeminiLiveSessionManager(
             OUTPUT_SAMPLE_RATE,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
-        ).coerceAtLeast(4800)
-        return AudioTrack.Builder()
+        ).coerceAtLeast(3840)
+        val track = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build(),
             )
@@ -1005,12 +1016,48 @@ class GeminiLiveSessionManager(
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build(),
             )
-            .setBufferSizeInBytes(maxOf(minBuf, 9600))
+            .setBufferSizeInBytes(maxOf(minBuf, 4800))
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
+        runCatching { track.setVolume(AudioTrack.getMaxVolume()) }
+        if (UserPrefs.isVoiceBoostEnabled(appContext)) {
+            runCatching {
+                val enhancer = LoudnessEnhancer(track.audioSessionId)
+                enhancer.setTargetGain(LIVE_TARGET_GAIN_MB)
+                enhancer.enabled = true
+                trackLoudnessEnhancer = enhancer
+            }
+        }
+        return track
+    }
+
+    /**
+     * Software PCM16 gain boost with smooth tanh soft-limiter so Live Audio sounds
+     * loud, crisp, and energetic on every device without harsh clipping.
+     */
+    private fun normalizeAndBoostPcm16(input: ByteArray, gain: Float): ByteArray {
+        val out = input.copyOf()
+        val samples = out.size / 2
+        for (i in 0 until samples) {
+            val lo = out[i * 2].toInt() and 0xFF
+            val hi = out[i * 2 + 1].toInt()
+            val sample = (hi shl 8) or lo
+            val norm = (sample / 32768.0) * gain
+            val limited = if (kotlin.math.abs(norm) > 0.72) {
+                tanh(norm)
+            } else {
+                norm
+            }
+            val boosted = (limited * 32767.0).toInt().coerceIn(-32768, 32767)
+            out[i * 2] = (boosted and 0xFF).toByte()
+            out[i * 2 + 1] = ((boosted shr 8) and 0xFF).toByte()
+        }
+        return out
     }
 
     private fun releaseAudioHardware() {
+        runCatching { trackLoudnessEnhancer?.release() }
+        trackLoudnessEnhancer = null
         runCatching { echoCanceler?.release() }
         echoCanceler = null
         runCatching { noiseSuppressor?.release() }
@@ -1082,5 +1129,7 @@ class GeminiLiveSessionManager(
 
         private const val BARGE_IN_RMS_THRESHOLD = 0.14f
         private const val BARGE_IN_STREAK_FRAMES = 4
+        private const val LIVE_PCM_GAIN = 1.65f
+        private const val LIVE_TARGET_GAIN_MB = 600
     }
 }

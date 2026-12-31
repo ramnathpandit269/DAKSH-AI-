@@ -1646,6 +1646,25 @@ class FloatingDakshService : Service() {
                     logOverlayChatBoth(ChatMessage.ROLE_USER, transcript)
                 }
 
+                if (transcript.isNotBlank()) {
+                    val switchPersona = PersonaRegistry.matchVoicePersonaSwitch(transcript)
+                    if (switchPersona != null) {
+                        if (taskLoop.isRunning()) taskLoop.stopTask()
+                        PersonaRegistry.setActivePersona(this@FloatingDakshService, switchPersona.id)
+                        TaskMemoryStore.activePersonaTag = switchPersona.codeName
+                        val greeting = PersonaRegistry.liveGreetingFor(
+                            switchPersona,
+                            UserPrefs.getUserTitle(this@FloatingDakshService),
+                        )
+                        logOverlayChatBoth(ChatMessage.ROLE_ASSISTANT, greeting)
+                        mainHandler.post { if (isOrbExpanded) orbView?.setMode(OrbMode.SPEAKING) }
+                        voiceEngine.speakFinal(greeting) {
+                            collapseToBubble(keepGlow = false)
+                        }
+                        return@startListening
+                    }
+                }
+
                 if (transcript.isNotBlank() && GeminiBrainClient.isReferencePhotoPrompt(transcript)) {
                     handleOverlayReferencePhotoPrompt(transcript)
                     return@startListening
@@ -2175,6 +2194,22 @@ class FloatingDakshService : Service() {
                                         transcript = transcript,
                                         screenHint = screenHint,
                                         preloadedHistory = recentHistory,
+                                    )
+                                    return@launch
+                                }
+                                val lowerT = transcript.lowercase()
+                                val wantsInstagram = decision.app.contains("instagram", ignoreCase = true) ||
+                                    ((lowerT.contains("instagram") || lowerT.contains("insta") || transcript.contains("इंस्टाग्राम") || transcript.contains("इंस्टा")) &&
+                                        !lowerT.contains("whatsapp") && !transcript.contains("व्हाट्सएप"))
+                                if (wantsInstagram) {
+                                    val igSay = decision.say.ifBlank { "Instagram खोलकर मैसेज भेज रहा हूँ।" }
+                                    taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, igSay)
+                                    launchTaskLoopFromOverlay(
+                                        goal = transcript,
+                                        initialTargetApp = "Instagram",
+                                        initialDynamicSay = igSay,
+                                        lockedActionType = ActiveSessionContext.ACTION_LOCK_SEND_MESSAGE,
+                                        reasonOpened = "Exact app routing: Instagram DM",
                                     )
                                     return@launch
                                 }

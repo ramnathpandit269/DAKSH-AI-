@@ -114,7 +114,7 @@ object ThinkingStatusStore {
     fun getModelLabelForReply(replyText: String): String {
         val key = replySignature(replyText)
         return modelByMessageTextKey[key]
-            ?: _state.value.lastResponseModelLabel.ifBlank { "Gemini 3.5 Flash-Lite" }
+            ?: _state.value.lastResponseModelLabel.ifBlank { "Daksh Lite" }
     }
 
     fun finish(finalStepHi: String? = null) {

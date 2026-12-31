@@ -1,7 +1,10 @@
 package com.daksh.assistant
 
 import android.Manifest
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -220,6 +223,7 @@ class MainActivity : ComponentActivity() {
                                     KeepAwakeController.isScreenKeepOnFlow.value,
                                 )
                                 viewModel.setAppForeground(true)
+                                viewModel.checkAutoNewChatAfterIdle()
                                 viewModel.refreshUsageAccessStatus()
                                 viewModel.refreshScheduledActions()
                                 hasOverlayPermission = FloatingDakshService.canDrawOverlay(this@MainActivity)
@@ -250,13 +254,25 @@ class MainActivity : ComponentActivity() {
 
                             Lifecycle.Event.ON_STOP -> {
                                 KeepAwakeController.applyWindowKeepScreenOn(this@MainActivity.window, false)
+                                UserPrefs.recordAppBackgroundTimestamp(this@MainActivity)
                             }
 
                             else -> Unit
                         }
                     }
+                    val screenOffReceiver = object : BroadcastReceiver() {
+                        override fun onReceive(context: Context?, intent: Intent?) {
+                            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                                UserPrefs.recordAppBackgroundTimestamp(this@MainActivity)
+                            }
+                        }
+                    }
+                    runCatching {
+                        registerReceiver(screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
+                    }
                     lifecycleOwner.lifecycle.addObserver(observer)
                     onDispose {
+                        runCatching { unregisterReceiver(screenOffReceiver) }
                         KeepAwakeController.applyWindowKeepScreenOn(this@MainActivity.window, false)
                         viewModel.setAppForeground(false)
                         lifecycleOwner.lifecycle.removeObserver(observer)

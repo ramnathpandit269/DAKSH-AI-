@@ -117,11 +117,24 @@ object PendingTaskManager {
             }
         }
 
-        // 3. Phone number digits substring match (>= 4 digits)
-        val spokenDigits = normalized.filter { it.isDigit() }
+        // 3. Phone number digits / last-4 suffix match (handles spaced digits and spoken Hindi digit words)
+        val hindiDigitNormalized = lower
+            .replace("शून्य", "0").replace("ज़ीरो", "0").replace("जीरो", "0").replace("zero", "0")
+            .replace("एक", "1").replace("वन", "1")
+            .replace("दो", "2").replace("टू", "2")
+            .replace("तीन", "3").replace("थ्री", "3")
+            .replace("चार", "4").replace("फोर", "4")
+            .replace("पांच", "5").replace("पाँच", "5").replace("फाइव", "5")
+            .replace("छह", "6").replace("छे", "6").replace("सिक्स", "6")
+            .replace("सात", "7").replace("सेवन", "7")
+            .replace("आठ", "8").replace("एट", "8")
+            .replace("नौ", "9").replace("नाइन", "9")
+        val spokenDigits = hindiDigitNormalized.filter { it.isDigit() }
         if (spokenDigits.length >= 4) {
+            val suffix4 = spokenDigits.takeLast(4)
             val digitMatch = candidates.firstOrNull { cand ->
-                cand.number.filter { it.isDigit() }.contains(spokenDigits)
+                val numDigits = cand.number.filter { it.isDigit() }
+                numDigits.endsWith(suffix4) || numDigits.contains(spokenDigits)
             }
             if (digitMatch != null) return digitMatch
         }

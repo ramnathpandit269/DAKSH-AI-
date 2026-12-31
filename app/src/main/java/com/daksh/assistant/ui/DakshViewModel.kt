@@ -972,7 +972,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
             stopLiveMode()
         }
         _isAgentReplyListening.value = false
-        AgentTimelineStore.setTaskPrompt("")
+        val existingPrefix = AgentTimelineStore.state.value.taskPrompt.trimEnd()
         voiceEngine.stopAll()
         _uiState.update { it.copy(voiceError = null) }
         _isAgentPromptListening.value = true
@@ -982,8 +982,10 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 _isAgentPromptListening.value = false
                 voiceEngine.stopListening()
                 FloatingDakshService.setExternalEdgeGlow(active = false, amplitude = 0f)
-                if (transcript.isNotBlank()) {
-                    AgentTimelineStore.setTaskPrompt(transcript)
+                val cleaned = transcript.trim()
+                if (cleaned.isNotEmpty()) {
+                    val merged = if (existingPrefix.isBlank()) cleaned else "$existingPrefix $cleaned"
+                    AgentTimelineStore.setTaskPrompt(merged)
                     _uiState.update { it.copy(voiceError = null) }
                 }
             },
@@ -997,8 +999,10 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(orbAmplitude = amp) }
             },
             onPartialResult = { partial ->
-                if (partial.isNotBlank()) {
-                    AgentTimelineStore.setTaskPrompt(partial)
+                val cleanedPartial = partial.trim()
+                if (cleanedPartial.isNotEmpty()) {
+                    val merged = if (existingPrefix.isBlank()) cleanedPartial else "$existingPrefix $cleanedPartial"
+                    AgentTimelineStore.setTaskPrompt(merged)
                 }
             },
         )
@@ -1674,6 +1678,25 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
 
             when (decision.intent) {
                 "whatsapp_send" -> {
+                    val lowerPrompt = prompt.lowercase()
+                    val wantsInstagram = decision.app.contains("instagram", ignoreCase = true) ||
+                        ((lowerPrompt.contains("instagram") || lowerPrompt.contains("insta") || prompt.contains("इंस्टाग्राम") || prompt.contains("इंस्टा")) &&
+                            !lowerPrompt.contains("whatsapp") && !prompt.contains("व्हाट्सएप"))
+                    if (wantsInstagram) {
+                        handedOffToAsync = true
+                        val igSay = decision.say.ifBlank { "Instagram खोलकर मैसेज भेज रहा हूँ।" }
+                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, igSay)
+                        AgentTimelineStore.upsertStep(1, AgentStepStatus.COMPLETED, routerBadge, igSay)
+                        launchAgentTaskLoop(
+                            goal = prompt,
+                            initialTargetApp = "Instagram",
+                            initialDynamicSay = igSay,
+                            startStep = 2,
+                            lockedActionType = ActiveSessionContext.ACTION_LOCK_SEND_MESSAGE,
+                            reasonOpened = "Exact app routing: Instagram DM",
+                        )
+                        return@launch
+                    }
                     if (!isToolEnabled(DakshTool.WHATSAPP_TOOLS)) {
                         val msg = ToolPreferences.disabledMessageHi(DakshTool.WHATSAPP_TOOLS, UserPrefs.getUserTitle(getApplication()))
                         taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, msg)
@@ -2723,6 +2746,25 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun checkAutoNewChatAfterIdle() {
+        val ctx = getApplication<android.app.Application>()
+        if (!UserPrefs.isAutoNewChatEnabled(ctx)) return
+        val lastBgMs = UserPrefs.getLastAppBackgroundTimestamp(ctx)
+        if (lastBgMs <= 0L) return
+        val timeoutMin = UserPrefs.getAutoNewChatTimeoutMin(ctx)
+        val elapsedMs = System.currentTimeMillis() - lastBgMs
+        val shouldReset = if (timeoutMin <= 0) {
+            elapsedMs >= 1_500L
+        } else {
+            elapsedMs >= timeoutMin * 60_000L
+        }
+        UserPrefs.clearAppBackgroundTimestamp(ctx)
+        if (!shouldReset) return
+        if (_activeSessionMessages.value.isNotEmpty() || _uiState.value.brainAction != null) {
+            onNewChatClicked()
+        }
+    }
+
     fun onSelectChatSession(chatId: String) {
         if (chatId.isBlank()) return
         _replayingMessageId.value = null
@@ -3536,6 +3578,25 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                             speakResponses = speakResponses,
                             fromLiveLoop = fromLiveLoop,
                             preloadedHistory = recentHistory,
+                        )
+                        return@launch
+                    }
+                    val lowerPrompt = prompt.lowercase()
+                    val wantsInstagram = decision.app.contains("instagram", ignoreCase = true) ||
+                        ((lowerPrompt.contains("instagram") || lowerPrompt.contains("insta") || prompt.contains("इंस्टाग्राम") || prompt.contains("इंस्टा")) &&
+                            !lowerPrompt.contains("whatsapp") && !prompt.contains("व्हाट्सएप"))
+                    if (wantsInstagram) {
+                        handedOffToLoopOrAsync = true
+                        val igSay = decision.say.ifBlank { "Instagram खोलकर मैसेज भेज रहा हूँ।" }
+                        taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, igSay)
+                        launchTaskLoopFromViewModel(
+                            goal = prompt,
+                            initialTargetApp = "Instagram",
+                            actionPreview = DakshAction(igSay, GeminiBrainClient.ACTION_APP_TASK, "Instagram", false),
+                            initialDynamicSay = igSay,
+                            fromLiveLoop = fromLiveLoop,
+                            lockedActionType = ActiveSessionContext.ACTION_LOCK_SEND_MESSAGE,
+                            reasonOpened = "Exact app routing: Instagram DM",
                         )
                         return@launch
                     }

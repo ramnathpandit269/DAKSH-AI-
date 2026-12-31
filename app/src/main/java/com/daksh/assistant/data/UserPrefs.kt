@@ -21,6 +21,11 @@ object UserPrefs {
     const val DEFAULT_LIVE_SESSION_LOGGING = true
     const val KEY_USE_GEMINI_LIVE_AUDIO = "use_gemini_live_audio"
     const val DEFAULT_USE_GEMINI_LIVE_AUDIO = true
+    const val KEY_AUTO_NEW_CHAT_ENABLED = "auto_new_chat_enabled"
+    const val DEFAULT_AUTO_NEW_CHAT_ENABLED = true
+    const val KEY_AUTO_NEW_CHAT_TIMEOUT_MIN = "auto_new_chat_timeout_min"
+    const val DEFAULT_AUTO_NEW_CHAT_TIMEOUT_MIN = 5
+    const val KEY_LAST_APP_ACTIVE_MS = "last_app_active_ms"
 
     @Volatile
     private var initialized = false
@@ -46,6 +51,12 @@ object UserPrefs {
     @Volatile
     private var cachedUseGeminiLiveAudio: Boolean = DEFAULT_USE_GEMINI_LIVE_AUDIO
 
+    @Volatile
+    private var cachedAutoNewChatEnabled: Boolean = DEFAULT_AUTO_NEW_CHAT_ENABLED
+
+    @Volatile
+    private var cachedAutoNewChatTimeoutMin: Int = DEFAULT_AUTO_NEW_CHAT_TIMEOUT_MIN
+
     private val _userTitleFlow = MutableStateFlow(DEFAULT_USER_TITLE)
     val userTitleFlow: StateFlow<String> = _userTitleFlow.asStateFlow()
 
@@ -67,6 +78,12 @@ object UserPrefs {
     private val _useGeminiLiveAudioFlow = MutableStateFlow(DEFAULT_USE_GEMINI_LIVE_AUDIO)
     val useGeminiLiveAudioFlow: StateFlow<Boolean> = _useGeminiLiveAudioFlow.asStateFlow()
 
+    private val _autoNewChatEnabledFlow = MutableStateFlow(DEFAULT_AUTO_NEW_CHAT_ENABLED)
+    val autoNewChatEnabledFlow: StateFlow<Boolean> = _autoNewChatEnabledFlow.asStateFlow()
+
+    private val _autoNewChatTimeoutMinFlow = MutableStateFlow(DEFAULT_AUTO_NEW_CHAT_TIMEOUT_MIN)
+    val autoNewChatTimeoutMinFlow: StateFlow<Int> = _autoNewChatTimeoutMinFlow.asStateFlow()
+
     fun init(context: Context) {
         if (initialized) return
         synchronized(this) {
@@ -80,6 +97,8 @@ object UserPrefs {
             val savedLiveUiMode = prefs.getBoolean(KEY_LIVE_PERSONA_UI_MODE, DEFAULT_LIVE_PERSONA_UI_MODE)
             val savedLiveLogging = prefs.getBoolean(KEY_LIVE_SESSION_LOGGING, DEFAULT_LIVE_SESSION_LOGGING)
             val savedUseGeminiLive = prefs.getBoolean(KEY_USE_GEMINI_LIVE_AUDIO, DEFAULT_USE_GEMINI_LIVE_AUDIO)
+            val savedAutoNewChat = prefs.getBoolean(KEY_AUTO_NEW_CHAT_ENABLED, DEFAULT_AUTO_NEW_CHAT_ENABLED)
+            val savedAutoNewChatTimeout = prefs.getInt(KEY_AUTO_NEW_CHAT_TIMEOUT_MIN, DEFAULT_AUTO_NEW_CHAT_TIMEOUT_MIN)
             cachedUserTitle = savedTitle
             cachedWhatsAppConfirm = savedConfirm
             cachedVoiceBoost = savedVoiceBoost
@@ -87,6 +106,8 @@ object UserPrefs {
             cachedLivePersonaUiMode = savedLiveUiMode
             cachedLiveSessionLogging = savedLiveLogging
             cachedUseGeminiLiveAudio = savedUseGeminiLive
+            cachedAutoNewChatEnabled = savedAutoNewChat
+            cachedAutoNewChatTimeoutMin = savedAutoNewChatTimeout
             _userTitleFlow.value = savedTitle
             _whatsappConfirmFlow.value = savedConfirm
             _voiceBoostFlow.value = savedVoiceBoost
@@ -94,6 +115,8 @@ object UserPrefs {
             _livePersonaUiModeFlow.value = savedLiveUiMode
             _liveSessionLoggingFlow.value = savedLiveLogging
             _useGeminiLiveAudioFlow.value = savedUseGeminiLive
+            _autoNewChatEnabledFlow.value = savedAutoNewChat
+            _autoNewChatTimeoutMinFlow.value = savedAutoNewChatTimeout
             initialized = true
         }
     }
@@ -224,5 +247,63 @@ object UserPrefs {
             .apply()
         cachedUseGeminiLiveAudio = enabled
         _useGeminiLiveAudioFlow.value = enabled
+    }
+
+    fun isAutoNewChatEnabled(context: Context? = null): Boolean {
+        if (!initialized && context != null) {
+            init(context)
+        }
+        return cachedAutoNewChatEnabled
+    }
+
+    fun setAutoNewChatEnabled(context: Context, enabled: Boolean) {
+        init(context)
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AUTO_NEW_CHAT_ENABLED, enabled)
+            .apply()
+        cachedAutoNewChatEnabled = enabled
+        _autoNewChatEnabledFlow.value = enabled
+    }
+
+    fun getAutoNewChatTimeoutMin(context: Context? = null): Int {
+        if (!initialized && context != null) {
+            init(context)
+        }
+        return cachedAutoNewChatTimeoutMin
+    }
+
+    fun setAutoNewChatTimeoutMin(context: Context, minutes: Int) {
+        init(context)
+        val clamped = minutes.coerceIn(0, 1440)
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_AUTO_NEW_CHAT_TIMEOUT_MIN, clamped)
+            .apply()
+        cachedAutoNewChatTimeoutMin = clamped
+        _autoNewChatTimeoutMinFlow.value = clamped
+    }
+
+    fun recordAppBackgroundTimestamp(context: Context, nowMs: Long = System.currentTimeMillis()) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_LAST_APP_ACTIVE_MS, nowMs)
+            .apply()
+    }
+
+    fun getLastAppBackgroundTimestamp(context: Context): Long =
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getLong(KEY_LAST_APP_ACTIVE_MS, 0L)
+
+    fun clearAppBackgroundTimestamp(context: Context) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_LAST_APP_ACTIVE_MS)
+            .apply()
     }
 }

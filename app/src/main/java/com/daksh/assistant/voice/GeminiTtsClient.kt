@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.MediaPlayer
+import android.media.audiofx.LoudnessEnhancer
 import android.util.Base64
 import com.daksh.assistant.data.ApiKeyEntry
 import com.daksh.assistant.data.ApiKeyManager
@@ -427,10 +428,33 @@ object GeminiTtsClient {
     fun sanitizeForSpeech(raw: String): String {
         if (raw.isBlank()) return ""
         val mathCleaned = com.daksh.assistant.brain.GeminiBrainClient.cleanLatexToUnicode(raw)
-        return mathCleaned
+        var cleaned = mathCleaned
             .replace(Regex("```[\\s\\S]*?```"), " ")
             .replace(Regex("```[\\s\\S]*$"), " ")
             .replace(Regex("""\[([^\]]+)\]\([^)]+\)"""), "$1")
+            // Strip raw Android accessibility / view node debug readouts (BTN cls=..., id=..., ViewGroup, bounds=[...])
+            .replace(Regex("(?i)\\b(?:BTN|TXT|EDIT|IMG|NODE|CLICK|VIEW|SCROLL)\\s+(?:cls|class|id|txt|desc|bounds)\\s*=[^\\n,;)]*"), " ")
+            .replace(Regex("(?i)\\b(?:cls|class|id|bounds|pkg|res)\\s*=\\s*[^\\s,;)]+"), " ")
+            .replace(Regex("(?i)\\b(?:android\\.[a-z0-9_.]+|androidx\\.[a-z0-9_.]+|ViewGroup|FrameLayout|LinearLayout|RelativeLayout|ConstraintLayout|RecyclerView|ScrollView|AppCompat[A-Za-z]+)\\b"), " ")
+            .replace(Regex("(?i)\\b(?:en|clk|vis|ed)=[01]\\b"), " ")
+            .replace(Regex("\\[\\s*\\d+\\s*,\\s*\\d+\\s*(?:-|\\s)\\s*\\d+\\s*,\\s*\\d+\\s*\\]"), " ")
+            // Strip accidental leading TTS stage/style directions (e.g., "Say warmly and naturally:")
+            .replace(
+                Regex(
+                    """^(?:\s*(?:say|speak|read)\s+(?:warmly|calmly|softly|firmly|deeply|crisply|smartly|powerfully|confidently|naturally|empathetically|expressively|intensely|sharply|commandingly|clearly|and|in|,)+\s*[:,\-–—]\s*)+""",
+                    RegexOption.IGNORE_CASE,
+                ),
+                "",
+            )
+            .replace(
+                Regex(
+                    """(?i)\b(?:say|speak)\s+(?:warmly|calmly|softly|firmly|deeply|crisply|powerfully|naturally|expressively)(?:\s+(?:and|,)\s+(?:warmly|calmly|softly|firmly|deeply|crisply|powerfully|naturally|empathetically|expressively|clearly|commandingly|smartly|intensely))*\s*[:,\-–—]\s*""",
+                ),
+                "",
+            )
+            // Trim noisy SEO promotional tails from search snippets
+            .replace(Regex("""(?:साथ\s+ही\s+[^।.\n]{0,120}(?:पिछले\s+\d+\s+दिनों|रेट\s+चार्ट|चेक\s+करें|जानें|पढ़ें|यहाँ\s+देखें)[^।.\n]*)"""), " ")
+            .replace(Regex("(?i)(?:read\\s+more|click\\s+here|also\\s+check|view\\s+last\\s+\\d+\\s+days|disclaimer\\s*:.*)[^।.\n]*"), " ")
             // Natural spoken math & Greek symbols
             .replace("θ", " थीटा ")
             .replace("α", " अल्फा ")
@@ -463,6 +487,9 @@ object GeminiTtsClient {
             .replace(Regex("[\\p{So}\\p{Cs}]+"), "")
             .replace(Regex("\\s+"), " ")
             .trim()
+        // Final guard against empty/punctuation-only leftovers
+        if (cleaned.all { !it.isLetterOrDigit() }) cleaned = ""
+        return cleaned
     }
 
     suspend fun synthesizeToAudioFile(
@@ -628,22 +655,13 @@ object GeminiTtsClient {
     }
 
     private fun buildTtsPromptText(
-        context: Context,
+        @Suppress("UNUSED_PARAMETER") context: Context,
         cleanedText: String,
-        moodSourceText: String,
+        @Suppress("UNUSED_PARAMETER") moodSourceText: String,
     ): String {
-        if (!cachedExpressiveModeEnabled) {
-            return cleanedText
-        }
-        val persona = PersonaRegistry.getActivePersona(context)
-        val lower = moodSourceText.lowercase()
-        val directive = when {
-            containsAny(lower, EMOTIONAL_WARM_CUES) -> "Say warmly and empathetically"
-            containsAny(lower, STRICT_WARNING_CUES) -> "Say firmly and clearly"
-            containsAny(lower, STUDY_CODING_CUES) -> "Say calmly and clearly"
-            else -> resolvePersonaDirective(persona)
-        }
-        return "$directive: $cleanedText"
+        // Never prepend English style directives like "Say warmly and naturally:" because
+        // TTS models frequently speak those words literally before Hindi responses.
+        return sanitizeForSpeech(cleanedText)
     }
 
     private fun resolvePersonaDirective(persona: PersonaConfig): String =
@@ -811,6 +829,7 @@ class GeminiVoicePreviewPlayer(context: Context) {
     private val released = AtomicBoolean(false)
 
     private var player: MediaPlayer? = null
+    private var enhancer: LoudnessEnhancer? = null
     private var activeFile: File? = null
 
     fun playFile(
@@ -827,7 +846,7 @@ class GeminiVoicePreviewPlayer(context: Context) {
 
         val mp = MediaPlayer()
         val attrs = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
             .build()
 
@@ -842,14 +861,23 @@ class GeminiVoicePreviewPlayer(context: Context) {
 
         try {
             mp.setAudioAttributes(attrs)
-            @Suppress("DEPRECATION")
-            mp.setAudioStreamType(AudioManager.STREAM_MUSIC)
+            mp.setVolume(1.0f, 1.0f)
             mp.setDataSource(file.absolutePath)
             mp.setOnPreparedListener { readyPlayer ->
                 if (released.get()) {
                     stop(deleteFile = true)
                     return@setOnPreparedListener
                 }
+                runCatching {
+                    val le = LoudnessEnhancer(readyPlayer.audioSessionId)
+                    le.setTargetGain(550)
+                    le.enabled = true
+                    synchronized(lock) {
+                        enhancer?.release()
+                        enhancer = le
+                    }
+                }
+                runCatching { readyPlayer.setVolume(1.0f, 1.0f) }
                 KeepAwakeController.setActive(appContext, wakeToken, true, holdWakeLock = true)
                 onStarted()
                 runCatching { readyPlayer.start() }.onFailure { err ->
@@ -875,14 +903,20 @@ class GeminiVoicePreviewPlayer(context: Context) {
 
     fun stop(deleteFile: Boolean = true) {
         val toRelease: MediaPlayer?
+        val enhancerToRelease: LoudnessEnhancer?
         val fileToClean: File?
         synchronized(lock) {
             toRelease = player
+            enhancerToRelease = enhancer
             fileToClean = activeFile
             player = null
+            enhancer = null
             activeFile = null
         }
         KeepAwakeController.setActive(appContext, wakeToken, false)
+        if (enhancerToRelease != null) {
+            runCatching { enhancerToRelease.release() }
+        }
         if (toRelease != null) {
             runCatching {
                 if (toRelease.isPlaying) {

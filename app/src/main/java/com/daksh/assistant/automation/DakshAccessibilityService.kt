@@ -19,6 +19,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.daksh.assistant.actions.QueryCleaner
 import com.daksh.assistant.data.UserPrefs
+import com.daksh.assistant.notifications.NotificationRadarStore
 import com.daksh.assistant.notifications.NotificationReplyHelper
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -1588,6 +1589,143 @@ class DakshAccessibilityService : AccessibilityService() {
             if (hit != null) return hit
         }
         return null
+    }
+
+    /**
+     * Inserts sanitized plain-text reply into the currently visible chat EditText and clicks the
+     * enabled Send button (including icon-only Send icons to the right of EditText).
+     */
+    fun typeAndSendInFocusedChatBox(rawReply: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+        if (isCurrentScreenSensitive()) return false
+        val cleaned = NotificationReplyHelper.cleanOutgoingReply(rawReply)
+        if (cleaned.isEmpty()) return false
+        val inputNode = findEditableInputNode(root) ?: return false
+        return setTextOnNode(inputNode, cleaned, submit = true)
+    }
+
+    /**
+     * Checks whether the currently visible chat EditText cleared after clicking Send,
+     * working across WhatsApp, Instagram, Telegram, Messenger, and SMS apps.
+     */
+    fun isChatInputCleared(previousText: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val inputNode = findEditableInputNode(root) ?: return false
+        val currentText = extractEditableText(inputNode).trim()
+        val hintText = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            inputNode.hintText?.toString()?.trim().orEmpty()
+        } else {
+            ""
+        }
+        val prevTrim = previousText.trim()
+        val lowerCurrent = currentText.lowercase()
+        val isPlaceholder = lowerCurrent == "message" ||
+            lowerCurrent == "message..." ||
+            lowerCurrent == "type a message" ||
+            lowerCurrent == "write a message" ||
+            lowerCurrent == "send a message" ||
+            lowerCurrent == "मैसेज"
+        return currentText.isEmpty() ||
+            (hintText.isNotEmpty() && currentText.equals(hintText, ignoreCase = true)) ||
+            isPlaceholder ||
+            (prevTrim.isNotEmpty() && !currentText.equals(prevTrim, ignoreCase = true) && currentText.length < prevTrim.length / 2)
+    }
+
+    /**
+     * Scans visible non-editable text nodes inside an open chat screen (Instagram/WhatsApp/Telegram)
+     * and returns the latest incoming message bubble text, excluding toolbar headers, timestamps,
+     * input boxes, and system UI chrome.
+     */
+    fun readLatestIncomingMessageFromOpenChat(expectedPackage: String = ""): String? {
+        val root = rootInActiveWindow ?: return null
+        if (isCurrentScreenSensitive()) return null
+        val rootPkg = root.packageName?.toString()?.trim()?.lowercase().orEmpty()
+        val expectedPkg = expectedPackage.trim().lowercase()
+        if (expectedPkg.isNotEmpty() && rootPkg.isNotEmpty() && !rootPkg.contains(expectedPkg) && !expectedPkg.contains(rootPkg)) {
+            return null
+        }
+
+        val rootBounds = Rect()
+        root.getBoundsInScreen(rootBounds)
+        val dm = resources.displayMetrics
+        val screenWidth = if (rootBounds.width() > 0) rootBounds.width() else dm.widthPixels
+        val screenHeight = if (rootBounds.height() > 0) rootBounds.height() else dm.heightPixels
+        val topCutoff = rootBounds.top + (screenHeight * 0.12f).toInt()
+        val inputNode = findEditableInputNode(root)
+        val bottomCutoff = if (inputNode != null) {
+            val ir = Rect()
+            inputNode.getBoundsInScreen(ir)
+            if (ir.top > topCutoff) ir.top else rootBounds.bottom - (screenHeight * 0.10f).toInt()
+        } else {
+            rootBounds.bottom - (screenHeight * 0.10f).toInt()
+        }
+
+        val candidates = mutableListOf<Triple<String, Rect, Boolean>>()
+        val timeRegex = Regex("""^\d{1,2}:\d{2}(?:\s*[ap]\.?m\.?)?$""", RegexOption.IGNORE_CASE)
+        val relativeTimeRegex = Regex("""^\d{1,3}\s*(?:s|sec|m|min|h|hr|d|w)$""", RegexOption.IGNORE_CASE)
+        val ignoredLabels = setOf(
+            "active now", "active", "typing...", "typing", "online", "offline",
+            "last seen", "seen", "delivered", "sent", "sending", "read",
+            "message", "message...", "type a message", "send a message", "write a message",
+            "send", "reply", "react", "liked", "liked a message", "new messages",
+            "unread messages", "today", "yesterday", "just now", "search",
+            "back", "call", "voice call", "video call", "audio call", "more options",
+            "camera", "emoji", "gif", "sticker", "attach", "microphone", "gallery",
+            "encrypted", "end-to-end encrypted", "tap to view", "view profile",
+        )
+
+        fun isNoiseChatNode(text: String): Boolean {
+            val trimmed = text.replace(Regex("\\s+"), " ").trim()
+            if (trimmed.length !in 1..420) return true
+            val lower = trimmed.lowercase()
+            if (lower in ignoredLabels) return true
+            if (timeRegex.matches(trimmed) || relativeTimeRegex.matches(trimmed)) return true
+            if (lower.startsWith("active ") || lower.startsWith("last seen ") || lower.startsWith("seen ")) return true
+            if (lower.startsWith("you:") || lower.startsWith("sent ") && lower.endsWith("ago")) return true
+            if (lower.contains("messages and calls are end-to-end encrypted")) return true
+            if (NotificationRadarStore.isSensitiveMessage(trimmed)) return true
+            if (NotificationReplyHelper.isHiddenMessagePreview(trimmed)) return true
+            return false
+        }
+
+        fun visit(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 28) return
+            val visible = try { node.isVisibleToUser } catch (_: Exception) { false }
+            if (!visible) return
+            if (node.isEditable || isEditTextClass(node)) return
+
+            val rawText = node.text?.toString()?.trim().orEmpty()
+            if (rawText.isNotEmpty() && !isNoiseChatNode(rawText)) {
+                val rect = Rect()
+                node.getBoundsInScreen(rect)
+                if (!rect.isEmpty &&
+                    rect.top >= topCutoff &&
+                    rect.bottom <= bottomCutoff &&
+                    rect.width() >= 20 &&
+                    rect.height() >= 16
+                ) {
+                    val isLikelyIncoming = rect.left < (screenWidth * 0.36f) &&
+                        rect.centerX() < (screenWidth * 0.62f)
+                    val isNotOutgoingRight = rect.left < (screenWidth * 0.45f)
+                    if (isNotOutgoingRight) {
+                        candidates.add(Triple(rawText, rect, isLikelyIncoming))
+                    }
+                }
+            }
+
+            val count = try { node.childCount } catch (_: Exception) { 0 }
+            for (i in 0 until count) {
+                visit(try { node.getChild(i) } catch (_: Exception) { null }, depth + 1)
+            }
+        }
+
+        visit(root, 0)
+        if (candidates.isEmpty()) return null
+
+        val bestIncoming = candidates
+            .filter { it.third }
+            .maxByOrNull { it.second.bottom }
+        return (bestIncoming ?: candidates.maxByOrNull { it.second.bottom })?.first
     }
 
     fun clickNodeDirect(node: AccessibilityNodeInfo): String = clickNodeHierarchy(node)

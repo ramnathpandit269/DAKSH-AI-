@@ -91,12 +91,16 @@ internal fun NotificationAutoReplyHubPanel(
     val savedReplyText by NotificationPrefs.autoReplyTextFlow.collectAsStateWithLifecycle()
     val confirmAfterAutoReply by NotificationPrefs.confirmAfterAutoReplyFlow.collectAsStateWithLifecycle()
     val silentAutoReplyMode by NotificationPrefs.autoReplySilentModeFlow.collectAsStateWithLifecycle()
+    val openHiddenNotifEnabled by NotificationPrefs.openHiddenNotifEnabledFlow.collectAsStateWithLifecycle()
+    val continuousSpamAlert by NotificationPrefs.continuousReplySpamAlertFlow.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) {
         NotificationPrefs.refreshAllAppPolicies(context)
         NotificationPrefs.getWhatsAppAutoReplyText(context)
         NotificationPrefs.isConfirmAfterAutoReplyEnabled(context)
         NotificationPrefs.isAutoReplySilentModeEnabled(context)
+        NotificationPrefs.isOpenHiddenNotifEnabled(context)
+        NotificationPrefs.isContinuousReplySpamAlertEnabled(context)
     }
 
     var draftReplyText by remember(savedReplyText) { mutableStateOf(savedReplyText) }
@@ -309,6 +313,38 @@ internal fun NotificationAutoReplyHubPanel(
             testTag = "switch_auto_reply_silent_mode",
             onCheckedChange = { enabled ->
                 NotificationPrefs.setAutoReplySilentModeEnabled(context, enabled)
+            },
+        )
+
+        AppPolicySwitchRow(
+            icon = Icons.Rounded.Chat,
+            title = "Tap to Open & Read Hidden Messages",
+            subtitle = if (openHiddenNotifEnabled) {
+                "ON — \"sent you a message\" जैसे छुपे मैसेज पर ऐप खोलकर चैट पढ़ेगा और रिप्लाई भेजेगा"
+            } else {
+                "OFF — छुपे मैसेज पर अपने-आप ऐप नहीं खोलेगा (सिर्फ़ सूचना देकर छोड़ देगा)"
+            },
+            checked = openHiddenNotifEnabled,
+            accentColor = accentColor,
+            testTag = "switch_open_hidden_messages",
+            onCheckedChange = { enabled ->
+                NotificationPrefs.setOpenHiddenNotifEnabled(context, enabled)
+            },
+        )
+
+        AppPolicySwitchRow(
+            icon = Icons.Rounded.Shield,
+            title = "Continuous Reply & Alert on Spam",
+            subtitle = if (continuousSpamAlert) {
+                "ON — लगातार कई मैसेज आने पर संदर्भ से जवाब देगा और आपको अलर्ट बीप/नोटिफिकेशन देगा"
+            } else {
+                "OFF — स्पैम अलर्ट बंद रहेगा"
+            },
+            checked = continuousSpamAlert,
+            accentColor = SignalAmber,
+            testTag = "switch_continuous_reply_spam_alert",
+            onCheckedChange = { enabled ->
+                NotificationPrefs.setContinuousReplySpamAlertEnabled(context, enabled)
             },
         )
 
@@ -598,7 +634,7 @@ private fun AppPolicyCard(
 }
 
 @Composable
-private fun AppPolicySwitchRow(
+internal fun AppPolicySwitchRow(
     icon: ImageVector,
     title: String,
     subtitle: String,

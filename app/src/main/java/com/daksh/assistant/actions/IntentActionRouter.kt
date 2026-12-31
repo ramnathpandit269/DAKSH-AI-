@@ -710,16 +710,24 @@ object IntentActionRouter {
         val spoken = dynamicSay.ifBlank { "$title, $displayName को WhatsApp वीडियो कॉल लगा रहा हूँ।" }
         if (onAsyncReply != null && waDirect.directChatOpened) {
             helperScope.launch {
-                kotlinx.coroutines.delay(900L)
+                kotlinx.coroutines.delay(750L)
                 var clicked = false
-                repeat(4) {
+                repeat(5) {
                     if (!clicked) {
                         val svc = DakshAccessibilityService.instance
                         if (svc != null && svc.isWhatsAppOpen()) {
-                            clicked = svc.clickTargetByTextOrDescription("Video call") == DakshAccessibilityService.RESULT_CLICKED ||
-                                svc.clickTargetByTextOrDescription("वीडियो कॉल") == DakshAccessibilityService.RESULT_CLICKED
+                            // Refresh screen node index first so findActionCallButton sees the live toolbar
+                            svc.extractStructuredSnapshot()
+                            val videoBtnIdx = svc.findActionCallButton(isVideo = true)
+                            if (videoBtnIdx != null) {
+                                clicked = svc.clickNodeSafe(videoBtnIdx) == DakshAccessibilityService.RESULT_CLICKED
+                            }
+                            if (!clicked) {
+                                clicked = svc.clickTargetByTextOrDescription("Video call") == DakshAccessibilityService.RESULT_CLICKED ||
+                                    svc.clickTargetByTextOrDescription("वीडियो कॉल") == DakshAccessibilityService.RESULT_CLICKED
+                            }
                         }
-                        if (!clicked) kotlinx.coroutines.delay(550L)
+                        if (!clicked) kotlinx.coroutines.delay(500L)
                     }
                 }
                 if (!clicked) {
@@ -2790,8 +2798,10 @@ object IntentActionRouter {
             )
         }
         val top = matches.first()
-        val closeAlternatives = matches.filter { it.score >= top.score - 0.12f && it.score >= 0.72f }
-        if (closeAlternatives.size > 1 && top.score < 0.99f) {
+        val dedupedMatches = matches.distinctBy { it.number.filter(Char::isDigit).takeLast(10).ifBlank { it.number.trim() } }
+        val closeAlternatives = dedupedMatches.filter { it.score >= top.score - 0.12f && it.score >= 0.72f }
+        // Always disambiguate when multiple distinct numbers share the same or closely matching name (e.g. two "Papa Ji" entries)
+        if (closeAlternatives.size > 1) {
             val candidates = closeAlternatives.take(4).map { ContactCandidate(it.displayName, it.number) }
             PendingTaskManager.setPendingContactChoice(
                 actionKind = actionKind,
@@ -2800,10 +2810,12 @@ object IntentActionRouter {
                 messageText = messageText,
             )
             val ordinalWords = listOf("पहला", "दूसरा", "तीसरा", "चौथा")
-            val numbered = candidates.mapIndexed { idx, c -> "${ordinalWords.getOrElse(idx) { "${idx + 1}" }}: ${c.displayName}" }
-                .joinToString(", ")
+            val numbered = candidates.mapIndexed { idx, c ->
+                val last4 = c.number.filter(Char::isDigit).takeLast(4).ifBlank { c.number.takeLast(4) }
+                "${ordinalWords.getOrElse(idx) { "${idx + 1}" }}: ${c.displayName} (अंतिम अंक $last4)"
+            }.joinToString(", ")
             return ContactLookupOutcome(
-                promptReply = "$title, एक से ज़्यादा मिलते-जुलते कॉन्टैक्ट मिले: $numbered — बताएं किसको चुनूँ?",
+                promptReply = "$title, एक से ज़्यादा कॉन्टैक्ट मिले: $numbered — बताएं पहला या दूसरा चुनूँ, या अंतिम 4 अंक बोलिए।",
             )
         }
         return ContactLookupOutcome(match = ContactMatch(top.displayName, top.number))

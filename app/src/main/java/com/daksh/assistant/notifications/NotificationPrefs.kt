@@ -192,6 +192,8 @@ object NotificationPrefs {
     const val KEY_WHATSAPP_AUTO_REPLY_TEXT = "whatsappAutoReplyNoResponseText"
     const val KEY_CONFIRM_AFTER_AUTO_REPLY = "confirmAfterAutoReply"
     const val KEY_AUTO_REPLY_SILENT_MODE = "autoReplySilentMode"
+    const val KEY_OPEN_HIDDEN_NOTIF_ENABLED = "openHiddenNotifEnabled"
+    const val KEY_CONTINUOUS_REPLY_SPAM_ALERT = "continuousReplySpamAlert"
     private const val KEY_AUTO_REPLY_COOLDOWNS_JSON = "whatsappAutoReplyCooldownsJson"
 
     private const val PREFIX_READ_ALOUD = "app_read_aloud_"
@@ -218,6 +220,12 @@ object NotificationPrefs {
 
     private val _autoReplySilentModeFlow = MutableStateFlow(false)
     val autoReplySilentModeFlow: StateFlow<Boolean> = _autoReplySilentModeFlow.asStateFlow()
+
+    private val _openHiddenNotifEnabledFlow = MutableStateFlow(false)
+    val openHiddenNotifEnabledFlow: StateFlow<Boolean> = _openHiddenNotifEnabledFlow.asStateFlow()
+
+    private val _continuousReplySpamAlertFlow = MutableStateFlow(true)
+    val continuousReplySpamAlertFlow: StateFlow<Boolean> = _continuousReplySpamAlertFlow.asStateFlow()
 
     private val _appPoliciesFlow = MutableStateFlow(
         MessagingApp.entries.associateWith { app ->
@@ -255,6 +263,8 @@ object NotificationPrefs {
         }
         _confirmAfterAutoReplyFlow.value = prefs.getBoolean(KEY_CONFIRM_AFTER_AUTO_REPLY, true)
         _autoReplySilentModeFlow.value = prefs.getBoolean(KEY_AUTO_REPLY_SILENT_MODE, false)
+        _openHiddenNotifEnabledFlow.value = prefs.getBoolean(KEY_OPEN_HIDDEN_NOTIF_ENABLED, false)
+        _continuousReplySpamAlertFlow.value = prefs.getBoolean(KEY_CONTINUOUS_REPLY_SPAM_ALERT, true)
         return map
     }
 
@@ -367,6 +377,32 @@ object NotificationPrefs {
     fun setAutoReplySilentModeEnabled(context: Context, enabled: Boolean) {
         openPrefs(context).edit().putBoolean(KEY_AUTO_REPLY_SILENT_MODE, enabled).commit()
         _autoReplySilentModeFlow.value = enabled
+    }
+
+    fun isOpenHiddenNotifEnabled(context: Context): Boolean {
+        val enabled = openPrefs(context).getBoolean(KEY_OPEN_HIDDEN_NOTIF_ENABLED, false)
+        if (_openHiddenNotifEnabledFlow.value != enabled) {
+            _openHiddenNotifEnabledFlow.value = enabled
+        }
+        return enabled
+    }
+
+    fun setOpenHiddenNotifEnabled(context: Context, enabled: Boolean) {
+        openPrefs(context).edit().putBoolean(KEY_OPEN_HIDDEN_NOTIF_ENABLED, enabled).commit()
+        _openHiddenNotifEnabledFlow.value = enabled
+    }
+
+    fun isContinuousReplySpamAlertEnabled(context: Context): Boolean {
+        val enabled = openPrefs(context).getBoolean(KEY_CONTINUOUS_REPLY_SPAM_ALERT, true)
+        if (_continuousReplySpamAlertFlow.value != enabled) {
+            _continuousReplySpamAlertFlow.value = enabled
+        }
+        return enabled
+    }
+
+    fun setContinuousReplySpamAlertEnabled(context: Context, enabled: Boolean) {
+        openPrefs(context).edit().putBoolean(KEY_CONTINUOUS_REPLY_SPAM_ALERT, enabled).commit()
+        _continuousReplySpamAlertFlow.value = enabled
     }
 
     fun isAutoReadEnabled(context: Context): Boolean {

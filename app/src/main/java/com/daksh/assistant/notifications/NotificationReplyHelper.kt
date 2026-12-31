@@ -148,6 +148,33 @@ object NotificationReplyHelper {
         return PROMO_OR_AUTOMATED_BODY_TOKENS.any { lowerBody.contains(it) }
     }
 
+    private val HIDDEN_PREVIEW_REGEX = Regex(
+        """^(?:\d+\s+)?(?:new\s+messages?|unread\s+messages?|messages?|you\s+have\s+(?:a\s+|\d+\s+)?new\s+messages?|sent\s+(?:you\s+)?a\s+message|shared\s+a\s+message|नया\s+मैसेज|नए\s+मैसेज|मैसेज\s+भेजा|नया\s+संदेश|संदेश\s+भेजा)[.!।…\s]*$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val HIDDEN_PREVIEW_CONTAINS_TOKENS = listOf(
+        "sent you a message",
+        "sent a message",
+        "you have a new message",
+        "messages from",
+        "new message",
+        "content hidden",
+        "message content hidden",
+        "sensitive notification content hidden",
+        "मैसेज भेजा है",
+        "नया मैसेज आया",
+    )
+
+    fun isHiddenMessagePreview(raw: String): Boolean {
+        val cleaned = raw.replace(Regex("\\s+"), " ").trim()
+        if (cleaned.isEmpty()) return true
+        if (HIDDEN_PREVIEW_REGEX.matches(cleaned)) return true
+        val lower = cleaned.lowercase()
+        // Short preview strings containing hidden placeholders (ignore long actual sentences)
+        return cleaned.length <= 68 && HIDDEN_PREVIEW_CONTAINS_TOKENS.any { lower.contains(it) }
+    }
+
     fun buildAnnouncement(
         record: PersonalMessageRecord,
         askForReply: Boolean = true,
@@ -264,8 +291,65 @@ object NotificationReplyHelper {
         RegexOption.IGNORE_CASE,
     )
 
-    private const val MAX_CONTEXT_TURNS_PER_SENDER = 8
+    private const val MAX_CONTEXT_TURNS_PER_SENDER = 10
     private val senderConversationHistory = ConcurrentHashMap<String, ArrayDeque<Pair<Boolean, String>>>()
+
+    private const val SPAM_WINDOW_MS = 60_000L
+    private const val SPAM_THRESHOLD_COUNT = 3
+    private const val SPAM_ALERT_COOLDOWN_MS = 30_000L
+    private val senderBurstTimestamps = ConcurrentHashMap<String, ArrayDeque<Long>>()
+    private val senderLastSpamAlertAtMs = ConcurrentHashMap<String, Long>()
+
+    private val IDENTITY_QUESTION_REGEX = Regex(
+        """(तुम\s*कौन\s*हो|आप\s*कौन\s*हो|कौन\s*बोल\s*रहा|कौन\s*है\s*भाई|तुम्हारा\s*नाम|आपका\s*नाम|नाम\s*क्या\s*है|who\s*are\s*you|what\s*is\s*your\s*name|what'?s\s*your\s*name|tum\s*kaun\s*ho|aap\s*kaun\s*ho|kon\s*bol\s*raha|kaun\s*bol\s*raha|naam\s*kya\s*hai|tumhara\s*naam|aapka\s*naam)""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun isIdentityQuestion(raw: String): Boolean {
+        val cleaned = raw.replace(Regex("\\s+"), " ").trim()
+        if (cleaned.isEmpty()) return false
+        return IDENTITY_QUESTION_REGEX.containsMatchIn(cleaned)
+    }
+
+    fun buildHumanIdentityReply(ownerTitle: String): String {
+        val clean = ownerTitle.trim()
+        val displayName = when {
+            clean.isBlank() ||
+                clean.equals("दोस्त", ignoreCase = true) ||
+                clean.equals("Boss", ignoreCase = true) ||
+                clean.equals("बॉस", ignoreCase = true) ||
+                clean.equals("Sir", ignoreCase = true) ||
+                clean.equals("सर", ignoreCase = true) -> "अक्षय"
+            else -> clean
+        }
+        return "मैं $displayName बोल रहा हूँ, बताइए क्या काम है?"
+    }
+
+    /**
+     * Tracks rapid back-to-back messages from the same sender. Returns true when at least
+     * 3 messages arrive within 60 seconds (respecting a 30s alert cooldown).
+     */
+    fun recordAndCheckSpamBurst(
+        packageName: String,
+        senderOrGroup: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        if (senderOrGroup.isBlank()) return false
+        val key = NotificationPrefs.normalizedSenderKey(packageName, senderOrGroup)
+        val queue = senderBurstTimestamps.getOrPut(key) { ArrayDeque() }
+        val countInWindow = synchronized(queue) {
+            queue.addLast(nowMs)
+            while (queue.isNotEmpty() && (nowMs - queue.first()) > SPAM_WINDOW_MS) {
+                queue.removeFirst()
+            }
+            queue.size
+        }
+        if (countInWindow < SPAM_THRESHOLD_COUNT) return false
+        val lastAlert = senderLastSpamAlertAtMs[key] ?: 0L
+        if ((nowMs - lastAlert) < SPAM_ALERT_COOLDOWN_MS) return false
+        senderLastSpamAlertAtMs[key] = nowMs
+        return true
+    }
 
     fun recordSenderContext(
         packageName: String,
@@ -317,7 +401,7 @@ object NotificationReplyHelper {
             snapshot
         }
         if (trimmed.isEmpty()) return ""
-        return trimmed.takeLast(6).joinToString("\n") { (incoming, text) ->
+        return trimmed.takeLast(10).joinToString("\n") { (incoming, text) ->
             val role = if (incoming) senderOrGroup.ifBlank { "Them" } else "Me"
             "$role: $text"
         }

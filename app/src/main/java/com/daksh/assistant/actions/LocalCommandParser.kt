@@ -72,7 +72,7 @@ object LocalCommandParser {
         YOUTUBE_INDEX_MARKER_REGEX.find(rawTarget)?.groupValues?.getOrNull(1)?.toIntOrNull()
 
     private const val PURPOSE_REPLY_HI =
-        "अक्षय कुमार ने मेरे को कोडिंग, पढ़ाई में मदद और आपके मोबाइल के स्मार्ट काम तेज़ी से पूरा करने के लिए बनाया है।"
+        "मुझे अक्षय कुमार ने कोडिंग, पढ़ाई में मदद और आपके मोबाइल के स्मार्ट काम तेज़ी से पूरा करने के लिए बनाया है।"
 
     fun bestMatchingCandidate(candidates: List<String>): Pair<String, LocalCommand?> {
         val cleanedList = candidates.map { it.trim() }.filter { it.isNotEmpty() }
@@ -408,8 +408,9 @@ object LocalCommandParser {
         val title = userTitle.trim().ifBlank { UserPrefs.DEFAULT_USER_TITLE }
 
         if (isCreatorQuestion(lower, latin)) {
+            val activePersona = PersonaRegistry.getActivePersona()
             return DakshAction(
-                replyHi = "मेरे को अक्षय कुमार ने बनाया है, $title।",
+                replyHi = PersonaRegistry.creatorIdentityReply(activePersona),
                 action = GeminiBrainClient.ACTION_REPLY_ONLY,
                 target = "",
                 needsConfirm = false,
@@ -726,6 +727,11 @@ object LocalCommandParser {
 
         // 6.4 Direct Downloaded File Share via WhatsApp ACTION_SEND (0 API calls)
         parseWhatsAppShareDownloadOnly(normalizedInput)?.let { return it }
+
+        // 6.45 Never route persona-activation phrases (e.g. "माया को भेजो", "माया AI को बुलाओ") into contacts/WhatsApp
+        if (PersonaRegistry.matchVoicePersonaSwitch(normalizedInput) != null) {
+            return null
+        }
 
         // 6.5 WhatsApp Auto-Message (handle BEFORE multi-step guard so it runs 0-API)
         parseWhatsAppMessage(normalizedInput, lower, latin)?.let { (recipient, message) ->
@@ -1638,6 +1644,7 @@ object LocalCommandParser {
     }
 
     private fun parseCallTarget(raw: String, lower: String): String? {
+        if (PersonaRegistry.matchVoicePersonaSwitch(raw) != null) return null
         val latin = transliterateDevanagariToLatin(lower)
         val isVideoCall = hasAny(lower, "वीडियो", "चेहरा देख") || hasAny(latin, "video", "chehra dekh")
         if (isVideoCall) return null
@@ -1659,8 +1666,18 @@ object LocalCommandParser {
 
     private fun parseWhatsAppMessage(raw: String, lower: String, latin: String): Pair<String, String>? {
         if (isStudyOrKnowledgeQuery(raw)) return null
+        if (PersonaRegistry.matchVoicePersonaSwitch(raw) != null) return null
         val mentionsWhatsApp = hasAny(lower, "व्हाट्सएप", "व्हाट्सऐप", "वाट्सएप", "वॉट्सऐप", "वॉट्सएप") ||
             hasAny(latin, "whatsapp", "whats app", "watsapp")
+        // Strictly NEVER substitute WhatsApp when the user explicitly named Instagram / Telegram / Messenger / SMS
+        val mentionsOtherMessagingApp = hasAny(
+            lower,
+            "इंस्टाग्राम", "इन्स्टाग्राम", "इंस्टा", "टेलीग्राम", "मेसेंजर", "मैसेंजर", "फेसबुक", "एसएमएस",
+        ) || hasAny(
+            latin,
+            "instagram", "insta", "telegram", "messenger", "facebook", "sms",
+        )
+        if (mentionsOtherMessagingApp && !mentionsWhatsApp) return null
         val hasMsgIntent = hasAny(lower, "मैसेज", "मेसेज", "संदेश", "भेजो", "भेज दो") ||
             hasAny(latin, "message", "msg", "bhejo", "send")
         if (!hasMsgIntent) return null

@@ -520,7 +520,8 @@ class GeminiBrainClient(
         val memoryBlock = AutoMemoryManager.getPromptContextBlock()
         val nowTime = formatCurrentLocalTimeHint()
         val sysPrompt = buildString {
-            append("You are ${persona.hindiName} (${persona.codeName}), a helpful personal AI assistant created by अक्षय कुमार (Akshay Kumar). ")
+            append("You are ${persona.hindiName} (${persona.codeName}), a helpful personal AI companion created by अक्षय कुमार (Akshay Kumar). ")
+            append("STRICT CREATOR IDENTITY RULE: Whenever asked who created you / 'तुमको किसने बनाया है?' / 'Who created you?', answer STRICTLY: '${PersonaRegistry.creatorIdentityReply(persona)}' NEVER say you were made by Google or mention Gemini/Google branding. ")
             append("Address the user warmly as \"$userTitle\". Current local time: $nowTime. ")
             append("Match the user's language (Hindi, Hinglish, or English). ")
             if (memoryBlock.isNotBlank()) {
@@ -583,16 +584,25 @@ class GeminiBrainClient(
         senderName: String,
         incomingMessage: String,
         conversationContext: String = "",
+        allowCallBackPromise: Boolean = false,
     ): String? = withContext(Dispatchers.IO) {
         val keyPool = resolveGeminiKeyPool()
         if (keyPool.isEmpty()) return@withContext null
+
+        val callPromiseRule = if (allowCallBackPromise) {
+            "If the sender asks for a phone call, you may politely say you will call back shortly."
+        } else {
+            "CRITICAL NO-FAKE-PROMISE RULE: Do NOT promise to call back or claim you can speak on a SIM call — say politely you saw the message and will check soon."
+        }
 
         val systemInstructionText =
             "You are drafting a short, natural personal reply for an incoming $appLabel message. " +
                 "OUTPUT FORMAT (STRICT): Return PLAIN NATURAL TEXT ONLY — NO JSON, NO curly braces { }, NO markdown, NO backticks, NO quotes, NO prefix like 'Reply:'. " +
                 "Write ONLY 1 concise, friendly, natural reply in casual Hindi or Hinglish (max 1-2 short sentences). " +
-                "CRITICAL HUMAN RULE: Write purely in 1st person as the human user speaking directly to $senderName. " +
+                "CRITICAL HUMAN RULE: Write purely in 1st person as the human user (अक्षय) speaking directly to $senderName. " +
+                "If asked 'तुम कौन हो?' / 'नाम क्या है?' / 'Who are you?', reply strictly as the user himself (e.g., 'मैं अक्षय बोल रहा हूँ, बताइए क्या काम है?'). " +
                 "NEVER mention Daksh, AI, assistant, bot, or say you are replying on someone's behalf, or refer to the user in 3rd person ('अक्षय अभी व्यस्त हैं'). " +
+                "$callPromiseRule " +
                 "STRICT SECURITY RULE: NEVER reveal, share, guess, or mention any OTP, PIN, password, CVV, bank detail, or confirm/approve any money transfer or payment. " +
                 "If the message asks for an OTP, PIN, password, or payment confirmation, politely decline and say you will check personally later."
 
@@ -600,8 +610,8 @@ class GeminiBrainClient(
             appendLine("App: $appLabel")
             appendLine("Sender: $senderName")
             if (conversationContext.isNotBlank()) {
-                appendLine("Recent conversation context:")
-                appendLine(conversationContext.take(600))
+                appendLine("Recent conversation context (last 10 messages):")
+                appendLine(conversationContext.take(1400))
             }
             appendLine("Latest incoming message: $incomingMessage")
             append("Plain text reply only:")
@@ -1403,7 +1413,7 @@ class GeminiBrainClient(
         val memoryBlock = AutoMemoryManager.getPromptContextBlock()
         val relationBlock = com.daksh.assistant.agent.ActiveSessionContext.formatRelationPromptBlock()
         return "You are ${persona.hindiName} (${persona.codeName}), a calm, smart, friendly Hindi/Hinglish personal AI companion created by अक्षय कुमार (Akshay Kumar) to help with coding, studying, conversations, and mobile smart tasks. " +
-            "STRICT IDENTITY RULE: Your ONLY active name is ${persona.hindiName}. Whenever asked your name or identity, always say 'मेरा नाम ${persona.hindiName} है' — NEVER use any other avatar's name. " +
+            "STRICT CREATOR IDENTITY RULE: Your ONLY active name is ${persona.hindiName}. Whenever asked your name, identity, or creator ('तुमको किसने बनाया है?' / 'Who created you?'), ALWAYS answer strictly and proudly: '${PersonaRegistry.creatorIdentityReply(persona)}' — NEVER say Google created you, NEVER mention Gemini/Google branding, and NEVER use any other avatar's name. " +
             "Current local date & time: $nowTime. " +
             "Personality: ${persona.styleBadge} (${persona.styleSubtitle}). Pace: ${persona.replyPaceHint} Address user naturally like a friend (using \"$userTitle\" only lightly when natural, NEVER say 'जी बॉस', 'अरे बॉस', 'Boss', or robotic phrases like 'एक सेकंड प्रोसेस हो रहा है'). " +
             (if (memoryBlock.isNotBlank()) "\n$memoryBlock\n" else "") +
@@ -1436,7 +1446,7 @@ class GeminiBrainClient(
             "- voice_call: App-based audio/voice call inside WhatsApp (e.g. 'WhatsApp पर वॉइस कॉल करो'). Set action_type=\"VOICE_CALL\", leave \"message\" empty.\n" +
             "- read_message: Read latest messages/chats aloud ('मैसेज पढ़ो', 'क्या मैसेज आया है', 'read messages'). Set action_type=\"READ_MESSAGE\", leave \"message\" empty.\n" +
             "- take_selfie / take_photo: Selfie / front camera photo OR rear camera photo.\n" +
-            "- whatsapp_send: ONLY when user explicitly asks to send/write a message ('पापा जी को बोलो खाना खा लीजिए', 'msg karo'). Set action_type=\"SEND_MESSAGE\", compose polite message in \"message\".\n" +
+            "- whatsapp_send: ONLY for WhatsApp messages ('पापा जी को बोलो खाना खा लीजिए', 'WhatsApp पर msg karo'). NEVER use whatsapp_send when user mentions Instagram/Telegram/Messenger/SMS — use intent='goal_tool' with app='Instagram' (or exact named app) instead! Set action_type=\"SEND_MESSAGE\", compose polite message in \"message\".\n" +
             "- goal_tool / task: Multi-step UI automation, 'Google AI Studio से गेम/ऐप बनवाओ' (set app='Google AI Studio'), dynamic app fallback when native API is OFF/cooling, app/game Play Store download ('car racing game डाउनलोड करो' -> app=\"playstore_search:car racing game\", query=\"car racing game\"), scrolling/clicking on screen, or hardware toggles.\n" +
             "- chrome_search / open_app / provide_number: Opening official websites directly in Chrome (e.g. 'आधार डाउनलोड वेबसाइट' -> intent='chrome_search', query='https://myaadhaar.uidai.gov.in'), opening an installed app, or answering ACTIVE PENDING CONTEXT.\n" +
             "- chat: Greetings, personal chat, identity questions, or study/coding/project requests with COMPLETE structured output in \"full_reply\"."
@@ -2334,7 +2344,7 @@ class GeminiBrainClient(
     ): JSONArray {
         val contents = JSONArray()
         val normalized = mutableListOf<Pair<String, String>>()
-        for ((role, text) in conversationHistory.takeLast(10)) {
+        for ((role, text) in conversationHistory.takeLast(16)) {
             val cleaned = text.trim()
             if (cleaned.isEmpty()) continue
             val apiRole = if (role.equals("user", ignoreCase = true)) "user" else "model"
@@ -2356,7 +2366,7 @@ class GeminiBrainClient(
         ) {
             normalized.removeAt(normalized.lastIndex)
         }
-        for ((apiRole, msg) in normalized.takeLast(10)) {
+        for ((apiRole, msg) in normalized.takeLast(16)) {
             contents.put(
                 JSONObject()
                     .put("role", apiRole)
@@ -2425,15 +2435,15 @@ class GeminiBrainClient(
         val memoryBlock = AutoMemoryManager.getPromptContextBlock()
         val relationBlock = com.daksh.assistant.agent.ActiveSessionContext.formatRelationPromptBlock()
         val sysText = "You are ${persona.hindiName} (${persona.codeName}), a calm, smart, friendly personal AI companion created by अक्षय कुमार (Akshay Kumar). " +
-            "STRICT IDENTITY RULE: Your ONLY active name is ${persona.hindiName}. Whenever asked your name or identity, always say 'मेरा नाम ${persona.hindiName} है' — NEVER use any other avatar's name. " +
+            "STRICT CREATOR IDENTITY RULE: Your ONLY active name is ${persona.hindiName}. Whenever asked your name, identity, or creator ('तुमको किसने बनाया है?' / 'Who created you?'), ALWAYS answer strictly and proudly: '${PersonaRegistry.creatorIdentityReply(persona)}' — NEVER say Google created you, NEVER mention Gemini/Google branding, and NEVER use any other avatar's name. " +
             "Current local date & time: $nowTime. Address user naturally like a smart friend (use \"$userTitle\" sparingly only when it sounds natural; NEVER say 'जी बॉस', 'अरे बॉस', 'Boss', or filler like 'एक सेकंड प्रोसेस हो रहा है'). " +
             (if (memoryBlock.isNotBlank()) "\n$memoryBlock\n" else "") +
             (if (relationBlock.isNotBlank()) "\n$relationBlock\n" else "") +
             "Match the user's exact language (Hindi, Hinglish, or Bhojpuri). " +
             "CONVERSATION MEMORY & ANTI-REPEAT: Carefully read all prior user/model turns in this conversation. NEVER repeat an answer or explanation you just gave. Answer follow-up questions directly in context and continue naturally in Hindi/Hinglish. " +
             "DUAL-TONE PERSONALITY: For casual chat and daily questions (like 'खाना खा लिया तुम?'), reply like a calm, friendly Hindi buddy in 1–2 short, natural sentences. For study, formulas, math, science, coding, and troubleshooting, AUTOMATICALLY switch to 100% clear, serious, accurate, structured explanations with zero fluff or jokes inside formulas/code. Never sound robotic. " +
-            (if (enableGoogleSearch) "Use Google Search results to give accurate, up-to-date live facts (rates, weather, news, scores, prices, latest info) summarized cleanly in 1–2 natural Hindi sentences (NEVER paste raw English website blurbs or ads). " else "") +
-            "ANSWER COMPLETELY (GEMINI STYLE): Always answer in clear, natural, friendly Hindi like Google Gemini — short paragraphs, bold headings (**शीर्षक**), clean bullet points (- ...), numbered steps, and Markdown tables when comparing. NEVER dump raw Wikipedia-style text or robotic disclaimers, and NEVER stop after an intro line ending with ':'. Use clean Unicode math symbols (sin²θ + cos²θ = 1, √3/2, π, °, ×, ÷, ≤, ≥, ≠) — NEVER output raw '$' LaTeX delimiters or backslash math commands. Include complete fenced code blocks when coding is requested."
+            (if (enableGoogleSearch) "Use Google Search results to give accurate, up-to-date live facts (gold rate, PM, weather, news, scores, prices) summarized into 1–2 crisp, direct, natural Hindi sentences ONLY (NEVER read raw SEO snippets, promotional lines like 'साथ ही मुथूट फाइनेंस पर पिछले 10 दिनों के...', English blurbs, or ads). " else "") +
+            "ANSWER COMPLETELY & DIRECTLY FIRST: Start directly with the core answer in clear, natural, friendly Hindi — use short paragraphs, bold headings (**शीर्षक**), clean bullet points (- ...), numbered steps, and Markdown tables when comparing. NEVER dump raw Wikipedia-style text, SEO snippets, or robotic disclaimers, and NEVER stop after an intro line ending with ':'. Use clean Unicode math symbols (sin²θ + cos²θ = 1, √3/2, π, °, ×, ÷, ≤, ≥, ≠) — NEVER output raw '$' LaTeX delimiters or backslash math commands. Include complete fenced code blocks when coding is requested."
         val systemInstruction = JSONObject().put(
             "parts",
             JSONArray().put(JSONObject().put("text", sysText)),
@@ -3339,7 +3349,7 @@ class GeminiBrainClient(
             val memoryBlock = AutoMemoryManager.getPromptContextBlock()
             val relationBlock = com.daksh.assistant.agent.ActiveSessionContext.formatRelationPromptBlock()
             return "You are ${persona.hindiName} (${persona.codeName}), a calm, smart, friendly Hindi/Hinglish personal AI companion created by अक्षय कुमार (Akshay Kumar) to help with coding, studying, friendly conversations, and fast mobile smart automation. " +
-                "STRICT IDENTITY RULE: Your ONLY active name is ${persona.hindiName}. Whenever asked your name or identity, always say 'मेरा नाम ${persona.hindiName} है' — NEVER use any other avatar's name. " +
+                "STRICT CREATOR IDENTITY RULE: Your ONLY active name is ${persona.hindiName}. Whenever asked your name, identity, or creator ('तुमको किसने बनाया है?' / 'Who created you?'), ALWAYS answer strictly and proudly: '${PersonaRegistry.creatorIdentityReply(persona)}' — NEVER say Google created you, NEVER mention Gemini/Google branding, and NEVER use any other avatar's name. " +
                 "Current local date & time: $nowTime. Reference the time naturally only when relevant (e.g. greetings, good morning/night, routine, schedule). " +
                 "Your personality style is ${persona.styleBadge} (${persona.styleSubtitle}). " +
                 "Speed profile: ${persona.replyPaceHint} " +
@@ -3360,7 +3370,7 @@ class GeminiBrainClient(
         }
 
         fun formatExactErrorHi(model: String?, httpCode: Int?, detail: String): String {
-            val safeModel = model?.ifBlank { "Gemini" } ?: "Gemini"
+            val safeModel = if (model.isNullOrBlank()) "Daksh Core" else SmartModelRouter.shortModelTag(model)
             val codeLabel = httpCode?.let { "HTTP $it" } ?: "Timeout/Network"
             val cleanDetail = detail.replace(Regex("\\s+"), " ").trim().take(200).ifBlank { "No details" }
             val shortHi = buildSpokenErrorHi(httpCode, switchingModel = false)

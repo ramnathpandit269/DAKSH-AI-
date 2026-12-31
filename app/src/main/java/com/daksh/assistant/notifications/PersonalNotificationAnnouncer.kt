@@ -7,7 +7,11 @@ import android.os.Handler
 import android.os.Looper
 import androidx.core.content.ContextCompat
 import com.daksh.assistant.actions.IntentActionRouter
+import com.daksh.assistant.automation.DakshAccessibilityService
 import com.daksh.assistant.brain.GeminiBrainClient
+import com.daksh.assistant.calltimer.CallBackTimerManager
+import com.daksh.assistant.calltimer.CallTimerPrefs
+import com.daksh.assistant.calltimer.DetectedCallBackIntent
 import com.daksh.assistant.data.UserPrefs
 import com.daksh.assistant.memory.TaskMemoryStore
 import com.daksh.assistant.system.KeepAwakeController
@@ -75,39 +79,149 @@ class PersonalNotificationAnnouncer(
                     }
 
                     val targetLookupName = record.groupName.ifBlank { record.senderName }
-                    NotificationReplyHelper.recordSenderContext(
-                        packageName = record.packageName,
-                        senderOrGroup = targetLookupName,
-                        isIncoming = true,
-                        messageText = record.messageText,
-                    )
-
-                    // Case 0: Explicit per-contact Auto-Chat Mode ON (strictly OFF by default)
+                    val appHindi = MessagingApp.resolveForPackage(appContext, record.packageName)?.hindiLabel
+                        ?: record.appLabel
+                    val activeMode = policy.replyMode
+                    val silentMode = NotificationPrefs.isAutoReplySilentModeEnabled(appContext)
                     val isAutoChatContact = (
                         record.packageName == NotificationRadarStore.PKG_WHATSAPP ||
                             record.packageName == NotificationRadarStore.PKG_WHATSAPP_BUSINESS
                         ) &&
                         NotificationPrefs.isAutoChatEnabledForContact(appContext, record.senderName) &&
                         !NotificationReplyHelper.isAutomatedOrBusinessPromo(record.senderName, record.messageText)
+
+                    // Handle hidden preview notifications ("sent you a message" / "new message")
+                    var effectiveRecord = record
+                    var openedHiddenChat = false
+                    if (NotificationReplyHelper.isHiddenMessagePreview(record.messageText)) {
+                        val openHiddenOn = NotificationPrefs.isOpenHiddenNotifEnabled(appContext)
+                        if (!openHiddenOn) {
+                            if (activeMode == NotificationReplyMode.SMART_AUTO_REPLY && silentMode) {
+                                finishFlow(keepGlow = false)
+                            } else {
+                                val hiddenNotice = "${record.senderName} का $appHindi पर नया मैसेज आया है (मैसेज छुपा हुआ है)।"
+                                taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, hiddenNotice)
+                                onStatusReplyText?.invoke(hiddenNotice)
+                                voiceEngine.speakFinal(hiddenNotice) { finishFlow(keepGlow = false) }
+                            }
+                            return@launch
+                        }
+
+                        val liveAcc = DakshAccessibilityService.instance
+                        val opened = liveAcc != null && NotificationRadarService.openNotificationContentIntent(
+                            notifKey = record.notifKey,
+                            packageName = record.packageName,
+                            senderName = targetLookupName,
+                        )
+                        if (!opened) {
+                            finishFlow(keepGlow = false)
+                            return@launch
+                        }
+                        openedHiddenChat = true
+                        // Wait 1050ms so Instagram/WhatsApp/Telegram chat thread renders fully
+                        delay(1050L)
+                        var extractedChatMsg = DakshAccessibilityService.instance
+                            ?.readLatestIncomingMessageFromOpenChat(record.packageName)
+                            ?.trim()
+                            .orEmpty()
+                        if (extractedChatMsg.isBlank()) {
+                            delay(500L)
+                            extractedChatMsg = DakshAccessibilityService.instance
+                                ?.readLatestIncomingMessageFromOpenChat(record.packageName)
+                                ?.trim()
+                                .orEmpty()
+                        }
+                        if (extractedChatMsg.isBlank() ||
+                            NotificationRadarStore.isSensitiveMessage(extractedChatMsg) ||
+                            NotificationReplyHelper.isAutomatedOrBusinessPromo(record.senderName, extractedChatMsg)
+                        ) {
+                            taskMemoryStore.logChat(
+                                TaskMemoryStore.ROLE_ASSISTANT,
+                                "$appHindi पर $targetLookupName की चैट खोली, लेकिन नया मैसेज टेक्स्ट नहीं मिला।",
+                            )
+                            finishFlow(keepGlow = false)
+                            return@launch
+                        }
+                        effectiveRecord = record.copy(messageText = extractedChatMsg)
+                    }
+
+                    NotificationReplyHelper.recordSenderContext(
+                        packageName = effectiveRecord.packageName,
+                        senderOrGroup = targetLookupName,
+                        isIncoming = true,
+                        messageText = effectiveRecord.messageText,
+                    )
+
+                    // Anti-Spam burst notifier (keeps replying politely using 10-msg context while alerting user)
+                    if (NotificationPrefs.isContinuousReplySpamAlertEnabled(appContext) &&
+                        NotificationReplyHelper.recordAndCheckSpamBurst(
+                            packageName = effectiveRecord.packageName,
+                            senderOrGroup = targetLookupName,
+                        )
+                    ) {
+                        CallBackTimerManager.triggerSpamBurstAlert(
+                            context = appContext,
+                            senderName = targetLookupName,
+                            appLabel = appHindi,
+                            latestMessage = effectiveRecord.messageText,
+                        )
+                    }
+
+                    // Smart Call-Back Detection & Immediate Call Request Alert (AlarmManager)
+                    if (CallTimerPrefs.isSmartDetectionEnabled(appContext)) {
+                        val defaultDelayMin = CallTimerPrefs.getDefaultDelayMinutes(appContext)
+                        when (val detected = CallBackTimerManager.detectCallBackIntent(effectiveRecord.messageText, defaultDelayMin)) {
+                            is DetectedCallBackIntent.ScheduleTimer -> {
+                                val scheduled = CallBackTimerManager.scheduleTimer(
+                                    context = appContext,
+                                    contactName = effectiveRecord.senderName.ifBlank { targetLookupName },
+                                    delayMs = detected.delayMs,
+                                    sourceText = effectiveRecord.messageText,
+                                )
+                                taskMemoryStore.logChat(
+                                    TaskMemoryStore.ROLE_ASSISTANT,
+                                    "${scheduled.contactName} के लिए कॉल-बैक टाइमर सेट हुआ (${detected.labelHi})।",
+                                )
+                            }
+
+                            DetectedCallBackIntent.ImmediateCallRequest -> {
+                                if (CallTimerPrefs.isImmediateCallAlertEnabled(appContext)) {
+                                    CallBackTimerManager.triggerImmediateCallRequestAlert(
+                                        context = appContext,
+                                        senderName = effectiveRecord.senderName.ifBlank { targetLookupName },
+                                        appLabel = appHindi,
+                                        messageText = effectiveRecord.messageText,
+                                    )
+                                }
+                            }
+
+                            null -> Unit
+                        }
+                    }
+
+                    // Case 0: Explicit per-contact Auto-Chat Mode ON (strictly OFF by default)
                     if (isAutoChatContact) {
                         handleSmartAutoReplySilently(
-                            record = record,
-                            silentMode = NotificationPrefs.isAutoReplySilentModeEnabled(appContext),
+                            record = effectiveRecord,
+                            silentMode = silentMode,
+                            chatAlreadyOpen = openedHiddenChat,
                         )
                         return@launch
                     }
 
-                    val activeMode = policy.replyMode
-                    val silentMode = NotificationPrefs.isAutoReplySilentModeEnabled(appContext)
-                    if (activeMode == NotificationReplyMode.SMART_AUTO_REPLY && silentMode) {
-                        // Silent (मौन) Mode: do NOT speak aloud; read context memory and send natural reply silently.
-                        handleSmartAutoReplySilently(record, silentMode = true)
+                    if (activeMode == NotificationReplyMode.SMART_AUTO_REPLY && (silentMode || openedHiddenChat)) {
+                        // Silent Mode OR already opened chat for hidden preview: generate natural reply and send cleanly.
+                        handleSmartAutoReplySilently(
+                            record = effectiveRecord,
+                            silentMode = silentMode,
+                            chatAlreadyOpen = openedHiddenChat,
+                        )
                         return@launch
                     }
 
                     val askForReply = activeMode == NotificationReplyMode.ASK_BEFORE_REPLY
                     val announcement = NotificationReplyHelper.buildAnnouncement(
-                        record = record,
+                        record = effectiveRecord,
                         askForReply = askForReply,
                     )
                     taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, announcement)
@@ -140,14 +254,15 @@ class PersonalNotificationAnnouncer(
                                     finishFlow(keepGlow = false)
                                     return@speakFinal
                                 }
-                                listenForSingleReply(record)
+                                listenForSingleReply(effectiveRecord)
                             }
 
                             NotificationReplyMode.SMART_AUTO_REPLY -> {
                                 // Immediately generate human-like Gemini reply and send silently via RemoteInput.
                                 handleSmartAutoReplySilently(
-                                    record = record,
+                                    record = effectiveRecord,
                                     silentMode = NotificationPrefs.isAutoReplySilentModeEnabled(appContext),
+                                    chatAlreadyOpen = openedHiddenChat,
                                 )
                             }
                         }
@@ -234,6 +349,7 @@ class PersonalNotificationAnnouncer(
     private fun handleSmartAutoReplySilently(
         record: PersonalMessageRecord,
         silentMode: Boolean,
+        chatAlreadyOpen: Boolean = false,
     ) {
         activeJob?.cancel()
         activeJob = scope.launch(Dispatchers.Main) {
@@ -255,12 +371,17 @@ class PersonalNotificationAnnouncer(
                 if (!silentMode) {
                     onGlowChanged(true, 0.14f)
                 }
-                val drafted = brainClient.draftPersonalMessageReply(
-                    appLabel = record.appLabel,
-                    senderName = record.senderName,
-                    incomingMessage = record.messageText,
-                    conversationContext = recentCtx,
-                )
+                val drafted = if (NotificationReplyHelper.isIdentityQuestion(record.messageText)) {
+                    NotificationReplyHelper.buildHumanIdentityReply(UserPrefs.getUserTitle(appContext))
+                } else {
+                    brainClient.draftPersonalMessageReply(
+                        appLabel = record.appLabel,
+                        senderName = record.senderName,
+                        incomingMessage = record.messageText,
+                        conversationContext = recentCtx,
+                        allowCallBackPromise = CallTimerPrefs.isAllowAiPromiseEnabled(appContext),
+                    )
+                }
                 if (!isActive) return@launch
 
                 val rawReply = if (!drafted.isNullOrBlank()) {
@@ -279,12 +400,16 @@ class PersonalNotificationAnnouncer(
                     return@launch
                 }
 
-                val sent = NotificationRadarService.sendAutoReply(
-                    notifKey = record.notifKey,
-                    packageName = record.packageName,
-                    senderName = targetLookupName,
-                    replyText = safeReply,
-                )
+                val sent = if (!chatAlreadyOpen) {
+                    NotificationRadarService.sendAutoReply(
+                        notifKey = record.notifKey,
+                        packageName = record.packageName,
+                        senderName = targetLookupName,
+                        replyText = safeReply,
+                    )
+                } else {
+                    false
+                }
 
                 if (sent) {
                     NotificationReplyHelper.recordSenderContext(
@@ -305,11 +430,66 @@ class PersonalNotificationAnnouncer(
                         finishFlow(keepGlow = false)
                     }
                 } else {
-                    // Never open any screen or popup during Smart Auto-Reply.
-                    taskMemoryStore.logChat(
-                        TaskMemoryStore.ROLE_ASSISTANT,
-                        "$appHindi पर $targetLookupName के लिए RemoteInput उपलब्ध नहीं था — ऑटो-रिप्लाई छोड़ा गया।",
+                    // Fallback when RemoteInput is unavailable OR chat was already opened to read a hidden message:
+                    // type directly into EditText, pace 950ms, retry Send once, and verify input cleared before confirming.
+                    val acc = DakshAccessibilityService.instance
+                    val openedChat = chatAlreadyOpen || (
+                        acc != null && NotificationRadarService.openNotificationContentIntent(
+                            notifKey = record.notifKey,
+                            packageName = record.packageName,
+                            senderName = targetLookupName,
+                        )
                     )
+                    if (openedChat) {
+                        var verifiedSentInApp = false
+                        if (!chatAlreadyOpen) {
+                            delay(1050L)
+                        }
+                        for (attempt in 0 until 4) {
+                            val liveAcc = DakshAccessibilityService.instance ?: break
+                            val typedAndSubmitted = liveAcc.typeAndSendInFocusedChatBox(safeReply)
+                            if (typedAndSubmitted) {
+                                delay(950L)
+                                var cleared = DakshAccessibilityService.instance?.isChatInputCleared(safeReply) == true
+                                if (!cleared) {
+                                    // Retry clicking Send once with clickable parent/icon-only fallback
+                                    DakshAccessibilityService.instance?.tryClickEnabledSendButton()
+                                    delay(950L)
+                                    cleared = DakshAccessibilityService.instance?.isChatInputCleared(safeReply) == true
+                                }
+                                verifiedSentInApp = cleared
+                                break
+                            }
+                            delay(650L)
+                        }
+                        if (verifiedSentInApp) {
+                            NotificationReplyHelper.recordSenderContext(
+                                packageName = record.packageName,
+                                senderOrGroup = targetLookupName,
+                                isIncoming = false,
+                                messageText = safeReply,
+                            )
+                            NotificationPrefs.recordAutoReplySent(appContext, record.packageName, targetLookupName)
+                            val confirmText = "$appHindi पर $targetLookupName को ऐप के अंदर से रिप्लाई भेज दिया।"
+                            taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, "$confirmText (\"$safeReply\")")
+                            onStatusReplyText?.invoke(confirmText)
+                            if (!silentMode && NotificationPrefs.isConfirmAfterAutoReplyEnabled(appContext)) {
+                                voiceEngine.speakFinal(confirmText) {
+                                    finishFlow(keepGlow = false)
+                                }
+                                return@launch
+                            }
+                        } else {
+                            val failText = "$appHindi पर $targetLookupName की चैट में रिप्लाई कन्फर्म नहीं हो पाया।"
+                            taskMemoryStore.logChat(TaskMemoryStore.ROLE_ASSISTANT, failText)
+                            onStatusReplyText?.invoke(failText)
+                        }
+                    } else {
+                        taskMemoryStore.logChat(
+                            TaskMemoryStore.ROLE_ASSISTANT,
+                            "$appHindi पर $targetLookupName के लिए RemoteInput उपलब्ध नहीं था — ऑटो-रिप्लाई छोड़ा गया।",
+                        )
+                    }
                     finishFlow(keepGlow = false)
                 }
             } catch (ce: CancellationException) {

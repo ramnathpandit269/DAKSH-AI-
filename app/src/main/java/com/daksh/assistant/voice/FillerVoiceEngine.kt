@@ -7,6 +7,7 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.MediaRecorder
+import android.media.audiofx.LoudnessEnhancer
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -135,6 +136,7 @@ class FillerVoiceEngine(context: Context) {
     // Optional Gemini Native Audio TTS playback state (falls back silently to local TTS on any failure/timeout)
     private val geminiPlayerLock = Any()
     private var geminiPlayer: MediaPlayer? = null
+    private var geminiEnhancer: LoudnessEnhancer? = null
     private var geminiActiveFile: File? = null
     private var geminiJob: Job? = null
     private var geminiStreamJob: Job? = null
@@ -1630,7 +1632,7 @@ class FillerVoiceEngine(context: Context) {
 
                 val mp = MediaPlayer()
                 val attrs = AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
 
@@ -1641,14 +1643,25 @@ class FillerVoiceEngine(context: Context) {
 
                 try {
                     mp.setAudioAttributes(attrs)
-                    @Suppress("DEPRECATION")
-                    mp.setAudioStreamType(AudioManager.STREAM_MUSIC)
+                    mp.setVolume(1.0f, 1.0f)
                     mp.setDataSource(audioFile.absolutePath)
                     mp.setOnPreparedListener { ready ->
                         if (isReleased.get() || seq != geminiSpeechSeq.get() || finished.get()) {
                             complete(false)
                             return@setOnPreparedListener
                         }
+                        if (voiceBoostEnabled.get()) {
+                            runCatching {
+                                val enhancer = LoudnessEnhancer(ready.audioSessionId)
+                                enhancer.setTargetGain(TTS_TARGET_GAIN_MB)
+                                enhancer.enabled = true
+                                synchronized(geminiPlayerLock) {
+                                    geminiEnhancer?.release()
+                                    geminiEnhancer = enhancer
+                                }
+                            }
+                        }
+                        runCatching { ready.setVolume(1.0f, 1.0f) }
                         setSpeakingActive(true)
                         startSpeechPulseWave()
                         runCatching { ready.start() }.onFailure {
@@ -1672,12 +1685,18 @@ class FillerVoiceEngine(context: Context) {
 
     private fun stopGeminiMediaPlayerOnly() {
         val toRelease: MediaPlayer?
+        val enhancerToRelease: LoudnessEnhancer?
         val fileToClean: File?
         synchronized(geminiPlayerLock) {
             toRelease = geminiPlayer
+            enhancerToRelease = geminiEnhancer
             fileToClean = geminiActiveFile
             geminiPlayer = null
+            geminiEnhancer = null
             geminiActiveFile = null
+        }
+        if (enhancerToRelease != null) {
+            runCatching { enhancerToRelease.release() }
         }
         if (toRelease != null) {
             runCatching {
@@ -2061,9 +2080,9 @@ class FillerVoiceEngine(context: Context) {
 
     enum class ActiveVoiceEngine(val label: String) {
         IDLE(""),
-        GEMINI_LIVE("Gemini Live"),
+        GEMINI_LIVE("Voice Engine Live"),
         ELEVENLABS("ElevenLabs"),
-        GEMINI_TTS("Gemini TTS"),
+        GEMINI_TTS("Voice Engine"),
         ANDROID_FALLBACK("Android Fallback"),
     }
 
@@ -2125,6 +2144,7 @@ class FillerVoiceEngine(context: Context) {
         private const val MAX_TTS_CHUNK_CHARS = 3400
         private const val GEMINI_TTS_CHUNK_MAX_CHARS = 900
         private const val GEMINI_TTS_TIMEOUT_GUARD_MS = 9800L
+        private const val TTS_TARGET_GAIN_MB = 550
         private const val CHUNK_WATCHDOG_MAX_MS = 30000L
         private const val STREAM_TOTAL_FALLBACK_MAX_MS = 300000L
         private const val CODE_BLOCK_SPOKEN_NOTICE = " बाकी कोड चैट पेज पर लिखा है। "

@@ -194,31 +194,39 @@ object PersonaRegistry {
             else -> "दक्ष तैयार है, $userTitle। बोलिए क्या मदद करूँ?"
         }
 
+    fun creatorIdentityReply(persona: PersonaConfig = getActivePersona()): String =
+        "मेरा नाम ${persona.hindiName} है, मुझे अक्षय कुमार ने बनाया है और मैं आपका पर्सनल AI साथी (companion) हूँ।"
+
     fun matchVoicePersonaSwitch(rawInput: String): PersonaConfig? {
         val cleaned = rawInput.trim()
             .lowercase()
             .replace(Regex("""[।,.!?]+$"""), "")
             .trim()
-        if (cleaned.length < 3 || cleaned.length > 64) return null
+        if (cleaned.length < 3 || cleaned.length > 72) return null
 
         val hasActionCue = Regex(
-            """(?:को\s*बुलाओ|को\s*भेजो|को\s*लाओ|एक्टिवेट|एक्टिव|चालू|मोड|बदलो|स्विच|ko\s*bulao|ko\s*bhejo|ko\s*lao|activate|switch|change|mode|call|summon|bring|on\s*karo|chalu\s*karo|active\s*karo)""",
+            """(?:को\s*बुलाओ|को\s*भेजो|को\s*लाओ|एक्टिवेट|एक्टिव|चालू|मोड|बदलो|स्विच|ai\s*को|एआई\s*को|ko\s*bulao|ko\s*bhejo|ko\s*lao|activate|switch|change|mode|call|summon|bring|on\s*karo|chalu\s*karo|active\s*karo)""",
             RegexOption.IGNORE_CASE,
         ).containsMatchIn(cleaned)
 
         val exactOnly = setOf(
             "daksh", "दक्ष", "jarvis", "जार्विस",
-            "maya", "माया",
-            "nabo", "नबो", "नाबो", "nova", "नोवा",
-            "friday", "फ्राइडे", "फ्रायडे",
-            "ultron", "अल्ट्रॉन", "अल्ट्रोन",
-            "rudra", "रुद्र", "रुद्रा",
-            "venom", "वेनम", "वीनम",
+            "maya", "माया", "maya ai", "माया ai", "माया एआई",
+            "nabo", "नबो", "नाबो", "nova", "नोवा", "nabo ai", "नाबो ai", "नाबो एआई",
+            "friday", "फ्राइडे", "फ्रायडे", "friday ai", "फ्राइडे ai", "फ्राइडे एआई",
+            "ultron", "अल्ट्रॉन", "अल्ट्रोन", "ultron ai", "अल्ट्रॉन ai", "अल्ट्रोन एआई",
+            "rudra", "रुद्र", "रुद्रा", "rudra ai", "रुद्र ai", "रुद्र एआई",
+            "venom", "वेनम", "वीनम", "venom ai", "वेनम ai", "वेनम एआई",
         )
         if (!hasActionCue && cleaned !in exactOnly) return null
 
         // Avoid hijacking normal questions like "माया का मतलब क्या है" or "वेनम मूवी चलाओ"
         if (Regex("""(?:मतलब|मूवी|movie|song|गाना|वीडियो|video|कौन\s*है|क्या\s*है|कैसे|history|story|कहानी)""", RegexOption.IGNORE_CASE).containsMatchIn(cleaned)) {
+            return null
+        }
+
+        // Avoid hijacking explicit app DM commands like "Instagram पर माया को मैसेज करो"
+        if (Regex("""(?:मैसेज|मेसेज|message|msg|व्हाट्सएप|whatsapp|इंस्टाग्राम|instagram|टेलीग्राम|telegram)""", RegexOption.IGNORE_CASE).containsMatchIn(cleaned)) {
             return null
         }
 
