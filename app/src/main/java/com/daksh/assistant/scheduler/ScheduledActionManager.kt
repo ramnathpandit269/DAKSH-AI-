@@ -74,6 +74,7 @@ object ScheduledActionManager {
     const val ACTION_DISMISS_SCHEDULED = "com.daksh.assistant.ACTION_DISMISS_SCHEDULED"
     const val EXTRA_ACTION_ID = "scheduled_action_id"
     const val EXTRA_TASK_LOCK_ID = "scheduled_task_lock_id"
+    const val EXTRA_AUTO_CONFIRM = "scheduled_auto_confirm"
     const val MAX_RETRIES = 3
 
     private const val YOUTUBE_PACKAGE = "com.google.android.youtube"
@@ -111,7 +112,12 @@ object ScheduledActionManager {
     )
 
     private val RELATIVE_TIME_REGEX = Regex(
-        "(\\d+)\\s*(मिनट|मिनटों|minute|minutes|min|घंटे|घंटा|घण्टे|hour|hours|hr|hrs)\\s*(?:के\\s*बाद|बाद|में|later|from\\s*now)",
+        "(\\d+)\\s*(सेकंड|सेकंडों|सेकण्ड|सेकेंड|second|seconds|sec|secs|मिनट|मिनटों|minute|minutes|min|mins|घंटे|घंटा|घण्टे|hour|hours|hr|hrs)\\s*(?:के\\s*बाद|बाद|में|later|from\\s*now)?",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val RELATIVE_TIME_WITH_SUFFIX_GUARD_REGEX = Regex(
+        "(\\d+)\\s*(सेकंड|सेकंडों|सेकण्ड|सेकेंड|second|seconds|sec|secs|मिनट|मिनटों|minute|minutes|min|mins|घंटे|घंटा|घण्टे|hour|hours|hr|hrs)\\s*(?:के\\s*बाद|बाद|में|later|from\\s*now)",
         RegexOption.IGNORE_CASE,
     )
 
@@ -135,7 +141,12 @@ object ScheduledActionManager {
         "अठारह" to "18",
         "उन्नीस" to "19",
         "पच्चीस" to "25",
+        "पैंतीस" to "35",
         "पैंतालीस" to "45",
+        "चालीस" to "40",
+        "पचास" to "50",
+        "साठ" to "60",
+        "नब्बे" to "90",
         "तीस" to "30",
         "बीस" to "20",
         "सोलह" to "16",
@@ -153,8 +164,14 @@ object ScheduledActionManager {
         "एक" to "1",
         "दो" to "2",
         "fifteen" to "15",
+        "twenty five" to "25",
+        "thirty five" to "35",
+        "forty five" to "45",
         "thirty" to "30",
         "twenty" to "20",
+        "forty" to "40",
+        "fifty" to "50",
+        "sixty" to "60",
         "twelve" to "12",
         "eleven" to "11",
         "three" to "3",
@@ -167,6 +184,10 @@ object ScheduledActionManager {
         "ten" to "10",
         "two" to "2",
         "one" to "1",
+        "pachas" to "50",
+        "chalis" to "40",
+        "tees" to "30",
+        "bees" to "20",
         "paanch" to "5",
         "panch" to "5",
         "pandrah" to "15",
@@ -186,8 +207,13 @@ object ScheduledActionManager {
         RegexOption.IGNORE_CASE,
     )
 
+    private val HALF_MINUTE_REGEX = Regex(
+        "(?:आधे|आधा|half\\s*(?:a)?)\\s*(?:मिनट|minute)",
+        RegexOption.IGNORE_CASE,
+    )
+
     private val TIME_WORD_BEFORE_UNIT_REGEX = Regex(
-        """(?<![\p{L}\p{M}0-9])(${HINDI_TIME_WORD_MAP.joinToString("|") { Regex.escape(it.first) }})\s+(?=(?:मिनट|मिनटों|minute|minutes|min|घंटे|घंटा|घण्टे|hour|hours|hr|hrs|बजे|baje)(?![\p{L}\p{M}]))""",
+        """(?<![\p{L}\p{M}0-9])(${HINDI_TIME_WORD_MAP.joinToString("|") { Regex.escape(it.first) }})\s+(?=(?:सेकंड|सेकंडों|सेकण्ड|सेकेंड|second|seconds|sec|secs|मिनट|मिनटों|minute|minutes|min|mins|घंटे|घंटा|घण्टे|hour|hours|hr|hrs|बजे|baje)(?![\p{L}\p{M}]))""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -242,17 +268,21 @@ object ScheduledActionManager {
             return null
         }
 
-        val relativeMatch = RELATIVE_TIME_REGEX.find(normalized)
+        val relativeMatch = RELATIVE_TIME_WITH_SUFFIX_GUARD_REGEX.find(normalized)
+            ?: RELATIVE_TIME_REGEX.find(normalized).takeIf {
+                // Allow omitted "बाद/में" only if user wrote clear scheduling phrasing like "50 सेकंड में/बाद ..."
+                it != null && Regex("(?:बाद|में|later|in\\s+\\d+|after\\s+\\d+)", RegexOption.IGNORE_CASE).containsMatchIn(lowerWhole)
+            }
         val triggerAtMillis: Long
         val body: String
 
         if (relativeMatch != null) {
-            val amount = relativeMatch.groupValues[1].toLongOrNull()?.coerceIn(1L, 1440L) ?: return null
+            val rawAmount = relativeMatch.groupValues[1].toLongOrNull() ?: return null
             val unit = relativeMatch.groupValues[2].lowercase()
-            val multiplier = if (unit.contains("घं") || unit.contains("घण") || unit.startsWith("h")) {
-                3_600_000L
-            } else {
-                60_000L
+            val (multiplier, amount) = when {
+                unit.contains("सेक") || unit.startsWith("sec") -> 1_000L to rawAmount.coerceIn(2L, 86_400L)
+                unit.contains("घं") || unit.contains("घण") || unit.startsWith("h") -> 3_600_000L to rawAmount.coerceIn(1L, 24L)
+                else -> 60_000L to rawAmount.coerceIn(1L, 1440L)
             }
             triggerAtMillis = nowMs + (amount * multiplier)
             val before = normalized.substring(0, relativeMatch.range.first).trim()
@@ -333,6 +363,18 @@ object ScheduledActionManager {
                     type = ScheduledActionType.WHATSAPP_VIDEO_CALL,
                     target = contact,
                     displayLabel = "WhatsApp वीडियो कॉल: $contact",
+                    triggerAtMillis = triggerAtMillis,
+                    originalCommand = trimmedRaw,
+                    contactName = contact,
+                )
+            }
+
+            mentionsWhatsApp && mentionsCall -> {
+                val contact = extractContactFromVideoCall(cleanedBody).ifBlank { "संपर्क" }
+                ParsedScheduledCommand(
+                    type = ScheduledActionType.WHATSAPP_VOICE_CALL,
+                    target = contact,
+                    displayLabel = "WhatsApp वॉइस कॉल: $contact",
                     triggerAtMillis = triggerAtMillis,
                     originalCommand = trimmedRaw,
                     contactName = contact,
@@ -434,8 +476,16 @@ object ScheduledActionManager {
             }
             when {
                 byContactOrTarget.isNotEmpty() -> byContactOrTarget
-                wantCall -> pending.filter { it.type == ScheduledActionType.CALL_CONTACT || it.type == ScheduledActionType.WHATSAPP_VIDEO_CALL }
-                wantWa -> pending.filter { it.type == ScheduledActionType.WHATSAPP_MESSAGE_REMINDER || it.type == ScheduledActionType.WHATSAPP_VIDEO_CALL }
+                wantCall -> pending.filter {
+                    it.type == ScheduledActionType.CALL_CONTACT ||
+                        it.type == ScheduledActionType.WHATSAPP_VIDEO_CALL ||
+                        it.type == ScheduledActionType.WHATSAPP_VOICE_CALL
+                }
+                wantWa -> pending.filter {
+                    it.type == ScheduledActionType.WHATSAPP_MESSAGE_REMINDER ||
+                        it.type == ScheduledActionType.WHATSAPP_VIDEO_CALL ||
+                        it.type == ScheduledActionType.WHATSAPP_VOICE_CALL
+                }
                 wantYt -> pending.filter { it.type == ScheduledActionType.YOUTUBE_PLAY }
                 else -> pending
             }
@@ -477,7 +527,7 @@ object ScheduledActionManager {
                 " ",
             )
             .replace(
-                Regex("(?<![\\p{L}\\p{M}])(?:पर|पे|में|par|pe|on|in|वीडियो|video|कॉल|call)(?![\\p{L}\\p{M}])", RegexOption.IGNORE_CASE),
+                Regex("(?<![\\p{L}\\p{M}])(?:पर|पे|में|से|par|pe|on|in|se|वीडियो|वॉइस|ऑडियो|video|voice|audio|कॉल|call)(?![\\p{L}\\p{M}])", RegexOption.IGNORE_CASE),
                 " ",
             )
             .replace(Regex("\\s+"), " ")
@@ -566,7 +616,7 @@ object ScheduledActionManager {
         return raw
             .replace(
                 Regex(
-                    """(?<![\p{L}\p{M}])(?:हे\s+दक्ष|दक्ष|प्लीज|प्लीज़|कृपया|जरा|मेरे\s+लिए|को|कॉल|फ़ोन|फोन|लगा\s*देना|लगा\s*दो|लगाना|लगाओ|कर\s*देना|कर\s*दो|करना|करो|कर\s*दीजिए|मिला\s*दो|मिलाना|मिलाओ|एक|hey\s+daksh|daksh|please|for\s+me|call|dial|phone|ring|karo|kar\s*do|kar\s*dena|lagao|laga\s*do|ko)(?![\p{L}\p{M}])""",
+                    """(?<![\p{L}\p{M}])(?:हे\s+दक्ष|दक्ष|माया|फ्राइडे|अल्ट्रॉन|रुद्र|वेनम|नाबो|प्लीज|प्लीज़|कृपया|जरा|मेरे\s+लिए|को|से|के\s*बाद|बाद|में|सेकंड|सेकंडों|सेकण्ड|सेकेंड|मिनट|मिनटों|घंटे|घंटा|second|seconds|sec|secs|minute|minutes|min|later|after|कॉल|फ़ोन|फोन|वीडियो|वॉइस|ऑडियो|व्हाट्सएप|व्हाट्सऐप|वाट्सएप|वॉट्सएप|whatsapp|लगा\s*देना|लगा\s*दो|लगाना|लगाओ|कर\s*देना|कर\s*दो|करना|करो|कर\s*दीजिए|मिला\s*दो|मिलाना|मिलाओ|एक|hey\s+daksh|daksh|please|for\s+me|call|dial|phone|ring|video|voice|audio|karo|kar\s*do|kar\s*dena|lagao|laga\s*do|ko)(?![\p{L}\p{M}])""",
                     RegexOption.IGNORE_CASE,
                 ),
                 " ",
@@ -635,11 +685,17 @@ object ScheduledActionManager {
         val needsPerm = !exactUsed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
         setExactAlarmNeeded(needsPerm)
 
-        val timeText = formatTimeHi(action.triggerAtMillis)
-        val reply = if (needsPerm) {
-            "ठीक है $safeTitle, ${action.displayLabel} $timeText बजे के लिए शेड्यूल कर दिया है। बिल्कुल सटीक समय के लिए एक बार Exact Alarm अनुमति दें।"
+        val delayRemainingMs = (action.triggerAtMillis - System.currentTimeMillis()).coerceAtLeast(0L)
+        val timeText = if (delayRemainingMs in 1L..119_000L) {
+            val secs = ((delayRemainingMs + 500L) / 1000L).coerceAtLeast(1L)
+            "${secs} सेकंड बाद (${formatTimeWithSecondsHi(action.triggerAtMillis)} बजे)"
         } else {
-            "ठीक है $safeTitle, ${action.displayLabel} $timeText बजे के लिए शेड्यूल कर दिया है।"
+            "${formatTimeHi(action.triggerAtMillis)} बजे"
+        }
+        val reply = if (needsPerm) {
+            "ठीक है $safeTitle, ${action.displayLabel} $timeText के लिए शेड्यूल कर दिया है। बिल्कुल सटीक समय के लिए एक बार Exact Alarm अनुमति दें।"
+        } else {
+            "ठीक है $safeTitle, ${action.displayLabel} $timeText के लिए शेड्यूल कर दिया है।"
         }
         return ScheduleResult(action, exactUsed, needsPerm, reply)
     }
@@ -647,7 +703,7 @@ object ScheduledActionManager {
     fun registerAlarm(context: Context, action: ScheduledAction): Boolean {
         val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return false
         val pi = buildFirePendingIntent(context, action.id)
-        val triggerAt = action.triggerAtMillis.coerceAtLeast(System.currentTimeMillis() + 5_000L)
+        val triggerAt = action.triggerAtMillis.coerceAtLeast(System.currentTimeMillis() + 2_000L)
 
         if (canScheduleExact(context)) {
             return try {
@@ -822,7 +878,8 @@ object ScheduledActionManager {
                 }
             }
 
-            ScheduledActionType.WHATSAPP_VIDEO_CALL -> {
+            ScheduledActionType.WHATSAPP_VIDEO_CALL,
+            ScheduledActionType.WHATSAPP_VOICE_CALL -> {
                 val waPkg = findInstalledWhatsAppPackage(pm)
                 val phoneResolution = resolvePhoneForContact(context, contactQuery)
                 val waDigits = phoneResolution.phone?.let { normalizeIndianWhatsAppDigits(it) }.orEmpty()
@@ -868,6 +925,8 @@ object ScheduledActionManager {
                 "आप सुन रहे हैं क्या? आपने $contact को कॉल करने के लिए कहा था, समय हो गया है। क्या मैं अभी कर दूँ? हाँ या ना में बताएं।"
             ScheduledActionType.WHATSAPP_VIDEO_CALL ->
                 "आप सुन रहे हैं क्या? आपने $contact को WhatsApp वीडियो कॉल करने के लिए कहा था, समय हो गया है। क्या मैं अभी कर दूँ? हाँ या ना में बताएं।"
+            ScheduledActionType.WHATSAPP_VOICE_CALL ->
+                "आप सुन रहे हैं क्या? आपने $contact को WhatsApp वॉइस कॉल करने के लिए कहा था, समय हो गया है। क्या मैं अभी कर दूँ? हाँ या ना में बताएं।"
             ScheduledActionType.WHATSAPP_MESSAGE_REMINDER ->
                 "आप सुन रहे हैं क्या? आपने $contact को WhatsApp मैसेज भेजने के लिए कहा था, समय हो गया है। क्या मैं अभी कर दूँ? हाँ या ना में बताएं।"
             ScheduledActionType.YOUTUBE_PLAY ->
@@ -935,7 +994,9 @@ object ScheduledActionManager {
                 }
             }
 
-            ScheduledActionType.WHATSAPP_VIDEO_CALL -> {
+            ScheduledActionType.WHATSAPP_VIDEO_CALL,
+            ScheduledActionType.WHATSAPP_VOICE_CALL -> {
+                val isVideoCall = action.type == ScheduledActionType.WHATSAPP_VIDEO_CALL
                 val waResult = IntentActionRouter.openWhatsAppChatDirect(appCtx, contact)
                 if (!waResult.opened) {
                     ScheduledActionStore.markStatus(appCtx, action.id, ScheduledActionStore.STATUS_CANCELLED)
@@ -948,30 +1009,45 @@ object ScheduledActionManager {
                         "कॉन्टैक्ट्स में \"$contact\" का नंबर नहीं मिला। WhatsApp खोल दिया है, वहाँ से चुन लें।",
                     )
                 }
-                // Try tapping Video Call button directly via AccessibilityService (maxRetries = 3, zero API calls)
-                var clickedVideo = false
-                for (attempt in 1..MAX_RETRIES) {
+                // Wait for WhatsApp chat screen to open, refresh live node snapshot, and click exact Call icon
+                var clickedCallIcon = false
+                for (attempt in 1..6) {
                     if (DakshTaskLoop.isTaskCancelled) {
                         ScheduledActionStore.markStatus(appCtx, action.id, ScheduledActionStore.STATUS_CANCELLED)
-                        return ExecutionOutcome(false, "वीडियो कॉल रद्द कर दी गई।")
+                        return ExecutionOutcome(false, "कॉल रद्द कर दी गई।")
                     }
-                    delay(900L)
+                    delay(if (attempt == 1) 700L else 450L)
                     val svc = DakshAccessibilityService.instance
-                    if (svc != null) {
-                        val btnIdx = svc.findActionCallButton(isVideo = true)
+                    if (svc != null && svc.isWhatsAppOpen()) {
+                        svc.extractStructuredSnapshot()
+                        val btnIdx = svc.findActionCallButton(isVideo = isVideoCall)
                         if (btnIdx != null) {
-                            clickedVideo = svc.clickNodeSafe(btnIdx) == DakshAccessibilityService.RESULT_CLICKED
-                            if (clickedVideo) break
+                            clickedCallIcon = svc.clickNodeSafe(btnIdx) == DakshAccessibilityService.RESULT_CLICKED
+                        }
+                        if (!clickedCallIcon) {
+                            val labels = if (isVideoCall) {
+                                listOf("Video call", "वीडियो कॉल")
+                            } else {
+                                listOf("Voice call", "Audio call", "वॉइस कॉल")
+                            }
+                            clickedCallIcon = labels.any { lbl ->
+                                svc.clickTargetByTextOrDescription(lbl) == DakshAccessibilityService.RESULT_CLICKED
+                            }
+                        }
+                        if (clickedCallIcon || svc.isInActiveCallScreen()) {
+                            clickedCallIcon = true
+                            break
                         }
                     }
                 }
                 ScheduledActionStore.markStatus(appCtx, action.id, ScheduledActionStore.STATUS_COMPLETED)
-                if (clickedVideo) {
-                    ExecutionOutcome(true, "${waResult.displayName} को WhatsApp वीडियो कॉल लगा रहा हूँ।")
+                val kindLabel = if (isVideoCall) "वीडियो कॉल" else "वॉइस कॉल"
+                if (clickedCallIcon) {
+                    ExecutionOutcome(true, "${waResult.displayName} को WhatsApp $kindLabel लगा रहा हूँ।")
                 } else {
                     ExecutionOutcome(
                         true,
-                        "WhatsApp पर ${waResult.displayName} की चैट खुल गई है। वीडियो कॉल बटन दबा दें या Accessibility चालू रखें।",
+                        "WhatsApp पर ${waResult.displayName} की चैट खुल गई है। ऊपर $kindLabel बटन दबा दें या Accessibility चालू रखें।",
                     )
                 }
             }
@@ -1097,9 +1173,14 @@ object ScheduledActionManager {
         return SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date(millis))
     }
 
+    fun formatTimeWithSecondsHi(millis: Long): String {
+        return SimpleDateFormat("hh:mm:ss a", Locale.getDefault()).format(Date(millis))
+    }
+
     private fun normalizeTimeWordsAndDigits(input: String): String {
         var text = normalizeDevanagariDigits(input)
         text = HALF_HOUR_REGEX.replace(text, "30 मिनट")
+        text = HALF_MINUTE_REGEX.replace(text, "30 सेकंड")
         text = TIME_WORD_BEFORE_UNIT_REGEX.replace(text) { m ->
             val key = m.groupValues[1].lowercase()
             val num = HINDI_TIME_WORD_MAP.firstOrNull { it.first.equals(key, ignoreCase = true) }?.second ?: key

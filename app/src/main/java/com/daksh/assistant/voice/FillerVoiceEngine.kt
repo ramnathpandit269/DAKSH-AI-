@@ -1022,8 +1022,8 @@ class FillerVoiceEngine(context: Context) {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, LOCALE_HINDI_TAG)
                     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, MAX_STT_RESULTS)
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 850L)
                 }
 
                 setListeningActive(true)
@@ -2129,8 +2129,8 @@ class FillerVoiceEngine(context: Context) {
         private const val LOCALE_HINDI_TAG = "hi-IN"
         private const val MAX_STT_RESULTS = 5
         private const val FILLER_DELAY_MS = 1200L
-        private const val SILENCE_RETRY_DELAY_MS = 220L
-        private const val BUSY_RETRY_DELAY_MS = 320L
+        private const val SILENCE_RETRY_DELAY_MS = 150L
+        private const val BUSY_RETRY_DELAY_MS = 220L
 
         private const val UTTERANCE_FILLER = "daksh_filler"
         private const val UTTERANCE_RETRY_FILLER = "daksh_retry_filler"

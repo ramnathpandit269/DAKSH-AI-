@@ -202,26 +202,26 @@ object PersonaRegistry {
             .lowercase()
             .replace(Regex("""[।,.!?]+$"""), "")
             .trim()
-        if (cleaned.length < 3 || cleaned.length > 72) return null
+        if (cleaned.length < 3 || cleaned.length > 120) return null
 
         val hasActionCue = Regex(
-            """(?:को\s*बुलाओ|को\s*भेजो|को\s*लाओ|एक्टिवेट|एक्टिव|चालू|मोड|बदलो|स्विच|ai\s*को|एआई\s*को|ko\s*bulao|ko\s*bhejo|ko\s*lao|activate|switch|change|mode|call|summon|bring|on\s*karo|chalu\s*karo|active\s*karo)""",
+            """(?:से\s*बात|बात\s*करा|बात\s*कर|को\s*लगा|को\s*बुला|को\s*भेज|को\s*ला|कनेक्ट|आ\s*जा|बुलाओ|भेजो|लाओ|बदलो|स्विच|एक्टिवेट|एक्टिव|चालू|मोड|ai\s*को|एआई\s*को|ko\s*bulao|ko\s*bhejo|ko\s*lao|baat\s*kara|baat\s*karni|talk\s+to|speak\s+to|connect\s+(?:with|to)?|activate|switch|change|mode|summon|bring|on\s*karo|chalu\s*karo|active\s*karo|\bcall\s+(?:maya|friday|ultron|rudra|venom|nabo|nova|jarvis|daksh)\b)""",
             RegexOption.IGNORE_CASE,
         ).containsMatchIn(cleaned)
 
         val exactOnly = setOf(
             "daksh", "दक्ष", "jarvis", "जार्विस",
-            "maya", "माया", "maya ai", "माया ai", "माया एआई",
-            "nabo", "नबो", "नाबो", "nova", "नोवा", "nabo ai", "नाबो ai", "नाबो एआई",
-            "friday", "फ्राइडे", "फ्रायडे", "friday ai", "फ्राइडे ai", "फ्राइडे एआई",
+            "maya", "माया", "मैया", "maya ai", "माया ai", "माया एआई", "माया जी",
+            "nabo", "नबो", "नाबो", "नवो", "nova", "नोवा", "nabo ai", "नाबो ai", "नाबो एआई",
+            "friday", "फ्राइडे", "फ्राईडे", "फ्रायडे", "फ्राई डे", "friday ai", "फ्राइडे ai", "फ्राइडे एआई", "फ्राइडे जी",
             "ultron", "अल्ट्रॉन", "अल्ट्रोन", "ultron ai", "अल्ट्रॉन ai", "अल्ट्रोन एआई",
             "rudra", "रुद्र", "रुद्रा", "rudra ai", "रुद्र ai", "रुद्र एआई",
-            "venom", "वेनम", "वीनम", "venom ai", "वेनम ai", "वेनम एआई",
+            "venom", "वेनम", "वेनोम", "वीनम", "venom ai", "वेनम ai", "वेनम एआई",
         )
         if (!hasActionCue && cleaned !in exactOnly) return null
 
         // Avoid hijacking normal questions like "माया का मतलब क्या है" or "वेनम मूवी चलाओ"
-        if (Regex("""(?:मतलब|मूवी|movie|song|गाना|वीडियो|video|कौन\s*है|क्या\s*है|कैसे|history|story|कहानी)""", RegexOption.IGNORE_CASE).containsMatchIn(cleaned)) {
+        if (Regex("""(?:मतलब|मूवी|movie|song|गाना|वीडियो|video|कौन\s*है|क्या\s*है|history|story|कहानी)""", RegexOption.IGNORE_CASE).containsMatchIn(cleaned)) {
             return null
         }
 
@@ -231,12 +231,12 @@ object PersonaRegistry {
         }
 
         val targetId = when {
-            Regex("""(?:माया|\bmaya\b)""").containsMatchIn(cleaned) -> "maya"
-            Regex("""(?:नबो|नाबो|नोवा|\bnabo\b|\bnova\b)""").containsMatchIn(cleaned) -> "nova"
-            Regex("""(?:फ्राइडे|फ्रायडे|\bfriday\b)""").containsMatchIn(cleaned) -> "friday"
+            Regex("""(?:माया|मैया|\bmaya\b)""").containsMatchIn(cleaned) -> "maya"
+            Regex("""(?:नबो|नाबो|नवो|नोवा|\bnabo\b|\bnova\b)""").containsMatchIn(cleaned) -> "nova"
+            Regex("""(?:फ्राइडे|फ्राई\s*डे|फ्राय\s*डे|\bfriday\b)""").containsMatchIn(cleaned) -> "friday"
             Regex("""(?:अल्ट्रॉन|अल्ट्रोन|\bultron\b)""").containsMatchIn(cleaned) -> "ultron"
             Regex("""(?:रुद्र|रुद्रा|\brudra\b)""").containsMatchIn(cleaned) -> "rudra"
-            Regex("""(?:वेनम|वीनम|\bvenom\b)""").containsMatchIn(cleaned) -> "venom"
+            Regex("""(?:वेनम|वेनोम|वीनम|\bvenom\b)""").containsMatchIn(cleaned) -> "venom"
             Regex("""(?:जार्विस|\bjarvis\b)""").containsMatchIn(cleaned) -> "jarvis"
             Regex("""(?:दक्ष|\bdaksh\b)""").containsMatchIn(cleaned) -> "daksh"
             else -> null

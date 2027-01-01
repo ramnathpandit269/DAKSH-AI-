@@ -17,9 +17,9 @@ object ScreenHelper {
     const val DEFAULT_MAX_REPEATS = 2
     const val DEFAULT_MAX_STEPS = 5
     const val DUPLICATE_ACTION_WINDOW_MS = 3_000L
-    const val SCREEN_CHANGE_MAX_WAIT_MS = 1_150L
-    const val SCREEN_CHANGE_POLL_MS = 190L
-    const val POST_ACTION_VERIFY_WAIT_MS = 950L
+    const val SCREEN_CHANGE_MAX_WAIT_MS = 850L
+    const val SCREEN_CHANGE_POLL_MS = 120L
+    const val POST_ACTION_VERIFY_WAIT_MS = 600L
     const val LOOP_STOP_MESSAGE_HI = "स्क्रीन आगे नहीं बढ़ रही है, टास्क रोक दिया गया है।"
 
     fun isLauncherPackage(packageName: String): Boolean {

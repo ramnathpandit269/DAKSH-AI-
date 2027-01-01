@@ -993,7 +993,7 @@ class DakshTaskLoop(
             val cleanedInline = QueryCleaner.clean(inlineQuery).ifBlank { inlineQuery }
             val preSearchFg = initialService.getForegroundPackage()
             val preSearchSnap = initialService.extractStructuredSnapshot()
-            emitLiveStage("SEARCH", "सर्च कर रहा हूँ...", "सर्च कर रहा हूँ")
+            emitLiveStage("SEARCH", "सर्च कर रहा हूँ...", null)
             val searchOk = performInAppSearchAwait(initialService, cleanedInline)
             if (searchOk) {
                 emitLiveStage("WAIT_LOAD", "सर्च खुल रहा है...", null)
@@ -1290,6 +1290,74 @@ class DakshTaskLoop(
                     state.nextTimelineStep += 1
                     delay(400L)
                     return StepExecResult.ContinueLoop
+                }
+                val liveCheckSvc = DakshAccessibilityService.instance
+                if (liveCheckSvc != null) {
+                    val goalLower = state.goal.lowercase()
+                    val wantsFollow = (goalLower.contains("follow") || goalLower.contains("फॉलो") ||
+                        goalLower.contains("subscribe") || goalLower.contains("सब्सक्राइब")) &&
+                        !goalLower.contains("unfollow") && !goalLower.contains("अनफॉलो")
+                    if (wantsFollow) {
+                        liveCheckSvc.extractStructuredSnapshot()
+                        val alreadyFollowing = liveCheckSvc.hasExactVisibleLabel(
+                            "Following", "Requested", "Subscribed", "फॉलो कर रहे हैं", "सदस्यता ली",
+                        )
+                        val pendingFollowVisible = liveCheckSvc.hasExactVisibleLabel(
+                            "Follow", "फ़ॉलो करें", "Subscribe", "सदस्यता लें",
+                        )
+                        if (!alreadyFollowing && pendingFollowVisible) {
+                            val clickedFollow = liveCheckSvc.clickExactButtonLabel(
+                                "Follow", "फ़ॉलो करें", "Subscribe", "सदस्यता लें",
+                            )
+                            if (clickedFollow) {
+                                delay(600L)
+                                state.verifiedProgressCount += 1
+                                state.lastClickOrTypeFailed = false
+                                consecutiveNoChangeCount = 0
+                                state.history.add("DONE_GUARD_CLICK_FOLLOW -> VERIFIED")
+                            } else {
+                                state.lastErrorNote = "Follow/Subscribe button is still visible on screen; click it before DONE."
+                                state.nextTimelineStep += 1
+                                delay(250L)
+                                return StepExecResult.ContinueLoop
+                            }
+                        }
+                    }
+
+                    val wantsSendOrComment = goalLower.contains("send") || goalLower.contains("भेज") ||
+                        goalLower.contains("comment") || goalLower.contains("कमेंट") ||
+                        goalLower.contains("reply") || goalLower.contains("रिप्लाई") ||
+                        goalLower.contains("post") || goalLower.contains("पोस्ट") ||
+                        goalLower.contains("message") || goalLower.contains("मैसेज")
+                    if (wantsSendOrComment && liveCheckSvc.hasNonEmptyEditableInput()) {
+                        val isWa = liveCheckSvc.isWhatsAppOpen()
+                        val clickedSend = if (isWa) {
+                            liveCheckSvc.clickWhatsAppSendButton()
+                        } else {
+                            liveCheckSvc.tryClickEnabledSendButton() ||
+                                liveCheckSvc.clickExactButtonLabel("Send", "Post", "Reply", "भेजें", "पोस्ट करें")
+                        }
+                        if (clickedSend) {
+                            delay(600L)
+                            if (!liveCheckSvc.hasNonEmptyEditableInput()) {
+                                state.verifiedProgressCount += 1
+                                state.lastClickOrTypeFailed = false
+                                consecutiveNoChangeCount = 0
+                                state.history.add("DONE_GUARD_CLICK_SEND -> VERIFIED")
+                            } else {
+                                state.lastErrorNote = "Draft text is still inside input box; tap Send before DONE."
+                                state.nextTimelineStep += 1
+                                delay(250L)
+                                return StepExecResult.ContinueLoop
+                            }
+                        } else if (state.consecutiveFailures < MAX_SAME_ACTION_FAILURES) {
+                            state.consecutiveFailures += 1
+                            state.lastErrorNote = "Typed text is still unsent in input box; click Send/Post button before DONE."
+                            state.nextTimelineStep += 1
+                            delay(250L)
+                            return StepExecResult.ContinueLoop
+                        }
+                    }
                 }
                 val liveFgNow = DakshAccessibilityService.instance?.getForegroundPackage().orEmpty().ifBlank { state.currentFgPkg }
                 val hasVerifiedProgress = state.verifiedProgressCount > 0 ||
@@ -1801,7 +1869,7 @@ class DakshTaskLoop(
             if (reportToAgentTimeline) {
                 AgentTimelineStore.upsertStep(openStepNo, AgentStepStatus.RUNNING, "Flash-3.5", preNarration)
             }
-            emitLiveStage("OPEN_CHROME", "Chrome खोल रहा हूँ...", "Chrome खोल रहा हूँ")
+            emitLiveStage("OPEN_CHROME", "Chrome खोल रहा हूँ...", null)
             val launchMsg = IntentActionRouter.execute(
                 context = appContext,
                 action = DakshAction(
@@ -1879,7 +1947,7 @@ class DakshTaskLoop(
                 AgentTimelineStore.upsertStep(openStepNo, AgentStepStatus.RUNNING, "Flash-3.5", preNarration)
             }
             val launchPill = if (displayApp.isNotBlank()) "$displayApp खोल रहा हूँ..." else "ऐप खोल रहा हूँ..."
-            emitLiveStage("OPEN_APP", launchPill, "ऐप खोल रहा हूँ")
+            emitLiveStage("OPEN_APP", launchPill, null)
             val normalizedInitApp = initialTargetApp.trim()
             val isExplicitPlayStoreTarget = normalizedInitApp.equals("play store", ignoreCase = true) ||
                 normalizedInitApp.equals("playstore", ignoreCase = true) ||
@@ -2482,9 +2550,9 @@ class DakshTaskLoop(
         }
         val shouldSubmit = isSearchBox || looksLikeSearchIntent(activeGoal, decision.say)
         if (shouldSubmit) {
-            emitLiveStage("SEARCH", "सर्च कर रहा हूँ...", "सर्च कर रहा हूँ")
+            emitLiveStage("SEARCH", "सर्च कर रहा हूँ...", null)
         } else {
-            emitLiveStage("FORM", "फ़ॉर्म भर रहा हूँ...", "फ़ॉर्म भर रहा हूँ")
+            emitLiveStage("FORM", "फ़ॉर्म भर रहा हूँ...", null)
         }
         val textToType = if (shouldSubmit) {
             val isYouTubeFg = service.getForegroundPackage().contains("youtube", ignoreCase = true)
@@ -2594,7 +2662,7 @@ class DakshTaskLoop(
         return if (pastedOk) {
             val sayPaste = decision.say.ifBlank { "$title, कॉपी किया हुआ प्रॉम्प्ट पेस्ट कर दिया।" }
             postHud(onHudUpdate, sayPaste)
-            emitLiveStage("FORM", "फ़ॉर्म भर रहा हूँ...", "फ़ॉर्म भर रहा हूँ")
+            emitLiveStage("FORM", "फ़ॉर्म भर रहा हूँ...", null)
             history.add("PASTE_CLIPBOARD[$resolvedIdx] -> OK")
             updateMemory(taskId, step, formatWithModelTag(sayPaste, stepBadge), TaskMemoryStore.STATUS_ACTING)
             ClipboardPasteOutcome.SUCCESS
@@ -2899,7 +2967,7 @@ class DakshTaskLoop(
         val isBack = decision.action == ACTION_BACK
         val dir = if (decision.target.contains("up", ignoreCase = true) || decision.target.contains("ऊपर")) "UP" else "DOWN"
         if (isBack) {
-            emitLiveStage("BACK", "पीछे जा रहा हूँ...", "पीछे जा रहा हूँ")
+            emitLiveStage("BACK", "पीछे जा रहा हूँ...", null)
         } else {
             emitLiveStage("SCROLL", if (dir == "UP") "ऊपर स्क्रॉल कर रहा हूँ..." else "नीचे स्क्रॉल कर रहा हूँ...", null)
         }
@@ -2934,7 +3002,7 @@ class DakshTaskLoop(
             switchDisplay.isNotBlank() -> "$switchDisplay खोल रहा हूँ..."
             else -> "ऐप खोल रहा हूँ..."
         }
-        emitLiveStage("OPEN_APP", openPill, if (appToOpen.equals("chrome", ignoreCase = true)) "Chrome खोल रहा हूँ" else "ऐप खोल रहा हूँ")
+        emitLiveStage("OPEN_APP", openPill, null)
         val launchResult = IntentActionRouter.launchAppOrPlayStore(appContext, appToOpen)
         if (launchResult.blockedSensitive) {
             val resumed = triggerBlockedSensitive(
@@ -3222,7 +3290,7 @@ class DakshTaskLoop(
                 afterSig = beforeSig,
             )
         }
-        // Observe -> Act -> Wait 950-1150ms -> Re-read package + Accessibility nodes
+        // Observe -> Act -> Wait 600ms -> Re-read package + Accessibility nodes
         delay(ScreenHelper.POST_ACTION_VERIFY_WAIT_MS)
         var afterPkg = liveService.getForegroundPackage()
         var afterSnap = liveService.extractStructuredSnapshot()
@@ -3231,19 +3299,11 @@ class DakshTaskLoop(
         } else {
             ScreenHelper.computeScreenHash(afterPkg, liveService.dumpScreenElements())
         }
-        if (actionSucceeded && afterSig == beforeSig && afterPkg == beforePkg) {
-            val targetWaitMs = maxOf(maxWaitMs, ScreenHelper.SCREEN_CHANGE_MAX_WAIT_MS)
-            val remaining = (targetWaitMs - (System.currentTimeMillis() - startMs)).coerceIn(0L, 450L)
-            if (remaining >= SCREEN_POLL_INTERVAL_MS) {
-                afterSig = waitForScreenChange(liveService, beforeSig, remaining)
-                afterPkg = DakshAccessibilityService.instance?.getForegroundPackage().orEmpty().ifBlank { afterPkg }
-            }
-        }
-        // If ACTION_CLICK did not change the screen within ~1100ms, retry once via real touch gesture tap at center bounds
+        // If ACTION_CLICK did not change the screen within 600ms, immediately fire real dispatchGesture(x, y) tap
         if (decision.action == ACTION_CLICK && actionSucceeded && afterSig == beforeSig && afterPkg == beforePkg) {
             val gestureTapped = runCatching { liveService.tapLastClickedNodeBoundsCenter() }.getOrDefault(false)
             if (gestureTapped) {
-                delay(950L)
+                delay(450L)
                 val retrySvc = DakshAccessibilityService.instance
                 if (retrySvc != null) {
                     afterPkg = retrySvc.getForegroundPackage()
@@ -3254,6 +3314,13 @@ class DakshTaskLoop(
                         ScreenHelper.computeScreenHash(afterPkg, retrySvc.dumpScreenElements())
                     }
                 }
+            }
+        } else if (actionSucceeded && afterSig == beforeSig && afterPkg == beforePkg) {
+            val targetWaitMs = maxOf(maxWaitMs, ScreenHelper.SCREEN_CHANGE_MAX_WAIT_MS)
+            val remaining = (targetWaitMs - (System.currentTimeMillis() - startMs)).coerceIn(0L, 280L)
+            if (remaining >= SCREEN_POLL_INTERVAL_MS) {
+                afterSig = waitForScreenChange(liveService, beforeSig, remaining)
+                afterPkg = DakshAccessibilityService.instance?.getForegroundPackage().orEmpty().ifBlank { afterPkg }
             }
         }
         ActiveSessionContext.recordActionAttempt(
@@ -3601,11 +3668,11 @@ class DakshTaskLoop(
         private const val MAX_SAME_ACTION_FAILURES = 2
         private const val MAX_CONSECUTIVE_NO_CHANGE = 3
         private const val SCREEN_POLL_INTERVAL_MS = ScreenHelper.SCREEN_CHANGE_POLL_MS
-        private const val ADAPTIVE_CLICK_MAX_WAIT_MS = 700L
-        private const val ADAPTIVE_LAUNCH_MAX_WAIT_MS = 4000L
-        private const val MIN_API_SPACING_MS = 180L
-        private const val RETRY_WAIT_MS = 550L
-        private const val INITIAL_APP_SETTLE_MS = 300L
+        private const val ADAPTIVE_CLICK_MAX_WAIT_MS = 550L
+        private const val ADAPTIVE_LAUNCH_MAX_WAIT_MS = 3200L
+        private const val MIN_API_SPACING_MS = 100L
+        private const val RETRY_WAIT_MS = 350L
+        private const val INITIAL_APP_SETTLE_MS = 220L
         private const val CHROME_PAGE_LOAD_SETTLE_MS = 1000L
         private const val STEP_UI_SETTLE_MS = 100L
         private const val USER_INPUT_TIMEOUT_MS = 300_000L

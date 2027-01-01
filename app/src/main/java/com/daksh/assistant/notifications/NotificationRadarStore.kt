@@ -98,7 +98,7 @@ object NotificationRadarStore {
     }
 
     private val MESSAGE_CHECK_REGEX = Regex(
-        "(किसने\\s*(?:मैसेज|मेसेज|संदेश)|किसका\\s*(?:मैसेज|मेसेज|संदेश)|कोई\\s*नया\\s*(?:मैसेज|मेसेज|संदेश)|नए\\s*(?:मैसेज|मेसेज)|मैसेज\\s*(?:चेक|देख|पढ़|आया|आए|आये)|मेसेज\\s*(?:चेक|देख|आया)|अनपढ़े\\s*(?:मैसेज|मेसेज)|whatsapp\\s*(?:par|pe|पर)\\s*(?:kisne|kiska|koi|message|msg|मैसेज|मेसेज|नया)|who\\s+messaged|any\\s+new\\s+message|check\\s+(?:my\\s+)?messages|unread\\s+messages?|sms\\s*(?:check|aaya|आया))",
+        "(किसने\\s*(?:मैसेज|मेसेज|संदेश)|किसका\\s*(?:मैसेज|मेसेज|संदेश)|कोई\\s*नया\\s*(?:मैसेज|मेसेज|संदेश)|नए\\s*(?:मैसेज|मेसेज)|मैसेज\\s*(?:चेक|देख|पढ़|सुना|बता|दिखा|आया|आए|आये)|मेसेज\\s*(?:चेक|देख|पढ़|सुना|बता|दिखा|आया)|अनपढ़े\\s*(?:मैसेज|मेसेज)|(?:whatsapp|व्हाट्सएप|वॉट्सएप|instagram|इंस्टाग्राम|telegram|टेलीग्राम|messenger|मैसेंजर)\\s*(?:par|pe|पर|के|का|की|से|में)?\\s*(?:किसने|किसका|कोई|मैसेज|मेसेज|संदेश|पढ़|सुना|चेक|बता|दिखा|kisne|kiska|koi|message|msg|padh|read|check|batao|dikhao)|(?:मेरा|मेरे)\\s*(?:whatsapp|व्हाट्सएप|मैसेज|मेसेज)\\s*(?:पढ़|चेक|देख|बता|सुना)|who\\s+messaged|any\\s+new\\s+message|check\\s+(?:my\\s+)?(?:messages?|whatsapp|instagram)|read\\s+(?:my\\s+)?(?:messages?|whatsapp|instagram)|unread\\s+messages?|sms\\s*(?:check|padh|read|aaya|आया))",
         RegexOption.IGNORE_CASE,
     )
 

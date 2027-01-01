@@ -1451,6 +1451,88 @@ class DakshAccessibilityService : AccessibilityService() {
         return status
     }
 
+    fun hasExactVisibleLabel(vararg exactLabels: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val targets = exactLabels.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
+        if (targets.isEmpty()) return false
+        var found = false
+        var inspected = 0
+        fun visit(node: AccessibilityNodeInfo?) {
+            if (node == null || found || inspected >= 240) return
+            inspected += 1
+            val visible = try { node.isVisibleToUser } catch (_: Exception) { false }
+            if (visible && !isSensitiveNode(node) && !node.isEditable && !isEditTextClass(node)) {
+                val text = node.text?.toString()?.trim()?.lowercase().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+                if (text in targets || desc in targets) {
+                    found = true
+                    return
+                }
+            }
+            val count = try { node.childCount } catch (_: Exception) { 0 }
+            for (i in 0 until count) {
+                val child = try { node.getChild(i) } catch (_: Exception) { null }
+                visit(child)
+                if (found) return
+            }
+        }
+        visit(root)
+        return found
+    }
+
+    fun clickExactButtonLabel(vararg exactLabels: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+        if (isCurrentScreenSensitive()) return false
+        val targets = exactLabels.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
+        if (targets.isEmpty()) return false
+        var matched: AccessibilityNodeInfo? = null
+        var inspected = 0
+        fun visit(node: AccessibilityNodeInfo?) {
+            if (node == null || matched != null || inspected >= 240) return
+            inspected += 1
+            val visible = try { node.isVisibleToUser } catch (_: Exception) { false }
+            if (visible && !isSensitiveNode(node) && !node.isEditable && !isEditTextClass(node)) {
+                val text = node.text?.toString()?.trim()?.lowercase().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+                if ((text in targets || desc in targets) && hasClickableAncestor(node)) {
+                    matched = node
+                    return
+                }
+            }
+            val count = try { node.childCount } catch (_: Exception) { 0 }
+            for (i in 0 until count) {
+                val child = try { node.getChild(i) } catch (_: Exception) { null }
+                visit(child)
+                if (matched != null) return
+            }
+        }
+        visit(root)
+        val node = matched ?: return false
+        val status = clickNodeHierarchy(node)
+        lastClickStatus = status
+        return status == RESULT_CLICKED
+    }
+
+    fun hasNonEmptyEditableInput(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val input = findEditableInputNode(root) ?: return false
+        val current = extractEditableText(input).trim()
+        if (current.isEmpty()) return false
+        val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            input.hintText?.toString()?.trim().orEmpty()
+        } else {
+            ""
+        }
+        if (hint.isNotEmpty() && current.equals(hint, ignoreCase = true)) return false
+        val lower = current.lowercase()
+        val placeholders = setOf(
+            "message", "message...", "type a message", "write a message",
+            "send a message", "add a comment...", "add a comment", "search",
+            "मैसेज", "कमेंट जोड़ें", "कमेंट लिखें", "सर्च",
+        )
+        return lower !in placeholders
+    }
+
     private fun sanitizeOutgoingTextForCurrentApp(raw: String): String {
         val trimmed = raw.trim()
         val pkg = getForegroundPackage().lowercase()

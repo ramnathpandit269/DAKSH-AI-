@@ -50,6 +50,7 @@ enum class StatQueryType {
     VOLUME_SILENT,
     VOLUME_PANEL,
     CONNECTIVITY_PANEL,
+    CURRENT_TIME,
 }
 
 data class DeviceStatReply(
@@ -180,6 +181,16 @@ object DeviceStatsReader {
         RegexOption.IGNORE_CASE,
     )
 
+    private val CURRENT_TIME_REGEX = Regex(
+        "(कितने\\s*बजे|क्या\\s*बजे|अभी\\s*(?:टाइम|समय|वक्त|वक़्त)|टाइम\\s*क्या|समय\\s*क्या|सही\\s*(?:टाइम|समय)|घड़ी\\s*(?:में|का)|what\\s*time\\s*is\\s*it|current\\s*time|time\\s*(?:kya|bat(?:ao|a|aie))|samay\\s*(?:kya|batao)|kitne\\s*baje)",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val TIME_EXCLUSION_REGEX = Regex(
+        "(अलार्म|alarm|टाइमर|timer|स्क्रीन\\s*टाइम|screen\\s*time|मिनट\\s*बाद|सेकंड\\s*बाद|घंटे\\s*बाद|later|after|weather|मौसम|रिमाइंडर|reminder)",
+        RegexOption.IGNORE_CASE,
+    )
+
     private val SCREEN_TIME_REGEX = Regex(
         "(screen\\s*time|phone\\s*usage|app\\s*usage|usage\\s*stats|स्क्रीन\\s*टाइम|आज.*फोन.*कितन|फोन.*कितन.*चला|कितन.*देर.*चला|मोबाइल.*कितन.*चला|phone\\s*kitna\\s*chala|mobile\\s*kitna\\s*chala|aaj.*kitna\\s*use|kitni\\s*der\\s*chala)",
         RegexOption.IGNORE_CASE,
@@ -224,7 +235,11 @@ object DeviceStatsReader {
         classifyQuickSettingControl(clean, lower)?.let { return it }
 
         // Skip action commands like "ब्राइटनेस कम करो", "ब्लूटूथ सेटिंग्स खोलो"
-        if (ACTION_OVERRIDE_REGEX.containsMatchIn(clean)) return null
+        if (ACTION_OVERRIDE_REGEX.containsMatchIn(clean) && !CURRENT_TIME_REGEX.containsMatchIn(clean)) return null
+
+        if (CURRENT_TIME_REGEX.containsMatchIn(clean) && !TIME_EXCLUSION_REGEX.containsMatchIn(clean)) {
+            return StatQueryType.CURRENT_TIME
+        }
 
         val isExternalShoppingOrCompare = EXTERNAL_SHOPPING_COMPARE_REGEX.containsMatchIn(clean)
 
@@ -348,6 +363,7 @@ object DeviceStatsReader {
                 StatQueryType.VOLUME_SILENT -> DeviceStatReply(type, adjustVolumeHindi(context, safeTitle, VolumeAction.SILENT))
                 StatQueryType.VOLUME_PANEL -> DeviceStatReply(type, openVolumePanelHindi(context, safeTitle))
                 StatQueryType.CONNECTIVITY_PANEL -> DeviceStatReply(type, openConnectivityPanelHindi(context, safeTitle))
+                StatQueryType.CURRENT_TIME -> DeviceStatReply(type, readCurrentTimeHindi(safeTitle))
             }
         } catch (_: Throwable) {
             DeviceStatReply(
@@ -712,6 +728,23 @@ object DeviceStatsReader {
             }
         }
         return DeviceStatReply(type, reply.trim(), needsUsagePermission = false)
+    }
+
+    private fun readCurrentTimeHindi(title: String): String {
+        val tz = java.util.TimeZone.getDefault()
+        val cal = Calendar.getInstance(tz)
+        val hour = cal.get(Calendar.HOUR_OF_DAY)
+        val partOfDay = when (hour) {
+            in 4..11 -> "सुबह"
+            in 12..15 -> "दोपहर"
+            in 16..19 -> "शाम"
+            else -> "रात"
+        }
+        val sdf = java.text.SimpleDateFormat("hh:mm a", Locale.US).apply {
+            timeZone = tz
+        }
+        val formattedTime = sdf.format(cal.time)
+        return "$title, अभी $partOfDay के $formattedTime बज रहे हैं।"
     }
 
     private fun readBatteryHindi(context: Context, title: String): String {

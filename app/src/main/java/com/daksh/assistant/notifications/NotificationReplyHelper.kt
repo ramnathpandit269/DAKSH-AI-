@@ -291,6 +291,16 @@ object NotificationReplyHelper {
         RegexOption.IGNORE_CASE,
     )
 
+    private val UNAPPROVED_ACTION_PROMISE_REGEX = Regex(
+        """(फोटो\s*(?:अभी\s*)?(?:एडिट|बना|भेज)|एडिट\s*करके\s*भेज|पैसे\s*(?:अभी\s*)?(?:भेज|ट्रांसफर)|फाइल\s*(?:अभी\s*)?भेज|अभी\s*(?:आ\s*रहा|मिलने\s*आ|भेज\s*रहा|भेजता\s*हूँ|भेजती\s*हूँ)|editing\s+(?:the\s+)?photo|send(?:ing)?\s+(?:the\s+)?(?:edited\s+)?photo|send(?:ing)?\s+(?:money|payment|file|document)\s+(?:right\s+)?now)""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val CALL_PROMISE_REGEX = Regex(
+        """((?:\d+\s*(?:मिनट|मिनिट|मिंट|सेकंड|घंटे|min|mins|minute|minutes)|थोड़ी\s*देर|अभी)\s*(?:में|बाद)?\s*(?:कॉल|फोन|call)\s*(?:करता|करती|करूँगा|करूंगी|कर\s*रहा|कर\s*रही|back)|call\s*(?:you\s*)?back\s*(?:in|shortly|soon|after))""",
+        RegexOption.IGNORE_CASE,
+    )
+
     private const val MAX_CONTEXT_TURNS_PER_SENDER = 10
     private val senderConversationHistory = ConcurrentHashMap<String, ArrayDeque<Pair<Boolean, String>>>()
 
@@ -483,17 +493,26 @@ object NotificationReplyHelper {
             .replace("\\\\", "\\")
             .trim()
 
-    fun sanitizeAiDraftForSensitiveContent(incomingMessage: String, aiDraft: String): String {
+    fun sanitizeAiDraftForSensitiveContent(
+        incomingMessage: String,
+        aiDraft: String,
+        allowCallBackPromise: Boolean = false,
+    ): String {
         val cleaned = cleanOutgoingReply(aiDraft)
         if (cleaned.isBlank()) {
-            return "अभी थोड़ा बिज़ी हूँ, थोड़ी देर में बात करता हूँ।"
+            return "अभी थोड़ा बिज़ी हूँ, थोड़ी देर में देखता हूँ।"
         }
         val containsAiDisclosure = AI_DISCLOSURE_REGEX.containsMatchIn(cleaned) ||
             Regex("""\b(assistant|chatbot|bot)\b""", RegexOption.IGNORE_CASE).containsMatchIn(cleaned) ||
             cleaned.contains("असिस्टेंट") ||
             cleaned.contains("दक्ष")
         if (containsAiDisclosure) {
-            return "अभी थोड़ा बिज़ी हूँ, थोड़ी देर में बात करता हूँ।"
+            return "अभी थोड़ा बिज़ी हूँ, थोड़ी देर में देखता हूँ।"
+        }
+        if (UNAPPROVED_ACTION_PROMISE_REGEX.containsMatchIn(cleaned) ||
+            (!allowCallBackPromise && CALL_PROMISE_REGEX.containsMatchIn(cleaned))
+        ) {
+            return "अभी थोड़ा बिज़ी हूँ, थोड़ी देर में देख कर बताता हूँ।"
         }
         val lowerIn = incomingMessage.lowercase()
         val asksSensitive = SENSITIVE_INCOMING_TOKENS.any { lowerIn.contains(it) }

@@ -19,11 +19,16 @@ import android.os.BatteryManager
 import android.util.Base64
 import android.util.Log
 import com.daksh.assistant.actions.IntentActionRouter
+import com.daksh.assistant.brain.WebSearchFallbackClient
 import com.daksh.assistant.data.PersonaConfig
 import com.daksh.assistant.data.PersonaRegistry
 import com.daksh.assistant.data.PersonaVoiceGender
 import com.daksh.assistant.data.SharedHttpClient
 import com.daksh.assistant.data.UserPrefs
+import com.daksh.assistant.device.DeviceStatsReader
+import com.daksh.assistant.device.StatQueryType
+import com.daksh.assistant.notifications.NotificationRadarStore
+import com.daksh.assistant.notifications.RadarQuery
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -31,6 +36,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -84,6 +90,7 @@ class GeminiLiveSessionManager(
     context: Context,
     private val onAutonomousTaskRequested: (goal: String) -> Unit,
     private val onSessionLog: (role: String, text: String) -> Unit = { _, _ -> },
+    private val onPersonaSwitched: (PersonaConfig) -> Unit = {},
     private val onFallbackToRest: (reason: String) -> Unit,
 ) {
     private val appContext = context.applicationContext
@@ -415,7 +422,8 @@ class GeminiLiveSessionManager(
             append("Speak naturally and concisely in the user's language (Hindi, Hinglish, or English). ")
             append(pronounHint)
             append(" Keep voice answers punchy, energetic, crisp, and direct (1-2 sentences unless asked for detail) with brisk natural pacing and minimal silence gaps. ")
-            append("When the user wants a real device action (battery, flashlight, volume, opening apps, calling/WhatsApp, or complex multi-step UI automation), immediately invoke the matching tool function instead of pretending you did it. ")
+            append("ANTI-REFUSAL RULE: NEVER invent fake privacy or permission excuses like 'प्राइवेसी की वजह से WhatsApp/मैसेज नहीं पढ़ सकती' or 'सर्च करने की अनुमति नहीं मिली है'. ")
+            append("Whenever the user asks the current time, unread WhatsApp/Instagram/SMS messages, live web facts (weather/news/rates/scores), switching to another persona (Daksh/Maya/Friday/Ultron/Rudra/Venom/Nabo), or any real device action (battery, flashlight, volume, opening apps, calling/WhatsApp, or multi-step UI automation), immediately invoke the matching tool function instead of guessing or refusing. ")
             append("Never say you are an AI language model; respond naturally in persona.")
         }
 
@@ -515,7 +523,7 @@ class GeminiLiveSessionManager(
             put(
                 JSONObject()
                     .put("name", "run_autonomous_task")
-                    .put("description", "Delegate any complex multi-step on-screen phone automation goal (shopping, searching inside apps, commenting, navigating UI) to DAKSH's AccessibilityService task loop.")
+                    .put("description", "Delegate any complex multi-step on-screen phone automation goal (shopping, searching inside apps, commenting, following, navigating UI) to DAKSH's AccessibilityService task loop.")
                     .put(
                         "parameters",
                         JSONObject()
@@ -530,6 +538,70 @@ class GeminiLiveSessionManager(
                                 ),
                             )
                             .put("required", JSONArray().put("goal")),
+                    ),
+            )
+            put(
+                JSONObject()
+                    .put("name", "get_current_time")
+                    .put("description", "Get the exact current local time on the user's phone right now."),
+            )
+            put(
+                JSONObject()
+                    .put("name", "read_unread_messages")
+                    .put("description", "Read recent unread WhatsApp, Instagram, Telegram, Messenger, or SMS messages captured by DAKSH's notification listener.")
+                    .put(
+                        "parameters",
+                        JSONObject()
+                            .put("type", "OBJECT")
+                            .put(
+                                "properties",
+                                JSONObject().put(
+                                    "appName",
+                                    JSONObject()
+                                        .put("type", "STRING")
+                                        .put("description", "Optional app filter: WhatsApp, Instagram, Telegram, Messenger, SMS, or empty for all apps"),
+                                ),
+                            ),
+                    ),
+            )
+            put(
+                JSONObject()
+                    .put("name", "web_search")
+                    .put("description", "Search the live web for current facts, news, weather, prices, gold rate, or cricket scores.")
+                    .put(
+                        "parameters",
+                        JSONObject()
+                            .put("type", "OBJECT")
+                            .put(
+                                "properties",
+                                JSONObject().put(
+                                    "query",
+                                    JSONObject()
+                                        .put("type", "STRING")
+                                        .put("description", "Concise web search query"),
+                                ),
+                            )
+                            .put("required", JSONArray().put("query")),
+                    ),
+            )
+            put(
+                JSONObject()
+                    .put("name", "switch_persona")
+                    .put("description", "Switch the active AI persona when the user asks to talk to Daksh, Jarvis, Maya, Friday, Ultron, Rudra, Venom, or Nabo.")
+                    .put(
+                        "parameters",
+                        JSONObject()
+                            .put("type", "OBJECT")
+                            .put(
+                                "properties",
+                                JSONObject().put(
+                                    "personaName",
+                                    JSONObject()
+                                        .put("type", "STRING")
+                                        .put("description", "Persona name requested by the user (e.g., Maya, Friday, Daksh, Jarvis, Ultron, Rudra, Venom, Nabo)"),
+                                ),
+                            )
+                            .put("required", JSONArray().put("personaName")),
                     ),
             )
         }
@@ -627,11 +699,11 @@ class GeminiLiveSessionManager(
 
             if (content.optBoolean("turnComplete", false)) {
                 scope.launch {
-                    // Let remaining buffered AudioTrack samples finish smoothly
-                    val waitMs = (lastAiOutputMs + 320L - System.currentTimeMillis()).coerceIn(0L, 650L)
-                    if (waitMs > 0L) kotlinx.coroutines.delay(waitMs)
+                    // Tight settle delay so Live mode hands back mic turn cleanly and fast
+                    val waitMs = (lastAiOutputMs + 150L - System.currentTimeMillis()).coerceIn(0L, 280L)
+                    if (waitMs > 0L) delay(waitMs)
                     if (sessionActive.get() && sessionGeneration.get() == gen &&
-                        System.currentTimeMillis() - lastAiOutputMs >= 260L
+                        System.currentTimeMillis() - lastAiOutputMs >= 130L
                     ) {
                         isModelSpeaking = false
                         consecutiveBargeInFrames.set(0)
@@ -732,6 +804,62 @@ class GeminiLiveSessionManager(
                         onAutonomousTaskRequested(goal)
                     }
                     "Autonomous task loop started for: $goal"
+                }
+            }
+            "get_current_time" -> {
+                DeviceStatsReader.read(
+                    context = appContext,
+                    type = StatQueryType.CURRENT_TIME,
+                    userTitle = UserPrefs.getUserTitle(appContext),
+                ).replyHi
+            }
+            "read_unread_messages" -> withContext(Dispatchers.IO) {
+                val appFilter = args.optString("appName").trim()
+                val queryText = if (appFilter.isNotBlank()) "$appFilter मैसेज पढ़ो" else "कोई नया मैसेज आया है"
+                val parsedQuery = NotificationRadarStore.classifyQuery(queryText)
+                    ?: RadarQuery(null, null)
+                NotificationRadarStore.queryAndFormatHindi(
+                    context = appContext,
+                    query = parsedQuery,
+                    userTitle = UserPrefs.getUserTitle(appContext),
+                ).replyHi
+            }
+            "web_search" -> withContext(Dispatchers.IO) {
+                val query = args.optString("query").trim()
+                if (query.isBlank()) {
+                    "No search query provided."
+                } else {
+                    WebSearchFallbackClient.fetchShortHindiAnswer(query)
+                        ?: "वेब सर्च से अभी परिणाम नहीं मिला, कृपया दोबारा पूछें।"
+                }
+            }
+            "switch_persona" -> {
+                val requested = args.optString("personaName").trim()
+                val target = PersonaRegistry.matchVoicePersonaSwitch(requested)
+                    ?: PersonaRegistry.presets.firstOrNull {
+                        it.id.equals(requested, ignoreCase = true) ||
+                            it.codeName.equals(requested, ignoreCase = true) ||
+                            it.hindiName.equals(requested, ignoreCase = true)
+                    }
+                    ?: if (requested.contains("nabo", ignoreCase = true) || requested.contains("नाबो")) {
+                        PersonaRegistry.findById("nova")
+                    } else {
+                        null
+                    }
+                if (target == null) {
+                    "Requested persona '$requested' was not found. Available: Daksh, Jarvis, Maya, Friday, Ultron, Rudra, Venom, Nabo."
+                } else {
+                    val activeGen = sessionGeneration.get()
+                    PersonaRegistry.setActivePersona(appContext, target.id)
+                    scope.launch {
+                        delay(1100L)
+                        if (sessionActive.get() && sessionGeneration.get() == activeGen) {
+                            withContext(Dispatchers.Main) {
+                                onPersonaSwitched(target)
+                            }
+                        }
+                    }
+                    "Switched active persona to ${target.hindiName} (${target.codeName})."
                 }
             }
             else -> "Unknown tool: $name"

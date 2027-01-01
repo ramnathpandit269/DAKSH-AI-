@@ -95,6 +95,24 @@ class ScheduledActionReceiver : BroadcastReceiver() {
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                 )
 
+                val confirmNowIntent = Intent(appCtx, ScheduledConfirmActivity::class.java).apply {
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP,
+                    )
+                    putExtra(ScheduledActionManager.EXTRA_ACTION_ID, actionId)
+                    putExtra(ScheduledActionManager.EXTRA_TASK_LOCK_ID, lockKey)
+                    putExtra(ScheduledActionManager.EXTRA_AUTO_CONFIRM, true)
+                }
+
+                val confirmNowPendingIntent = PendingIntent.getActivity(
+                    appCtx,
+                    (actionId.toInt() * 10) + 3,
+                    confirmNowIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+
                 val dismissIntent = Intent(appCtx, ScheduledActionReceiver::class.java).apply {
                     action = ScheduledActionManager.ACTION_DISMISS_SCHEDULED
                     putExtra(ScheduledActionManager.EXTRA_ACTION_ID, actionId)
@@ -118,8 +136,8 @@ class ScheduledActionReceiver : BroadcastReceiver() {
                     .setAutoCancel(true)
                     .setContentIntent(confirmPendingIntent)
                     .setFullScreenIntent(confirmPendingIntent, true)
-                    .addAction(0, "हाँ / बोलें", confirmPendingIntent)
-                    .addAction(0, "रद्द करें", dismissPendingIntent)
+                    .addAction(0, "हाँ, करो", confirmNowPendingIntent)
+                    .addAction(0, "नहीं", dismissPendingIntent)
                     .build()
 
                 runCatching {

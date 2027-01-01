@@ -153,6 +153,22 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
         },
+        onPersonaSwitched = { newPersona ->
+            TaskMemoryStore.activePersonaTag = newPersona.codeName
+            val state = _uiState.value
+            val activeKey = resolveActiveGeminiKey()
+            val app = getApplication<Application>()
+            if (state.isLiveMode && state.livePersonaUiModeEnabled && state.useGeminiLiveAudio &&
+                activeKey.isNotEmpty() && hasMicPermission(app)
+            ) {
+                geminiLiveManager.start(
+                    apiKey = activeKey,
+                    persona = newPersona,
+                    preferredModel = state.selectedModel,
+                    hasMicPermission = { hasMicPermission(app) },
+                )
+            }
+        },
         onFallbackToRest = { reason ->
             viewModelScope.launch(Dispatchers.Main) {
                 val stillLive = _uiState.value.isLiveMode
@@ -228,6 +244,10 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
     private var keepTtsOnStopUntilMs = 0L
     @Volatile
     private var awaitingPhotoPromptDetails = false
+    @Volatile
+    private var cachedCapabilitySummary: String = ""
+    @Volatile
+    private var cachedCapabilityAtMs: Long = 0L
     @Volatile
     private var awaitingPhotoPromptSinceMs = 0L
 
@@ -768,7 +788,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
                     _uiState.update { it.copy(voiceError = errorMsg) }
                 } else {
                     _uiState.update { it.copy(voiceError = null) }
-                    scheduleNextLiveListen(delayMs = 750L)
+                    scheduleNextLiveListen(delayMs = 220L)
                 }
             },
             onAmplitude = { amp ->
@@ -3523,7 +3543,19 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
 
             val pendingHint = PendingTaskManager.getActive()
             ThinkingStatusStore.begin("समझ रहा हूँ...")
-            val liveInventoryJson = CapabilityInventory.collect(getApplication()).compactSummaryForPrompt()
+            val nowInventoryMs = System.currentTimeMillis()
+            val liveInventoryJson = if (cachedCapabilitySummary.isNotBlank() &&
+                nowInventoryMs - cachedCapabilityAtMs < 30_000L
+            ) {
+                cachedCapabilitySummary
+            } else {
+                withContext(Dispatchers.IO) {
+                    CapabilityInventory.collect(getApplication()).compactSummaryForPrompt()
+                }.also { fresh ->
+                    cachedCapabilitySummary = fresh
+                    cachedCapabilityAtMs = nowInventoryMs
+                }
+            }
             ThinkingStatusStore.pushStep("उपलब्ध टूल देख रहा हूँ...")
             val decision = brainClient.classifyOnlineCommand(
                 userText = prompt,
@@ -5147,7 +5179,7 @@ class DakshViewModel(application: Application) : AndroidViewModel(application) {
         if (handOffToFloatingBubble && FloatingDakshService.isRunning.value) {
             FloatingDakshService.startFollowUpTurn()
         } else if (fromLiveLoop && _uiState.value.isLiveMode) {
-            scheduleNextLiveListen(delayMs = 550L)
+            scheduleNextLiveListen(delayMs = 180L)
         } else {
             FloatingDakshService.forceHideEdgeGlow()
         }

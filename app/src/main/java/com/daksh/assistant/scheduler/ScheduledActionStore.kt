@@ -16,6 +16,7 @@ enum class ScheduledActionType(
     YOUTUBE_PLAY("YouTube प्ले", "YouTube पर चलाएं", "YOUTUBE_PLAY"),
     CALL_CONTACT("कॉल", "कॉल करें", "PHONE_CALL"),
     WHATSAPP_VIDEO_CALL("WhatsApp वीडियो कॉल", "WhatsApp वीडियो कॉल", "WHATSAPP_VIDEO_CALL"),
+    WHATSAPP_VOICE_CALL("WhatsApp वॉइस कॉल", "WhatsApp वॉइस कॉल", "WHATSAPP_VOICE_CALL"),
     WHATSAPP_MESSAGE_REMINDER("WhatsApp मैसेज", "WhatsApp मैसेज", "SEND_MESSAGE"),
     REMINDER("रिमाइंडर", "Daksh खोलें", "REMINDER"),
 }
@@ -382,7 +383,8 @@ object ScheduledActionStore {
             createdAtMillis = c.getLong(c.getColumnIndexOrThrow(COL_CREATED_AT)),
             contactName = contactName.ifBlank {
                 if (parsedType == ScheduledActionType.CALL_CONTACT ||
-                    parsedType == ScheduledActionType.WHATSAPP_VIDEO_CALL
+                    parsedType == ScheduledActionType.WHATSAPP_VIDEO_CALL ||
+                    parsedType == ScheduledActionType.WHATSAPP_VOICE_CALL
                 ) {
                     target
                 } else {

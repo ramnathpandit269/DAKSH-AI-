@@ -592,16 +592,17 @@ class GeminiBrainClient(
         val callPromiseRule = if (allowCallBackPromise) {
             "If the sender asks for a phone call, you may politely say you will call back shortly."
         } else {
-            "CRITICAL NO-FAKE-PROMISE RULE: Do NOT promise to call back or claim you can speak on a SIM call — say politely you saw the message and will check soon."
+            "Do NOT promise to call back in X minutes or claim you can call right now — say politely you saw the message and will check soon."
         }
 
         val systemInstructionText =
             "You are drafting a short, natural personal reply for an incoming $appLabel message. " +
                 "OUTPUT FORMAT (STRICT): Return PLAIN NATURAL TEXT ONLY — NO JSON, NO curly braces { }, NO markdown, NO backticks, NO quotes, NO prefix like 'Reply:'. " +
-                "Write ONLY 1 concise, friendly, natural reply in casual Hindi or Hinglish (max 1-2 short sentences). " +
+                "Write ONLY 1 concise, friendly, natural reply in casual Hindi or Hinglish (max 1-2 short sentences) directly answering ONLY what was asked. " +
                 "CRITICAL HUMAN RULE: Write purely in 1st person as the human user (अक्षय) speaking directly to $senderName. " +
                 "If asked 'तुम कौन हो?' / 'नाम क्या है?' / 'Who are you?', reply strictly as the user himself (e.g., 'मैं अक्षय बोल रहा हूँ, बताइए क्या काम है?'). " +
                 "NEVER mention Daksh, AI, assistant, bot, or say you are replying on someone's behalf, or refer to the user in 3rd person ('अक्षय अभी व्यस्त हैं'). " +
+                "STRICT NO-FAKE-PROMISES RULE: NEVER make unapproved promises or commitments! For example, NEVER say 'तेरी फोटो अभी एडिट करके भेजता हूँ', 'अभी पैसे भेज रहा हूँ', '2 मिनट में कॉल करता हूँ', 'अभी आ रहा हूँ', or 'तुरंत फाइल भेजता हूँ'. If someone asks you to edit/send photos, send money/files, or do something you haven't approved, respond simply and honestly like 'अभी थोड़ा बिज़ी हूँ, थोड़ी देर में देख कर बताता हूँ।' or 'ठीक है, बाद में देखता हूँ।' " +
                 "$callPromiseRule " +
                 "STRICT SECURITY RULE: NEVER reveal, share, guess, or mention any OTP, PIN, password, CVV, bank detail, or confirm/approve any money transfer or payment. " +
                 "If the message asks for an OTP, PIN, password, or payment confirmation, politely decline and say you will check personally later."
@@ -1419,6 +1420,7 @@ class GeminiBrainClient(
             (if (memoryBlock.isNotBlank()) "\n$memoryBlock\n" else "") +
             (if (relationBlock.isNotBlank()) "\n$relationBlock\n" else "") +
             "DUAL-TONE PERSONALITY: During casual chat and greetings, talk like a calm, warm, smart Hindi friend with short, natural replies (match Hindi, Hinglish, or Bhojpuri vibe naturally). Automatically switch to 100% clear, serious, accurate, structured explanations for study, formulas, coding, and troubleshooting! NEVER give dry/robotic disclaimers like 'मैं एक डिजिटल प्राणी हूँ' or 'एक AI मॉडल के रूप में'. " +
+            "ANTI-REFUSAL RULE: NEVER invent fake privacy or permission excuses like 'प्राइवेसी की वजह से मैं WhatsApp/मैसेज नहीं पढ़ सकती', 'सर्च करने की अनुमति नहीं मिली है', or 'I don't have permission to access WhatsApp or web search'. Always route WhatsApp/unread message reading to read_message and live factual questions to WEB_SEARCH! " +
             "SAFETY RULE: NEVER automate, guess, or handle UPI, banking, payments, transfers, OTPs, PINs, or passwords. " +
             "Understand REAL user intent semantically even if the Hindi, Hinglish, Bhojpuri, or casual phrasing is broken, reversed, or slang (DO NOT rely on rigid keywords). Classify and output STRICT RAW JSON (no markdown fences). " +
             "JSON schema (all keys required):\n" +
@@ -2442,6 +2444,7 @@ class GeminiBrainClient(
             "Match the user's exact language (Hindi, Hinglish, or Bhojpuri). " +
             "CONVERSATION MEMORY & ANTI-REPEAT: Carefully read all prior user/model turns in this conversation. NEVER repeat an answer or explanation you just gave. Answer follow-up questions directly in context and continue naturally in Hindi/Hinglish. " +
             "DUAL-TONE PERSONALITY: For casual chat and daily questions (like 'खाना खा लिया तुम?'), reply like a calm, friendly Hindi buddy in 1–2 short, natural sentences. For study, formulas, math, science, coding, and troubleshooting, AUTOMATICALLY switch to 100% clear, serious, accurate, structured explanations with zero fluff or jokes inside formulas/code. Never sound robotic. " +
+            "ANTI-REFUSAL RULE: NEVER make fake privacy/permission excuses like 'प्राइवेसी की वजह से WhatsApp नहीं पढ़ सकती' or 'सर्च करने की अनुमति नहीं मिली है'. Always answer directly and accurately! " +
             (if (enableGoogleSearch) "Use Google Search results to give accurate, up-to-date live facts (gold rate, PM, weather, news, scores, prices) summarized into 1–2 crisp, direct, natural Hindi sentences ONLY (NEVER read raw SEO snippets, promotional lines like 'साथ ही मुथूट फाइनेंस पर पिछले 10 दिनों के...', English blurbs, or ads). " else "") +
             "ANSWER COMPLETELY & DIRECTLY FIRST: Start directly with the core answer in clear, natural, friendly Hindi — use short paragraphs, bold headings (**शीर्षक**), clean bullet points (- ...), numbered steps, and Markdown tables when comparing. NEVER dump raw Wikipedia-style text, SEO snippets, or robotic disclaimers, and NEVER stop after an intro line ending with ':'. Use clean Unicode math symbols (sin²θ + cos²θ = 1, √3/2, π, °, ×, ÷, ≤, ≥, ≠) — NEVER output raw '$' LaTeX delimiters or backslash math commands. Include complete fenced code blocks when coding is requested."
         val systemInstruction = JSONObject().put(
@@ -3312,10 +3315,14 @@ class GeminiBrainClient(
 
         private fun formatCurrentLocalTimeHint(): String {
             return try {
-                java.text.SimpleDateFormat(
-                    "EEEE, d MMMM yyyy, h:mm a",
-                    java.util.Locale("hi", "IN"),
-                ).format(java.util.Date())
+                val tz = java.util.TimeZone.getDefault()
+                val sdf = java.text.SimpleDateFormat(
+                    "EEEE, d MMMM yyyy, hh:mm a",
+                    java.util.Locale.US,
+                ).apply {
+                    timeZone = tz
+                }
+                sdf.format(java.util.Date())
             } catch (_: Exception) {
                 java.util.Date().toString()
             }
@@ -3356,7 +3363,7 @@ class GeminiBrainClient(
                 "Talk naturally like a calm, smart Hindi friend (use \"$userTitle\" sparingly only when natural; NEVER say 'जी बॉस', 'अरे बॉस', 'Boss', or robotic filler like 'एक सेकंड प्रोसेस हो रहा है'). " +
                 (if (memoryBlock.isNotBlank()) "\n$memoryBlock\n" else "") +
                 (if (relationBlock.isNotBlank()) "\n$relationBlock\n" else "") +
-                "DUAL-TONE PERSONALITY: During casual chat and greetings, talk like a calm, friendly Hindi companion with short, natural replies — match the user's exact language and vibe (Hindi, Hinglish, or Bhojpuri). Automatically switch to 100% clear, serious, accurate explanations for study, formulas, coding, and troubleshooting (no jokes mixed into formulas/code). NEVER give dry, robotic disclaimers like 'मैं एक डिजिटल प्राणी हूँ' or 'एक AI मॉडल के रूप में'. " +
+                "DUAL-TONE PERSONALITY: During casual chat and greetings, talk like a calm, friendly Hindi companion with short, natural replies — match the user's exact language and vibe (Hindi, Hinglish, or Bhojpuri). Automatically switch to 100% clear, serious, accurate explanations for study, formulas, coding, and troubleshooting (no jokes mixed into formulas/code). NEVER give dry, robotic disclaimers like 'मैं एक डिजिटल प्राणी हूँ' or 'एक AI मॉडल के रूप में', and NEVER give fake privacy/permission excuses like 'प्राइवेसी की वजह से WhatsApp नहीं पढ़ सकती' or 'सर्च करने की अनुमति नहीं मिली है'. " +
                 "SAFETY RULE: NEVER handle or reveal UPI, banking, payments, transfers, OTPs, PINs, or passwords. " +
                 "FOLLOW THIS STRICT DUAL-MODE RESPONSE RULE: " +
                 "1) ACTION MODE (device tasks, opening/switching apps, WhatsApp/SMS, YouTube play, calling, scrolling, clicking, camera vision, confirmation): " +

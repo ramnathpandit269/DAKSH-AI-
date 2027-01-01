@@ -393,6 +393,7 @@ class PersonalNotificationAnnouncer(
                     NotificationReplyHelper.sanitizeAiDraftForSensitiveContent(
                         incomingMessage = record.messageText,
                         aiDraft = rawReply,
+                        allowCallBackPromise = CallTimerPrefs.isAllowAiPromiseEnabled(appContext),
                     ),
                 )
                 if (safeReply.isBlank()) {

@@ -145,12 +145,16 @@ class ScheduledConfirmActivity : ComponentActivity() {
             }
         }
 
-        loadAndStartPrompt(actionId)
+        val autoConfirm = intent.getBooleanExtra(ScheduledActionManager.EXTRA_AUTO_CONFIRM, false)
+        loadAndStartPrompt(actionId, autoConfirm)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (intent.getBooleanExtra(ScheduledActionManager.EXTRA_AUTO_CONFIRM, false)) {
+            activeAction?.let { onUserApproved(it) }
+        }
     }
 
     private fun wakeScreenAndDismissKeyguard() {
@@ -186,7 +190,7 @@ class ScheduledConfirmActivity : ComponentActivity() {
         }
     }
 
-    private fun loadAndStartPrompt(actionId: Long) {
+    private fun loadAndStartPrompt(actionId: Long, autoConfirm: Boolean = false) {
         flowJob?.cancel()
         flowJob = lifecycleScope.launch {
             val action = withContext(Dispatchers.IO) {
@@ -205,6 +209,12 @@ class ScheduledConfirmActivity : ComponentActivity() {
 
             activeAction = action
             uiActionState = action
+
+            if (autoConfirm) {
+                onUserApproved(action)
+                return@launch
+            }
+
             uiStage = ConfirmStage.SPEAKING
 
             val promptHi = ScheduledActionManager.buildConfirmationPromptHi(action)
@@ -316,6 +326,12 @@ class ScheduledConfirmActivity : ComponentActivity() {
 
     private fun onUserApproved(action: ScheduledAction) {
         if (decisionMade.get()) return
+        // Immediately cancel auto-dismiss timeout and clear notification/audio the moment user confirms
+        countdownJob?.cancel()
+        countdownJob = null
+        voiceEngine?.stopListening()
+        voiceEngine?.stopAll()
+        cancelNotification(action.id)
 
         if (action.type == ScheduledActionType.CALL_CONTACT) {
             val hasCallPerm = ContextCompat.checkSelfPermission(
@@ -323,8 +339,6 @@ class ScheduledConfirmActivity : ComponentActivity() {
                 Manifest.permission.CALL_PHONE,
             ) == PackageManager.PERMISSION_GRANTED
             if (!hasCallPerm) {
-                countdownJob?.cancel()
-                voiceEngine?.stopListening()
                 uiStage = ConfirmStage.EXECUTING
                 uiStatusText = "सीधे कॉल के लिए अनुमति मांग रहा हूँ..."
                 callPermissionLauncher.launch(Manifest.permission.CALL_PHONE)
@@ -437,6 +451,7 @@ private fun ScheduledConfirmScreen(
     val scheme = MaterialTheme.colorScheme
     val icon = when (action?.type) {
         ScheduledActionType.WHATSAPP_VIDEO_CALL -> Icons.Rounded.Videocam
+        ScheduledActionType.WHATSAPP_VOICE_CALL,
         ScheduledActionType.CALL_CONTACT -> Icons.Rounded.Call
         else -> Icons.Rounded.NotificationsActive
     }
